@@ -108,6 +108,11 @@ if (!Result)
 	DConErrOut("Failed: {}\n", Result.f_GetExceptionStr());
 ```
 
+### Code Signing
+
+`CodeSigningManager` holds the signing keys, and `MalterlibCloud --code-signing-manager-sign-files` requests signatures
+from it. Read `Documentation/CodeSigningManager.md` before using or changing either of them, or their permissions.
+
 ## Testing
 
 ```bash

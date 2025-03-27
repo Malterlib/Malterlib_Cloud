@@ -431,7 +431,7 @@ namespace NMib::NCloud
 		auto BlockingActorCheckout = fg_BlockingActor();
 		co_return co_await
 			(
-				g_Dispatch(BlockingActorCheckout) / [BasePaths = m_BasePaths, bIncludeRootDirectoryName = m_Options.m_bIncludeRootDirectoryName]
+				g_Dispatch(BlockingActorCheckout) / [BasePaths = m_BasePaths, bIncludeRootDirectoryName = m_Options.m_bIncludeRootDirectoryName, bFailOnError = m_Options.m_bFailOnError]
 				() mutable -> TCFuture<TCVector<CUploadQueueEntry>>
 				{
 					auto CaptureExceptinos = co_await (g_CaptureExceptions % "Failed to determine what to send");
@@ -465,6 +465,7 @@ namespace NMib::NCloud
 
 						CFile::CFindFilesOptions FindOptions(BasePath.m_Path + "/*", true);
 						FindOptions.m_AttribMask = EFileAttrib_File | EFileAttrib_Link | EFileAttrib_Directory | EFileAttrib_FindDirectoryLast;
+						FindOptions.m_bFailOnError = bFailOnError;
 
 						CStr RelativeRoot = BasePath.m_Name;
 						if (bIncludeRootDirectoryName && RelativeRoot.f_IsEmpty())

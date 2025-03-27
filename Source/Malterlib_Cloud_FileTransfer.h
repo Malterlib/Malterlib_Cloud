@@ -86,6 +86,7 @@ namespace NMib::NCloud
 			int32 m_ZstandardLevel = 3;
 			bool m_bIncludeRootDirectoryName:1 = false;
 			bool m_bCompressZstandard:1 = false;
+			bool m_bFailOnError:1 = false; // Propagate search errors and require a known entry type. On Windows, unreadable permissions alone do not fail the search.
 		};
 
 		struct CBasePath
