@@ -37,6 +37,12 @@
 		{
 			!!MalterlibPostCopyProject undefined
 		}
+		// The primary fallback places the executable inside the TestApp directory in Malterlib_Cloud_Test. A separate secondary project prevents
+		// the TestApp executable from replacing that directory.
+		MalterlibPostCopyProject2 "Malterlib_Cloud_TestApp"
+		{
+			!!MalterlibCloud_PerAppPostCopyActive true
+		}
 		MalterlibPostCopyDestination "TestApp"
 		{
 			!!MalterlibPostCopyDestination undefined
