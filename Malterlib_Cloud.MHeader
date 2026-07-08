@@ -154,6 +154,23 @@ Property
 
 	MalterlibModuleCloud_Version: int = 1
 
+	MalterlibCloud_PerAppPostCopy: bool = false // Set MalterlibCloud_PerAppPostCopy in User(Cloud) to enable a second deployment destination for each Cloud application.
+
+	// Only Apps_Malterlib_Cloud makes secondary copies because their destinations are untracked outputs. Copies from different configurations
+	// overwrite each other, and concurrent first copies can lose PostCopy.MConfig entries.
+	MalterlibCloud_PerAppPostCopyWorkspace: bool = false
+	MalterlibCloud_PerAppPostCopyActive: bool = false
+	MalterlibCloud_PerAppPostCopyActive true
+	{
+		&
+		{
+			MalterlibCloud_PerAppPostCopy true
+			MalterlibCloud_PerAppPostCopyWorkspace true
+			!DisablePostCopy true
+			!MalterlibBuildServerBuild true
+		}
+	}
+
 	MalterlibCloudCompatibilityTestsSupported: bool = false
 	MalterlibCloudCompatibilityTestsSupported true
 	{
@@ -681,6 +698,8 @@ Property
 			!!TargetIsExecutable true
 		}
 
+		MalterlibCloud_PerAppPostCopyWorkspace true
+
 		MalterlibLog_Severities ["Error", "Critical", "Warning", "Info"]
 		{
 			!!MalterlibLog_EnableVerboseDebugLog false
@@ -862,7 +881,14 @@ Property
 			"Target.GenerateScheme": false
 		}
 
+		// Build one bsdtar per destination so parallel builds cannot write to the same executable.
 		BsdTarUniqueName: string = `@(MalterlibPostCopyProject)_@(MalterlibPostCopyDestination)@(MalterlibCloudTarBinDirectory)`->Replace("/", "_")
+
+		BsdTarUniqueName2: string = ""
+		BsdTarUniqueName2 `@(MalterlibPostCopyProject2)_@(MalterlibPostCopyDestination2)@(MalterlibCloudTarBinDirectory)`->Replace("/", "_")
+		{
+			!MalterlibPostCopyProject2 undefined
+		}
 	}
 
 	%Dependency [
@@ -881,6 +907,29 @@ Property
 		}
 	]
 	{
+		Dependency.Link false
+	}
+
+	%Dependency [
+		{
+			Name: `Com_@(BsdTarUniqueName2)_bsdtar`
+			, Properties: {
+				Dependency.Target: "Com_libarchive_bsdtar"
+				, Dependency.TargetProperties: {
+					MalterlibPostCopyProject: MalterlibPostCopyProject2
+					, MalterlibPostCopyDestination: MalterlibPostCopyDestination2 / MalterlibCloudTarBinDirectory
+					, Target.Name: `Com_@(BsdTarUniqueName2)_bsdtar`
+					, Target.Group: `ExternalBinaries/@(BsdTarUniqueName2)`
+					, <<: BsdTarGenerateScheme
+				}
+			}
+		}
+	]
+	{
+		&
+		{
+			!MalterlibPostCopyProject2 undefined
+		}
 		Dependency.Link false
 	}
 
