@@ -154,6 +154,23 @@ Property
 
 	MalterlibModuleCloud_Version: int = 1
 
+	MalterlibCloud_PerAppPostCopy: bool = false // User(Cloud)=true: Deploy each Cloud application to its own project as well as the shared project.
+
+	// Restrict the second copy to Apps_Malterlib_Cloud. Builds that share a destination can overwrite each other's files,
+	// and concurrent updates to PostCopy.MConfig can lose new entries.
+	MalterlibCloud_PerAppPostCopyWorkspace: bool = false
+	MalterlibCloud_PerAppPostCopyActive: bool = false
+	MalterlibCloud_PerAppPostCopyActive true
+	{
+		&
+		{
+			MalterlibCloud_PerAppPostCopy true
+			MalterlibCloud_PerAppPostCopyWorkspace true
+			!DisablePostCopy true
+			!MalterlibBuildServerBuild true
+		}
+	}
+
 	MalterlibCloudCompatibilityTestsSupported: bool = false
 	MalterlibCloudCompatibilityTestsSupported true
 	{
@@ -681,6 +698,8 @@ Property
 			!!TargetIsExecutable true
 		}
 
+		MalterlibCloud_PerAppPostCopyWorkspace true
+
 		MalterlibLog_Severities ["Error", "Critical", "Warning", "Info"]
 		{
 			!!MalterlibLog_EnableVerboseDebugLog false
@@ -862,7 +881,14 @@ Property
 			"Target.GenerateScheme": false
 		}
 
+		// Name each bsdtar target from its post-copy project and subdirectory so matching dependencies share a target.
 		BsdTarUniqueName: string = `@(MalterlibPostCopyProject)_@(MalterlibPostCopyDestination)@(MalterlibCloudTarBinDirectory)`->Replace("/", "_")
+
+		BsdTarUniqueName2: string = ""
+		BsdTarUniqueName2 `@(MalterlibPostCopyProject2)_@(MalterlibPostCopyDestination2)@(MalterlibCloudTarBinDirectory)`->Replace("/", "_")
+		{
+			!MalterlibPostCopyProject2 undefined
+		}
 	}
 
 	%Dependency [
@@ -881,6 +907,29 @@ Property
 		}
 	]
 	{
+		Dependency.Link false
+	}
+
+	%Dependency [
+		{
+			Name: `Com_@(BsdTarUniqueName2)_bsdtar`
+			, Properties: {
+				Dependency.Target: "Com_libarchive_bsdtar"
+				, Dependency.TargetProperties: {
+					MalterlibPostCopyProject: MalterlibPostCopyProject2
+					, MalterlibPostCopyDestination: MalterlibPostCopyDestination2 / MalterlibCloudTarBinDirectory
+					, Target.Name: `Com_@(BsdTarUniqueName2)_bsdtar`
+					, Target.Group: `ExternalBinaries/@(BsdTarUniqueName2)`
+					, <<: BsdTarGenerateScheme
+				}
+			}
+		}
+	]
+	{
+		&
+		{
+			!MalterlibPostCopyProject2 undefined
+		}
 		Dependency.Link false
 	}
 
