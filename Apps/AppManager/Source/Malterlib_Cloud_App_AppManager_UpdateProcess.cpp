@@ -136,50 +136,82 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
+		CVersionManager::CVersionInformation VersionInfo;
+
 		if (!State.m_SourcePath.f_IsEmpty())
-			co_return {}; // Already specified
+		{
+			// The operator must keep the package unchanged between reading its metadata and unpacking its files.
+			auto PackageInfo = co_await fp_ReadPackageVersionInfo(State.m_SourcePath, State.m_fOnInfo);
+			if (!PackageInfo)
+				co_return {};
 
-		State.m_fOnInfo(fg_Format("Downloading version '{}' from version managers", State.m_VersionID));
+			// A copied package can have different file times from the uploaded build. Preserve the recorded installed time for the same version
+			// so the copy's file times do not change its ordering.
+			auto &Installed = *State.m_pApplication;
+			if (PackageInfo->m_VersionID == Installed.m_LastInstalledVersion && Installed.m_LastInstalledVersionInfo.m_Time.f_IsValid())
+				PackageInfo->m_VersionInfo.m_Time = Installed.m_LastInstalledVersionInfo.m_Time;
 
-		co_await fp_OnUpdateEvent(_pState, EUpdateStage::EUpdateStage_DownloadVersion, {});
-
-		if (auto pException = State.f_CheckAbort())
-			co_return pException;
-
-		CStr DownloadDirectoryRoot = State.m_pApplication->f_GetDirectory() / "TempVersionDownload";
-		CStr DownloadDirectory = DownloadDirectoryRoot / fg_FastRandomID();
-		State.m_SourcePath = DownloadDirectory;
-		State.m_AllowSourceExist[DownloadDirectoryRoot];
-
-		State.m_DownloadDirectoryCleanup = g_BlockingActorSubscription / [DownloadDirectoryRoot]
+			// The versions of another application don't compare with those the update source offers, so such a package installs its files without
+			// its version info and settings
+			auto &VersionManagerApplication = State.m_pApplication->m_Settings.m_VersionManagerApplication;
+			if (!VersionManagerApplication.f_IsEmpty() && PackageInfo->m_Application != VersionManagerApplication)
 			{
-				try
-				{
-					if (CFile::fs_FileExists(DownloadDirectoryRoot))
-						CFile::fs_DeleteDirectoryRecursive(DownloadDirectoryRoot);
-				}
-				catch (CExceptionFile const &_Exception)
-				{
-					[[maybe_unused]] auto &Exception = _Exception;
-					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up version download: {}", Exception);
-				}
-			}
-		;
+				CStr Mismatch
+					= "The package is for application '{}', but application '{}' updates from version manager application '{}'"_f
+					<< PackageInfo->m_Application
+					<< State.m_pApplication->m_Name
+					<< VersionManagerApplication
+				;
 
-		CVersionManager::CVersionInformation VersionInfo = co_await fp_DownloadApplication
-			(
-				State.m_pApplication->m_Settings.m_VersionManagerApplication
-				, State.m_VersionID
-				, DownloadDirectory
-			)
-		;
+				State.m_fOnInfo("{}, so its version info isn't applied"_f << Mismatch);
+				co_return {};
+			}
+
+			// Keep the package time for later update selection. For a selected candidate with a higher ID on the same branch, fp_FindVersion
+			// skips the final comparison against the installed timestamp.
+			State.m_VersionID = PackageInfo->m_VersionID;
+			State.m_VersionTime = PackageInfo->m_VersionInfo.m_Time;
+			VersionInfo = fg_Move(PackageInfo->m_VersionInfo);
+		}
+		else
+		{
+			State.m_fOnInfo(fg_Format("Downloading version '{}' from version managers", State.m_VersionID));
+
+			co_await fp_OnUpdateEvent(_pState, EUpdateStage::EUpdateStage_DownloadVersion, {});
+
+			if (auto pException = State.f_CheckAbort())
+				co_return pException;
+
+			CStr DownloadDirectoryRoot = State.m_pApplication->f_GetDirectory() / "TempVersionDownload";
+			CStr DownloadDirectory = DownloadDirectoryRoot / fg_FastRandomID();
+			State.m_SourcePath = DownloadDirectory;
+			State.m_AllowSourceExist[DownloadDirectoryRoot];
+
+			State.m_DownloadDirectoryCleanup = g_BlockingActorSubscription / [DownloadDirectoryRoot]
+				{
+					try
+					{
+						if (CFile::fs_FileExists(DownloadDirectoryRoot))
+							CFile::fs_DeleteDirectoryRecursive(DownloadDirectoryRoot);
+					}
+					catch (CExceptionFile const &_Exception)
+					{
+						[[maybe_unused]] auto &Exception = _Exception;
+						DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up version download: {}", Exception);
+					}
+				}
+			;
+
+			VersionInfo = co_await fp_DownloadApplication(State.m_pApplication->m_Settings.m_VersionManagerApplication, State.m_VersionID, DownloadDirectory);
+
+			State.m_fOnInfo(fg_Format("Application downloaded, unpacking"));
+		}
 
 		auto &Application = *State.m_pApplication;
 
 		if (Application.m_bDeleted)
 			co_return DMibErrorInstance("Application has been deleted, aborting");
 
-		State.m_fOnInfo(fg_Format("Application downloaded, unpacking"));
 		State.m_pVersionInfo = fg_Construct(VersionInfo);
 
 		for (auto &Tag : State.m_RequiredTags)
@@ -200,6 +232,43 @@ namespace NMib::NCloud::NAppManager
 				auto CaptureScope = co_await (g_CaptureExceptions % "Failed to get settings from version info");
 				NewSettings.f_FromVersionInfo(VersionInfo, NewChangedSettings);
 			}
+
+#ifdef DPlatformFamily_Windows
+			// Generate a password whenever the new run-as account does not exist. An update cannot change an existing account's password. Obtain
+			// it from the package or another application using the account, and refuse the update if neither supplies it, even if a failed
+			// update created the account.
+			if (!NewSettings.m_RunAsUser.f_IsEmpty() && NewSettings.m_RunAsUser != Application.m_Settings.m_RunAsUser)
+			{
+				bool bAccountExists = false;
+				{
+					auto CaptureScope = co_await (g_CaptureExceptions % "Failed to look up the account of the run-as user");
+
+					CStr UserID;
+					bAccountExists = NSys::fg_UserManagement_UserExists(mp_pUniqueUserGroup->f_GetUser(NewSettings.m_RunAsUser), UserID);
+				}
+
+				if (!bAccountExists)
+					NewSettings.m_RunAsUserPassword = fg_HighEntropyRandomID("23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz&=*!@~^") + "2Dg&";
+				else if (!(NewChangedSettings & EApplicationSetting_RunAsUserPassword))
+				{
+					NewSettings.m_RunAsUserPassword.f_Clear();
+					for (auto &pOtherApplication : mp_Applications)
+					{
+						auto &OtherSettings = pOtherApplication->m_Settings;
+						if (OtherSettings.m_RunAsUser == NewSettings.m_RunAsUser && !OtherSettings.m_RunAsUserPassword.f_IsEmpty())
+						{
+							NewSettings.m_RunAsUserPassword = OtherSettings.m_RunAsUserPassword;
+							break;
+						}
+					}
+
+					if (NewSettings.m_RunAsUserPassword.f_IsEmpty())
+						co_return DMibErrorInstance("The account of run-as user '{}' exists, but no application runs as it, so its password is unknown"_f << NewSettings.m_RunAsUser);
+				}
+			}
+			else if (!NewSettings.m_RunAsUser.f_IsEmpty() && NewSettings.m_RunAsUserPassword.f_IsEmpty())
+				NewSettings.m_RunAsUserPassword = fg_HighEntropyRandomID("23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz&=*!@~^") + "2Dg&";
+#endif
 
 			CStr Error;
 			if (!NewSettings.f_Validate(Error))
@@ -473,6 +542,10 @@ namespace NMib::NCloud::NAppManager
 		{
 			State.m_fUpdateVersionInfo();
 			bSettingsChange = true;
+
+			// Version manager subscriptions can filter out a platform that was never installed before this local update.
+			if (mp_KnownPlatforms(State.m_pApplication->m_LastInstalledVersion.m_Platform).f_WasCreated())
+				fp_VersionManagerResubscribeAll() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to resubscribe to version managers");
 		}
 
 		if (bSettingsChange)

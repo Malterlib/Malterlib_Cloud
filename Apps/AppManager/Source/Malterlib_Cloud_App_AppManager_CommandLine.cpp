@@ -757,6 +757,13 @@ namespace NMib::NCloud::NAppManager
 							, "Type"_o= ""
 							, "Description"_o= "Unique name of the application to update."
 						}
+						, "UpdateSettings?"_o=
+						{
+							// The handler supplies the default so requests from clients that predate --update-settings can omit it.
+							"Names"_o= _o["--update-settings"]
+							, "Type"_o= true
+							, "Description"_o= "Update settings with settings from the package. Defaults to true."
+						}
 					}
 					, "Parameters"_o=
 					{
