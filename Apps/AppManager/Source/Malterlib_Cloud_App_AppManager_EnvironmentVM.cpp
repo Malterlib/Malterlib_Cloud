@@ -828,8 +828,8 @@ namespace NMib::NCloud::NAppManager
 				co_return DMibErrorInstance(Error);
 			}
 
-			// Reuse the installed launch ID only when the sizes and second-resolution write times of the agent files match; a new ID keeps the installed agent from
-			// registering by it. Without provisioning the host can't install the agent, so the agent already installed in the guest keeps its ID
+			// Reuse the installed launch ID when the files match by size and second-resolution write time, or when provisioning is unavailable.
+			// A new launch ID prevents the outdated agent from registering.
 			if (!_pEnvironment->m_VMAgentLaunchID.f_IsEmpty() && (!bCanBootstrap || _pEnvironment->m_VMAgentFingerprint == _pEnvironment->m_VMAgentDesiredFingerprint))
 				_pEnvironment->m_LaunchID = _pEnvironment->m_VMAgentLaunchID;
 			else
@@ -864,6 +864,17 @@ namespace NMib::NCloud::NAppManager
 				ConnectJson["Ticket"] = CStr(Ticket.m_Ticket.f_ToStringTicket());
 				ConnectJson["HostPort"] = int64(mcp_VMAgentHostPort);
 				ConnectJson["SocketPath"] = fp_GetEnvironmentAgentSocketPath(*_pEnvironment);
+
+				// The agent must set the name before its distributed identity reads it.
+				{
+					CStr HostNameError;
+					ConnectJson["EnvironmentHostName"] = fp_GetEnvironmentHostName(*_pEnvironment, HostNameError);
+					if (!HostNameError.f_IsEmpty())
+					{
+						_pEnvironment->f_SetStatus(HostNameError, CAppManagerInterface::EStatusSeverity_Error);
+						co_return DMibErrorInstance(HostNameError);
+					}
+				}
 
 				ConnectSettings = ConnectJson.f_ToString();
 			}
@@ -958,6 +969,8 @@ namespace NMib::NCloud::NAppManager
 
 		_pEnvironment->f_SetStatus("VM running, setting up the agent", CAppManagerInterface::EStatusSeverity_Warning);
 
+		// A guest agent that registers before provisioning keeps its running host name. A renamed host is reflected after setup and the next
+		// guest agent start.
 		if (!_pEnvironment->f_IsStarted())
 		{
 			// SSH installation requires saved provisioning with Remote Login enabled in its settings. Otherwise, wait for an agent already
@@ -1373,8 +1386,9 @@ namespace NMib::NCloud::NAppManager
 			AgentFileList += NStr::fg_StrEscapeBashSingleQuotes(File);
 		}
 
-		// The agent reads its connect settings when it starts. The ticket changes with every start and is not part of the
-		// identity
+		// Address and launch ID changes require an agent restart. During SSH bootstrap, refresh the ticket for the agent's next request even
+		// when keeping the running daemon. A refreshed host name takes effect at the next agent startup, including when the agent registered
+		// while bootstrap was still running.
 		CStr ConnectIdentity;
 		{
 			auto CaptureScope = co_await (g_CaptureExceptions % "Failed to parse the agent connect settings");

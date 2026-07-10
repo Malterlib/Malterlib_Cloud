@@ -2357,6 +2357,167 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpectFalse(Deferral.f_Defers(fAt(c_Limit * 2 + 10)));
 		}
 	};
+
+	DMibTestSuite("Hosts File")
+	{
+		{
+			DMibTestPath("Alias");
+			DMibExpectTrue
+				(
+					fg_AppManager_HostsFileHasHostName
+					(
+						"127.0.0.1\tlocalhost\n"
+						"127.0.1.1 Host-Env host-env.local\n"
+						, "host-env"
+					)
+				)
+			;
+		}
+
+		{
+			DMibTestPath("Empty");
+			DMibExpectFalse(fg_AppManager_HostsFileHasHostName("", "host-env"));
+		}
+
+		{
+			DMibTestPath("Longer Name");
+			DMibExpectFalse(fg_AppManager_HostsFileHasHostName("127.0.0.1 localhost host-env2\n", "host-env"));
+		}
+
+		{
+			DMibTestPath("Address Only");
+			DMibExpectFalse(fg_AppManager_HostsFileHasHostName("host-env localhost\n", "host-env"));
+		}
+
+		{
+			DMibTestPath("Comment");
+			DMibExpectFalse
+				(
+					fg_AppManager_HostsFileHasHostName
+					(
+						"# host-env\n"
+						"127.0.0.1 localhost #host-env\n"
+						, "host-env"
+					)
+				)
+			;
+		}
+
+		{
+			DMibTestPath("Name Before Comment");
+			DMibExpectTrue(fg_AppManager_HostsFileHasHostName("127.0.0.1 host-env# Environment\n", "host-env"));
+		}
+	};
+
+	DMibTestSuite("Environment Host Name")
+	{
+		{
+			DMibTestPath("Plain");
+			DMibExpect(fg_AppManager_EnvironmentHostName("Host", "Env"), ==, "Host-Env");
+		}
+
+		{
+			DMibTestPath("Sanitized Names Stay Apart");
+
+			CStr Dotted = fg_AppManager_EnvironmentHostName("Host", "api.blue");
+			DMibExpectTrue(Dotted.f_StartsWith("Host-api-blue-"));
+			DMibExpect(Dotted, !=, fg_AppManager_EnvironmentHostName("Host", "api-blue"));
+		}
+
+		{
+			DMibTestPath("Long Computer Name");
+
+			// The truncated computer label would end with a hyphen when making room for the environment and hash.
+			CStr Computer;
+			for (umint iCharacter = 0; iCharacter < 45; ++iCharacter)
+				Computer += "a";
+			Computer += "-bcdefghijklmnop";
+
+			CStr HostName = fg_AppManager_EnvironmentHostName(Computer, "Env");
+			DMibExpect(HostName.f_GetLen(), <=, 63u);
+			DMibExpectTrue(HostName.f_StartsWith(Computer.f_Left(45) + "-Env-"));
+			DMibExpectFalse(HostName.f_StartsWith("-"));
+			DMibExpectFalse(HostName.f_Find("--") >= 0);
+		}
+
+		{
+			DMibTestPath("Shortened Computer Name Stays Apart");
+
+			// These pairs would generate the same label without the hash.
+			CStr Computer = "development-node-eu-west-01";
+			CStr Short = fg_AppManager_EnvironmentHostName(Computer, "analytics-warehouse-us-east-prod-01");
+			CStr Long = fg_AppManager_EnvironmentHostName(Computer, "eu-west-01-analytics-warehouse-us-east-prod-01");
+			DMibExpect(Short, ==, "development-node-eu-west-01-analytics-warehouse-us-east-prod-01");
+			DMibExpect(Short, !=, Long);
+			DMibExpect(Long.f_GetLen(), <=, 63u);
+		}
+
+		{
+			DMibTestPath("Hosts With Shortened Computer Names Stay Apart");
+
+			// Both computer names truncate to production-worker.
+			CStr First = fg_AppManager_EnvironmentHostName("production-worker-us-east-001", "analytics-warehouse-us-east-prod-01");
+			CStr Second = fg_AppManager_EnvironmentHostName("production-worker-us-east-002", "analytics-warehouse-us-east-prod-01");
+			DMibExpectTrue(First.f_StartsWith("production-worker-analytics-"));
+			DMibExpect(First, !=, Second);
+			DMibExpect(First.f_GetLen(), <=, 63u);
+		}
+
+		{
+			DMibTestPath("Long Environment Names Stay Apart");
+
+			// A 63-character first label exercises truncation of the environment name.
+			CStr Start;
+			for (umint iCharacter = 0; iCharacter < 63; ++iCharacter)
+				Start += "a";
+
+			CStr First = fg_AppManager_EnvironmentHostName("Host", Start + ".first");
+			CStr Second = fg_AppManager_EnvironmentHostName("Host", Start + ".second");
+			DMibExpect(First, !=, Second);
+			DMibExpect(First.f_GetLen(), <=, 63u);
+			DMibExpect(Second.f_GetLen(), <=, 63u);
+			DMibExpectTrue(First.f_StartsWith("Host-"));
+
+			// These inputs collide under DJB2.
+			DMibExpect(fg_AppManager_EnvironmentHostName("Host", Start + ".Aq"), !=, fg_AppManager_EnvironmentHostName("Host", Start + ".BP"));
+
+			CStr Undotted = fg_AppManager_EnvironmentHostName("Host", Start);
+			DMibExpect(Undotted.f_GetLen(), <=, 63u);
+			DMibExpectTrue(Undotted.f_StartsWith("Host-"));
+		}
+
+		{
+			DMibTestPath("Shared Host Name");
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--uts=host"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--uts", "host"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({}, "container:Other"));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=container:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network", "container:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--net=container:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=name=container:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({}, "name=container:Other"));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=NAME=container:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=alias=a, name = container:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=\"name=container:Other\""}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=name=CONTAINER:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({}, "Name=Container:Other"));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({}, "CONTAINER:Other"));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({"--network=name=bridge,alias=container:Other"}, ""));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({"--network=bridge"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({}, "host"));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=host"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--net", "host"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=name=Host"}, ""));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({}, "hostnet"));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({"--uts", "private"}, "bridge"));
+
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({"--uts=host", "--uts="}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--uts=private", "--uts", "host"}, ""));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({"--network=name=container:Other,name=bridge"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=name=bridge,name=container:Other"}, ""));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({}, "name=container:Other,name=bridge"));
+		}
+	};
 }
 
 DMibTestRegister(CAppManager_Environment_Tests, Malterlib::Cloud);
