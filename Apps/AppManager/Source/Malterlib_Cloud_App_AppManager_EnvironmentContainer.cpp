@@ -25,6 +25,13 @@ namespace NMib::NCloud
 		Arguments.f_Insert("--user");
 		Arguments.f_Insert("0:0");
 
+		// Docker also resolves this name on user-defined networks. The administrator sharing the network chooses the host and environment names.
+		if (!_Launch.m_Hostname.f_IsEmpty())
+		{
+			Arguments.f_Insert("--hostname");
+			Arguments.f_Insert(_Launch.m_Hostname);
+		}
+
 		if (_Launch.m_bReadOnly)
 		{
 			Arguments.f_Insert("--read-only");
@@ -134,7 +141,12 @@ namespace NMib::NCloud::NAppManager
 {
 	CStr CAppManagerActor::fp_GetContainerRuntimeExecutable(TCSharedPointer<CEnvironment> const &_pEnvironment)
 	{
-		auto &Runtime = _pEnvironment->m_Settings.m_ContainerRuntime;
+		return fsp_GetContainerRuntimeExecutable(_pEnvironment->m_Settings);
+	}
+
+	CStr CAppManagerActor::fsp_GetContainerRuntimeExecutable(CEnvironmentSettings const &_Settings)
+	{
+		auto &Runtime = _Settings.m_ContainerRuntime;
 
 		if (Runtime.f_IsEmpty())
 		{
@@ -1011,8 +1023,9 @@ namespace NMib::NCloud::NAppManager
 	}
 
 	// The container gets the host-written agent directory read-only, its data storage read-write and nothing else of the host but the agent socket
-	// and the extra mounts the host allowed. Everything the agent and the applications write lives in the data storage
-	auto CAppManagerActor::fp_BuildEnvironmentContainerLaunch(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_AgentExecutableName) -> CAppManagerContainerLaunch
+	// and the extra mounts the host allowed. Sets o_Error when the launch can't be built
+	auto CAppManagerActor::fp_BuildEnvironmentContainerLaunch(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_AgentExecutableName, CStr &o_Error)
+		-> CAppManagerContainerLaunch
 	{
 		auto &Settings = _pEnvironment->m_Settings;
 
@@ -1023,6 +1036,13 @@ namespace NMib::NCloud::NAppManager
 
 		CAppManagerContainerLaunch Launch;
 		Launch.m_ContainerName = fp_GetContainerName(_pEnvironment);
+
+		// Set the name at creation because Docker's default capabilities prevent guest renaming. The name distinguishes hosts, while multiple
+		// AppManagers on a host may share it.
+		Launch.m_Hostname = fp_GetEnvironmentHostName(*_pEnvironment, o_Error);
+		if (!o_Error.f_IsEmpty())
+			return {};
+
 		Launch.m_Image = Settings.m_ContainerImage;
 		Launch.m_MemoryLimitMB = Settings.m_MemoryLimitMB;
 		Launch.m_CPULimit = Settings.m_CPULimit;
@@ -1069,9 +1089,8 @@ namespace NMib::NCloud::NAppManager
 				Launch.m_AddHosts[Host] = "host-gateway";
 		}
 
-		// The agent identity and host id come from the deployment settings next
-		// to the agent executable, not from the environment: the container
-		// environment is inherited by everything running inside it
+		// Other container processes can inherit the environment. Pass only launch and connection parameters there, and keep the agent identity
+		// in its deployment settings.
 		Launch.m_PassEnvironment =
 			{
 				"MalterlibDistributedAppInterfaceServerAddress"

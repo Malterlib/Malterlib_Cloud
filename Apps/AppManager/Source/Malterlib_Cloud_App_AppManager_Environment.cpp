@@ -13,6 +13,133 @@
 
 namespace NMib::NCloud
 {
+	namespace
+	{
+		// Replace invalid DNS-label characters and trim hyphens from both ends.
+		NStr::CStr fg_SanitizeHostNameLabel(NStr::CStr const &_Name)
+		{
+			NStr::CStr Sanitized;
+			for (ch8 const *pChar = _Name.f_GetStr(); *pChar; ++pChar)
+			{
+				ch8 Char = *pChar;
+				bool bValid = (Char >= 'a' && Char <= 'z') || (Char >= 'A' && Char <= 'Z') || (Char >= '0' && Char <= '9') || Char == '-';
+
+				ch8 Append[2] = {bValid ? Char : ch8('-'), 0};
+				Sanitized += Append;
+			}
+
+			while (Sanitized.f_StartsWith("-"))
+				Sanitized = Sanitized.f_Extract(1);
+			while (Sanitized.f_EndsWith("-"))
+				Sanitized = Sanitized.f_Left(Sanitized.f_GetLen() - 1);
+
+			return Sanitized;
+		}
+	}
+
+	// Returns one DNS label of at most 63 bytes. Prefix the environment label with the sanitized computer name when any of that name remains.
+	// Append a hash of both inputs if either name is truncated or sanitizing changes the environment name. Distributed host IDs distinguish
+	// pairs even when their display names match.
+	NStr::CStr fg_AppManager_EnvironmentHostName(NStr::CStr const &_ComputerName, NStr::CStr const &_EnvironmentName)
+	{
+		using namespace NStr;
+
+		constexpr umint c_MaxLabelLength = 63;
+		constexpr umint c_MaxEnvironmentLength = c_MaxLabelLength - 17;
+
+		CStr FullComputer = fg_SanitizeHostNameLabel(_ComputerName);
+		CStr Environment = fg_SanitizeHostNameLabel(_EnvironmentName);
+		if
+		(
+			Environment != _EnvironmentName
+			|| Environment.f_GetLen() > c_MaxEnvironmentLength
+			|| (!FullComputer.f_IsEmpty() && FullComputer.f_GetLen() + 1 + Environment.f_GetLen() > c_MaxLabelLength)
+		)
+		{
+			CStr HashData = _ComputerName + "\n" + _EnvironmentName;
+			CStr Hash = NCryptography::CHash_SHA256::fs_DigestFromData(HashData.f_GetStr(), HashData.f_GetLen()).f_GetString().f_Left(12);
+			if (Environment.f_GetLen() + 1 + Hash.f_GetLen() > c_MaxEnvironmentLength)
+				Environment = fg_SanitizeHostNameLabel(Environment.f_Left(c_MaxEnvironmentLength - 1 - Hash.f_GetLen()));
+
+			Environment = Environment.f_IsEmpty() ? Hash : CStr("{}-{}"_f << Environment << Hash);
+		}
+
+		CStr Computer = fg_SanitizeHostNameLabel(FullComputer.f_Left(c_MaxLabelLength - Environment.f_GetLen() - 1));
+		if (Computer.f_IsEmpty())
+			return Environment;
+
+		return "{}-{}"_f << Computer << Environment;
+	}
+
+	// Docker rejects an explicit host name when sharing the host UTS namespace or another container's network. Renaming inside the host UTS
+	// namespace would rename the host. With host networking, Docker can copy the host's hosts file when no extra hosts are supplied. Extra
+	// arguments can select these modes.
+	bool fg_AppManager_ContainerSharesHostName(NContainer::TCVector<NStr::CStr> const &_ExtraArguments, NStr::CStr const &_Network)
+	{
+		// Docker parses the key=value network syntax as CSV. Use the last name field after trimming and case folding.
+		auto fSharesNetworkHostName = [](NStr::CStr const &_Value)
+			{
+				if (_Value.f_Find("=") < 0)
+					return _Value.f_StartsWith("container:") || _Value == "host";
+
+				NStr::CStr Name;
+				for (auto &Field : _Value.f_Split(","))
+				{
+					NStr::CStr Trimmed = Field.f_Trim().f_LowerCase();
+					if (Trimmed.f_GetLen() >= 2 && Trimmed.f_StartsWith("\"") && Trimmed.f_EndsWith("\""))
+						Trimmed = Trimmed.f_Extract(1, Trimmed.f_GetLen() - 2);
+
+					aint iEquals = Trimmed.f_Find("=");
+					if (iEquals < 0)
+						continue;
+
+					NStr::CStr Key = Trimmed.f_Left(iEquals).f_Trim();
+					NStr::CStr NetworkValue = Trimmed.f_Extract(iEquals + 1).f_Trim();
+					if (Key == "name")
+						Name = NetworkValue;
+				}
+
+				return Name.f_StartsWith("container:") || Name == "host";
+			}
+		;
+
+		if (fSharesNetworkHostName(_Network))
+			return true;
+
+		auto fOptionValue = [&](umint _iArgument, NStr::CStr const &_Option, NStr::CStr &o_Value)
+			{
+				auto &Argument = _ExtraArguments[_iArgument];
+				if (Argument.f_StartsWith(_Option + "="))
+				{
+					o_Value = Argument.f_Extract(_Option.f_GetLen() + 1);
+					return true;
+				}
+
+				if (Argument == _Option && _iArgument + 1 < _ExtraArguments.f_GetLen())
+				{
+					o_Value = _ExtraArguments[_iArgument + 1];
+					return true;
+				}
+
+				return false;
+			}
+		;
+
+		// Use the last --uts option, matching Docker's precedence.
+		NStr::CStr UTS;
+		for (umint iArgument = 0; iArgument < _ExtraArguments.f_GetLen(); ++iArgument)
+		{
+			NStr::CStr Value;
+			if (fOptionValue(iArgument, "--uts", Value))
+				UTS = Value;
+
+			if ((fOptionValue(iArgument, "--network", Value) || fOptionValue(iArgument, "--net", Value)) && fSharesNetworkHostName(Value))
+				return true;
+		}
+
+		return UTS == "host";
+	}
+
 	// Returns encoded AutoUpdate settings or an empty string for monitoring only. Local agents share the host OS, and read-only containers
 	// cannot install packages.
 	NStr::CStr fg_AppManager_EnvironmentAgentAutoUpdateConfig(CAppManagerInterface::EEnvironmentType _Type, bool _bReadOnly, NEncoding::CEJsonSortedYaml const &_HostConfig)
@@ -4253,13 +4380,26 @@ namespace NMib::NCloud::NAppManager
 				}
 
 				LaunchExecutable = fp_GetContainerRuntimeExecutable(_pEnvironment);
-				CAppManagerContainerLaunch ContainerLaunch = fp_BuildEnvironmentContainerLaunch(_pEnvironment, CFile::fs_GetFile(AgentExecutable));
+				CStr LaunchError;
+				CAppManagerContainerLaunch ContainerLaunch = fp_BuildEnvironmentContainerLaunch(_pEnvironment, CFile::fs_GetFile(AgentExecutable), LaunchError);
+				if (!LaunchError.f_IsEmpty())
+				{
+					_pEnvironment->f_SetStatus(LaunchError, CAppManagerInterface::EStatusSeverity_Error);
+					co_return DMibErrorInstance(LaunchError);
+				}
+
 				TCVector<CStr> RunArguments = fg_AppManager_BuildContainerRunArguments(ContainerLaunch);
 
-				// A reused container keeps its creation-time process environment, so a changed agent address or host ID recreates it
+				// A reused container retains its creation-time process environment. Changes to the agent address or host ID require recreation.
+				// The generated host name is excluded from the fingerprint and applies only at the next creation. Extra runtime arguments still
+				// contribute to the fingerprint.
 				CStr FingerprintData = LaunchExecutable;
-				for (auto &Argument : RunArguments)
-					FingerprintData += "\n" + Argument;
+				{
+					auto FingerprintLaunch = ContainerLaunch;
+					FingerprintLaunch.m_Hostname.f_Clear();
+					for (auto &Argument : fg_AppManager_BuildContainerRunArguments(FingerprintLaunch))
+						FingerprintData += "\n" + Argument;
+				}
 				FingerprintData += "\n" + AgentAddress.f_Encode();
 				FingerprintData += "\n" + mp_State.m_HostID;
 				CStr Fingerprint = NCryptography::CHash_SHA256::fs_DigestFromData(FingerprintData.f_GetStr(), FingerprintData.f_GetLen()).f_GetString();
@@ -4499,6 +4639,35 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+	// Sets o_Error and returns an empty name if reading the computer name fails.
+	CStr CAppManagerActor::fp_GetEnvironmentHostName(CEnvironment const &_Environment, CStr &o_Error)
+	{
+		// A Local agent uses the host's own name because it runs directly on the host.
+		if (_Environment.m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Local)
+			return {};
+
+		auto &Settings = _Environment.m_Settings;
+		if (Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container && fg_AppManager_ContainerSharesHostName(Settings.m_ContainerExtraArguments, Settings.m_ContainerNetwork))
+			return {};
+
+		// The Apple runtime names the host after the container and lacks a host name option. Its default capabilities also prevent the agent
+		// from renaming it.
+		if (Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container && fsp_GetContainerRuntimeExecutable(Settings) == "container")
+			return {};
+
+		// The generated host name is excluded from the container fingerprint. Containers use it at creation, and a VM agent reads it from its
+		// connection settings at daemon startup.
+		try
+		{
+			return fg_AppManager_EnvironmentHostName(NProcess::NPlatform::fg_Process_GetComputerName(), _Environment.m_Name);
+		}
+		catch (CException const &_Exception)
+		{
+			o_Error = "Failed to get the computer name for the host name of environment '{}': {}"_f << _Environment.m_Name << _Exception;
+			return {};
+		}
+	}
+
 	void CAppManagerActor::fp_SendEnvironmentAgentConfig(CEnvironment &_Environment)
 	{
 		if (!_Environment.m_AgentInterface)
@@ -4603,8 +4772,6 @@ namespace NMib::NCloud::NAppManager
 
 		_pEnvironment->m_AgentInterface = fg_Move(_Interface);
 
-		// The agent monitors the environment with the update settings inherited
-		// from this AppManager
 		fp_SendEnvironmentAgentConfig(*_pEnvironment);
 
 		_pEnvironment->m_bStarted = true;
