@@ -44,6 +44,9 @@
 		}
 		MalterlibTargetNameType "Normal"
 		MalterlibCloudVersionInfo_Executable ""
+
+		// The host monitor needs patch and reboot tools that minimal images may omit.
+		MalterlibCloudVersionInfo_OSDependencies {ubuntu: ["update-notifier-common", "needrestart"]}
 	}
 	Target
 	{

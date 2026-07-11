@@ -1,6 +1,8 @@
 // Copyright © Unbroken AB
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <Mib/Concurrency/LogError>
+
 #include "Malterlib_Cloud_App_AppManager.h"
 
 namespace NMib::NCloud
@@ -424,6 +426,27 @@ namespace NMib::NCloud::NAppManager
 
 		if (Script.f_IsEmpty())
 			co_return {};
+
+		// Wait for host admission before starting an installation that could be interrupted by a stop or reboot and leave packages broken.
+		if (mp_bEnvironmentAgent && !mp_EnvironmentHostActor)
+			co_return DMibErrorInstance("Not connected to the environment host, which admits the installation");
+
+		++mp_nEnvironmentOSDependencyInstalls;
+		auto ReportFinished = g_OnScopeExit / [this]
+			{
+				--mp_nEnvironmentOSDependencyInstalls;
+				if (mp_bEnvironmentAgent)
+					fp_ReportEnvironmentBusyToHost() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to report the environment update state");
+			}
+		;
+
+		// Send the completion report even if the start report failed. A timeout does not establish that the host never received it.
+		if (mp_bEnvironmentAgent)
+		{
+			auto ReportResult = co_await fp_ReportEnvironmentBusyToHost().f_Wrap();
+			if (!ReportResult)
+				co_return DMibErrorInstance("The environment host did not admit the installation: {}"_f << ReportResult.f_GetExceptionStr());
+		}
 
 		CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable("/bin/sh", fg_CreateVector<CStr>("-ec", Script), mp_State.m_RootDirectory, {});
 		LaunchParams.m_bMergeEnvironment = true;

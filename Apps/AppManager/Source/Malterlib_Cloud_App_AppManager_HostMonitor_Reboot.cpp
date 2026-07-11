@@ -52,9 +52,9 @@ namespace NMib::NCloud::NAppManager
 
 	NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> CAppManagerActor::fp_HostMonitorRebootNeededFunctor(NEncoding::CEJsonSorted const &_AutoUpdateConfig)
 	{
-		return g_ActorFunctor / [this, RebootSchedule = fg_ParseRebootSchedule(_AutoUpdateConfig)]() -> TCFuture<void>
+		return g_ActorFunctor / [this, RebootSchedule = fg_ParseRebootSchedule(_AutoUpdateConfig), Generation = mp_HostMonitorGeneration]() -> TCFuture<void>
 			{
-				if (mp_bRebootScheduled)
+				if (mp_bRebootScheduled || Generation != mp_HostMonitorGeneration)
 					co_return {};
 
 				mp_bRebootScheduled = true;
@@ -78,17 +78,59 @@ namespace NMib::NCloud::NAppManager
 
 					auto TimeoutAbortable = co_await fg_TimeoutAbortable(RebootInSeconds);
 
-					mp_RebootScheduleTimerSubscrption = fg_Move(TimeoutAbortable.m_Subscription);
+					// Replacement cancels the existing timer. Any later restart is scheduled under the new configuration. The replaced monitor's
+					// pending wait must fail.
+					if (Generation != mp_HostMonitorGeneration)
+						co_await TimeoutAbortable.m_Subscription->f_Destroy();
+					else
+						mp_RebootScheduleTimerSubscrption = fg_Move(TimeoutAbortable.m_Subscription);
 
 					co_await fg_Move(TimeoutAbortable.m_Future);
 				}
 				else
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Rebooting at once");
 
-				mp_State.m_StateDatabase.m_Data["LastHostMonitorReboot"] = CTime::fs_NowUTC();
-				co_await (mp_State.m_StateDatabase.f_Save() % "Failed to save state database");
+				// Restart scheduling belongs to the new monitor after replacement. Do not clear its scheduled flag when a request from the old
+				// monitor returns.
+				auto OnResume = co_await fg_OnResume
+					(
+						[&]() -> CExceptionPointer
+						{
+							if (Generation != mp_HostMonitorGeneration)
+								return DMibErrorInstance("The host monitor was replaced");
 
-				co_await fp_Reboot(false);
+							return {};
+						}
+					)
+				;
+
+				// An accepted request can fail or be cancelled while the host coordinates operations. Count the restart only when the agent
+				// starts again.
+				if (mp_bEnvironmentAgent)
+				{
+					mp_State.m_StateDatabase.m_Data["PendingHostMonitorReboot"] = CTime::fs_NowUTC();
+					if (auto SaveResult = co_await mp_State.m_StateDatabase.f_Save().f_Wrap(); !SaveResult)
+					{
+						mp_bRebootScheduled = false;
+
+						co_return DMibErrorInstance("Failed to save state database: {}"_f << SaveResult.f_GetExceptionStr());
+					}
+
+					auto Result = co_await fp_RequestEnvironmentRestartFromHost().f_Wrap();
+
+					// A later patch cycle can retry because the host can abort an accepted restart.
+					mp_bRebootScheduled = false;
+
+					if (!Result)
+						co_return Result.f_GetException();
+				}
+				else
+				{
+					mp_State.m_StateDatabase.m_Data["LastHostMonitorReboot"] = CTime::fs_NowUTC();
+					co_await (mp_State.m_StateDatabase.f_Save() % "Failed to save state database");
+
+					co_await fp_Reboot(false);
+				}
 
 				co_return {};
 			}

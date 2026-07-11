@@ -10,8 +10,9 @@
 
 namespace NMib::NCloud::NAppManager
 {
-	TCFuture<void> CAppManagerActor::fp_InitHostMonitor()
+	TCFuture<void> CAppManagerActor::fp_InitHostMonitor(CEJsonSorted _AutoUpdateConfig)
 	{
+		++mp_HostMonitorGeneration;
 		mp_HostMonitor = fg_Construct(mp_SensorStore, mp_LogStore, mp_DatabaseActor, mp_LogMetadata, mp_SensorMetadata);
 
 		auto OnResume = co_await fg_OnResume
@@ -39,33 +40,152 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		if (auto pAutoUpdate = mp_State.m_ConfigDatabase.m_Data.f_GetMember("AutoUpdate", EJsonType_Object))
+		if (_AutoUpdateConfig.f_IsObject())
 		{
-			if (pAutoUpdate->f_GetMemberValue("NormalUpdates", false).f_Boolean())
+			if (_AutoUpdateConfig.f_GetMemberValue("NormalUpdates", false).f_Boolean())
 				Config.m_AutomaticUpdateFlags |= CHostMonitor::EAutomaticUpdatesFlag::mc_NormalUpdates;
 
-			if (pAutoUpdate->f_GetMemberValue("SecurityUpdates", false).f_Boolean())
+			if (_AutoUpdateConfig.f_GetMemberValue("SecurityUpdates", false).f_Boolean())
 				Config.m_AutomaticUpdateFlags |= CHostMonitor::EAutomaticUpdatesFlag::mc_SecurityUpdates;
 
-			if (pAutoUpdate->f_GetMemberValue("AutomaticReboot", false).f_Boolean())
+			if (_AutoUpdateConfig.f_GetMemberValue("AutomaticReboot", false).f_Boolean())
 			{
 				Config.m_AutomaticUpdateFlags |= CHostMonitor::EAutomaticUpdatesFlag::mc_AutomaticReboot;
-				Config.m_fOnRebootNeeded = fp_HostMonitorRebootNeededFunctor(CEJsonSorted::fs_FromCompatible(*pAutoUpdate));
+				Config.m_fOnRebootNeeded = fp_HostMonitorRebootNeededFunctor(_AutoUpdateConfig);
 			}
 		}
+
+		// Package managers hold exclusive locks. Serialize dependency installs with patching. The host must admit patches before they start so
+		// it can defer reboots and stops, and it closes admission when stopping the environment. Replace the monitor only outside patch
+		// installation and discard an older monitor's results after suspension.
+		Config.m_fOnPatchingChanged = g_ActorFunctor / [this, Generation = mp_HostMonitorGeneration](bool _bPatching) -> TCFuture<void>
+			{
+				if (Generation != mp_HostMonitorGeneration)
+					co_return DMibErrorInstance("The host monitor was replaced");
+
+				if (_bPatching)
+				{
+					auto Sequence = co_await mp_OSDependenciesSequencer.f_Sequence();
+					if (Generation != mp_HostMonitorGeneration)
+					{
+						co_await Sequence->f_Destroy();
+						co_return DMibErrorInstance("The host monitor was replaced");
+					}
+
+					mp_PatchingOSDependenciesSequence = fg_Move(Sequence);
+				}
+				else if (mp_PatchingOSDependenciesSequence)
+				{
+					co_await fg_Exchange(mp_PatchingOSDependenciesSequence, nullptr)->f_Destroy();
+					if (Generation != mp_HostMonitorGeneration)
+						co_return DMibErrorInstance("The host monitor was replaced");
+				}
+
+				if (!mp_bEnvironmentAgent)
+					co_return {};
+
+				if (_bPatching && !mp_EnvironmentHostActor)
+				{
+					co_await fg_Exchange(mp_PatchingOSDependenciesSequence, nullptr)->f_Destroy();
+					fp_ApplyPendingHostMonitorConfig();
+					co_return DMibErrorInstance("Not connected to the environment host");
+				}
+
+				mp_bEnvironmentPatching = _bPatching;
+				if (!_bPatching)
+					fp_ApplyPendingHostMonitorConfig();
+
+				auto Result = co_await fp_ReportEnvironmentBusyToHost().f_Wrap();
+				if (!Result && _bPatching && Generation == mp_HostMonitorGeneration)
+				{
+					mp_bEnvironmentPatching = false;
+					if (mp_PatchingOSDependenciesSequence)
+						co_await fg_Exchange(mp_PatchingOSDependenciesSequence, nullptr)->f_Destroy();
+
+					// A timed-out report may still have reached the host.
+					fp_ReportEnvironmentBusyToHost() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to report the environment update state");
+					fp_ApplyPendingHostMonitorConfig();
+				}
+
+				co_return Result;
+			}
+		;
+
+		if (mp_bEnvironmentAgent)
+		{
+			// A container uses the kernel of its host or outer VM, so skip the kernel reboot check.
+			Config.m_bKernelManagedExternally = mp_bEnvironmentContainer;
+
+			// Treat missing apt-check as unknown in containers and guests configured to install patches automatically. The agent's Ubuntu
+			// dependencies supply it. Local agents receive no automatic patch settings.
+			Config.m_bPatchCheckRequired
+				= mp_bEnvironmentContainer
+				|| fg_IsSet(Config.m_AutomaticUpdateFlags, CHostMonitor::EAutomaticUpdatesFlag::mc_NormalUpdates)
+				|| fg_IsSet(Config.m_AutomaticUpdateFlags, CHostMonitor::EAutomaticUpdatesFlag::mc_SecurityUpdates)
+			;
+
+			Config.m_fPackageManagerTurn = g_ActorFunctor / [this]() -> TCFuture<CActorSubscription>
+				{
+					co_return co_await mp_OSDependenciesSequencer.f_Sequence();
+				}
+			;
+
+			// Containers lack a timer to refresh package indexes. The patch check needs fresh indexes even in monitor-only mode. Report pending
+			// patches as unknown when the required check is unavailable or the index refresh fails.
+			Config.m_bRefreshPackageIndexes = mp_bEnvironmentContainer;
+		}
+
+#ifndef DPlatformFamily_Linux
+		if
+		(
+			mp_bEnvironmentAgent
+			&&
+			(
+				fg_IsSet(Config.m_AutomaticUpdateFlags, CHostMonitor::EAutomaticUpdatesFlag::mc_NormalUpdates)
+				|| fg_IsSet(Config.m_AutomaticUpdateFlags, CHostMonitor::EAutomaticUpdatesFlag::mc_SecurityUpdates)
+			)
+		)
+		{
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "The environment host configures automatic OS updates, which only Linux environments install");
+		}
+#endif
 
 		auto InitResult = co_await mp_HostMonitor(&CHostMonitor::f_Init, fg_Move(Config));
 		mp_OsName = InitResult.m_OsName;
 
 		{
 			CHostMonitor::CMonitorPathOptions PathOptions;
-			PathOptions.m_Path = mp_State.m_RootDirectory;
+
+			// Monitor the root filesystem because OS updates and other writes outside application storage can fill it.
+			if (mp_bEnvironmentAgent)
+				PathOptions.m_Path = "/";
+			else
+				PathOptions.m_Path = mp_State.m_RootDirectory;
 
 			auto MonitorResult = co_await mp_HostMonitor(&CHostMonitor::f_MonitorPath, PathOptions).f_Wrap();
 			if (MonitorResult)
 				mp_MainDirectoryMonitorSubscription = fg_Move(*MonitorResult);
 			else
 				DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to monitor main directory: {}", MonitorResult.f_GetExceptionStr());
+		}
+
+		// Monitor environment-managed application storage separately because it lives on its own volume.
+		if (mp_bEnvironmentAgent && !mp_EnvironmentDataRoot.f_IsEmpty())
+		{
+			auto DataRootResult = co_await fp_EnsureEnvironmentDataRoot().f_Wrap();
+			if (DataRootResult)
+			{
+				CHostMonitor::CMonitorPathOptions PathOptions;
+				PathOptions.m_Path = mp_EnvironmentDataRoot;
+
+				auto MonitorResult = co_await mp_HostMonitor(&CHostMonitor::f_MonitorPath, PathOptions).f_Wrap();
+				if (MonitorResult)
+					mp_EnvironmentDataRootMonitorSubscription = fg_Move(*MonitorResult);
+				else
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to monitor the environment data root: {}", MonitorResult.f_GetExceptionStr());
+			}
+			else
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to prepare the environment data root for monitoring: {}", DataRootResult.f_GetExceptionStr());
 		}
 
 		{
@@ -85,6 +205,93 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::fp_ConfigureHostMonitorFromHost(CStr _AutoUpdateConfig)
+	{
+		auto SequenceSubscription = co_await mp_HostMonitorConfigureSequencer.f_Sequence();
+
+		if (mp_HostMonitor && _AutoUpdateConfig == mp_AppliedHostMonitorConfig)
+		{
+			mp_PendingHostMonitorConfig.f_Clear();
+			co_return {};
+		}
+
+		// Destroying the monitor interrupts the package manager and can leave packages broken. Defer replacement until patching ends.
+		if (mp_HostMonitor && (mp_bEnvironmentPatching || mp_PatchingOSDependenciesSequence))
+		{
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Restarting the host monitor with a changed configuration from the environment host once its patching ends");
+			mp_PendingHostMonitorConfig = fg_Move(_AutoUpdateConfig);
+			co_return {};
+		}
+
+		mp_PendingHostMonitorConfig.f_Clear();
+
+		CEJsonSorted Config;
+		if (!_AutoUpdateConfig.f_IsEmpty())
+		{
+			auto CaptureScope = co_await (g_CaptureExceptions % "Failed to parse the host monitor configuration from the environment host");
+
+			Config = CEJsonSorted::fs_FromString(_AutoUpdateConfig);
+		}
+
+		// Host monitor configuration is fixed at initialization.
+		if (mp_HostMonitor)
+		{
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Restarting the host monitor with a changed configuration from the environment host");
+
+			// A replaced monitor must discard any results from in-flight calls.
+			++mp_HostMonitorGeneration;
+
+			mp_MainDirectoryMonitorSubscription = {};
+			mp_EnvironmentDataRootMonitorSubscription = {};
+			mp_MainConfigFileMonitorSubscription = {};
+
+			// The old restart timer reflects settings that no longer apply.
+			if (mp_RebootScheduleTimerSubscrption)
+			{
+				co_await fg_Exchange(mp_RebootScheduleTimerSubscrption, nullptr)->f_Destroy().f_Wrap()
+					> fg_LogError("Malterlib/Cloud/AppManager", "Failed to cancel the scheduled environment restart")
+				;
+			}
+			mp_bRebootScheduled = false;
+
+			co_await fg_Move(mp_HostMonitor).f_Destroy().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to destroy the host monitor");
+		}
+
+		auto InitResult = co_await fp_InitHostMonitor(fg_Move(Config)).f_Wrap();
+		if (!InitResult)
+		{
+			// A configuration that failed initialization remains eligible for retry.
+			if (mp_HostMonitor)
+				co_await fg_Move(mp_HostMonitor).f_Destroy().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to destroy the host monitor");
+
+			co_return InitResult.f_GetException();
+		}
+
+		mp_AppliedHostMonitorConfig = _AutoUpdateConfig;
+
+		DMibLogWithCategory
+			(
+				Malterlib/Cloud/AppManager
+				, Info
+				, "Configured the host monitor from the environment host{}"
+				, _AutoUpdateConfig.f_IsEmpty() ? "" : " with automatic update settings"
+			)
+		;
+
+		co_return {};
+	}
+
+	void CAppManagerActor::fp_ApplyPendingHostMonitorConfig()
+	{
+		if (!mp_PendingHostMonitorConfig)
+			return;
+
+		CStr Config = fg_Move(*mp_PendingHostMonitorConfig);
+		mp_PendingHostMonitorConfig.f_Clear();
+
+		fp_ConfigureHostMonitorFromHost(fg_Move(Config)) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to configure the host monitor from the environment host");
 	}
 
 	void CAppManagerActor::fp_BuildCommandLine_HostMonitor(CDistributedAppCommandLineSpecification &o_CommandLine)
