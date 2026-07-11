@@ -231,6 +231,8 @@ namespace NMib::NCloud::NAppManager
 
 			void f_SetStatus(CStr const &_Status, CAppManagerInterface::EStatusSeverity _Severity);
 			bool f_IsStarted() const;
+			bool f_AgentUpdateDefers() const;
+			void f_SetAgentUpdateInProgress(CStr &&_Description);
 
 			CIntrusiveRefCount m_RefCount;
 
@@ -273,6 +275,7 @@ namespace NMib::NCloud::NAppManager
 			umint m_nStorageRemovals = 0;                /// The last agent-mediated removal may stop a manually stopped environment still running or starting, with no window or teardown.
 			bool m_bWindowOpen = false;                  /// Reserves the image while a window session is being prepared or running.
 			umint m_nPendingInstalls = 0;                /// Counts application adds from unpacking onward.
+			umint m_nRunningScripts = 0;                 /// Update script calls to the agent awaiting a reply or timeout; stops and restarts wait for them
 			TCDistributedActorInterface<CDistributedAppInterfaceClient> m_AgentAppInterface;
 			TCDistributedActorInterface<CAppManagerEnvironmentInterface> m_AgentInterface;
 			umint m_AgentAppInterfaceAssignSequence = 0; /// Prevents a lost registration from clearing a newer m_AgentAppInterface.
@@ -283,6 +286,9 @@ namespace NMib::NCloud::NAppManager
 			umint m_AgentConfigurationSequence = 0;      /// Only the configuration with this sequence can set m_AgentConfigurationError.
 			TCVector<TCPromise<void>> m_OnAgentConfigured;
 			CStr m_AgentConfigurationError;              /// A launch retries the most recent failed configuration.
+			CStr m_AgentUpdateInProgress;                /// OS update or dependency install report. The host clears it when the agent reports completion, disconnects or stops.
+			CAppManagerGuestDeferral m_AgentUpdateDeferral;
+			umint m_nUpdateAdmissionClosed = 0;          /// Keeps admission closed between waiting for agent updates and stopping the environment.
 			bool m_bStarting = false;
 			bool m_bStartAbortRequested = false;         /// A stop waits for startup to abort its retries and agent connection wait.
 			bool m_bStartEnsuredContainerSystem = false; /// A Colima restart waits for starts that have acquired the shared container system.
@@ -290,6 +296,8 @@ namespace NMib::NCloud::NAppManager
 			bool m_bStopping = false;
 			bool m_bRemoving = false;
 			bool m_bReplacingContainerAfterPull = false; /// New starts fail and automatic launches wait until container replacement finishes.
+			umint m_nStops = 0;                          /// Lets a waiting restart detect another stop before proceeding.
+			bool m_bRestartWhenIdlePending = false;      /// Requests join this restart while it waits for the environment to become idle.
 
 			CAppManagerActor *m_pThis;
 		};
@@ -317,6 +325,8 @@ namespace NMib::NCloud::NAppManager
 			;
 			TCFuture<void> f_ReportApplicationState(CAppManagerEnvironmentInterface::CApplicationStateChange _Change) override;
 			TCFuture<CStr> f_RequestApplicationConnectionTicket(CStr _LaunchID) override;
+			TCFuture<void> f_ReportEnvironmentUpdateState(bool _bUpdating, CStr _Description) override;
+			TCFuture<void> f_RequestEnvironmentRestart(CStr _Reason) override;
 
 			DMibDelegatedActorImplementation(CAppManagerActor);
 		};
@@ -841,7 +851,9 @@ namespace NMib::NCloud::NAppManager
 
 		TCFuture<void> fp_InitSensor();
 		TCFuture<void> fp_InitLog();
-		TCFuture<void> fp_InitHostMonitor();
+		TCFuture<void> fp_InitHostMonitor(NEncoding::CEJsonSorted _AutoUpdateConfig);
+		TCFuture<void> fp_ConfigureHostMonitorFromHost(CStr _AutoUpdateConfig);
+		void fp_ApplyPendingHostMonitorConfig();
 		static CStr fsp_GetOSDependenciesFingerprint(TCMap<CStr, TCVector<CStr>> const &_Dependencies);
 		TCFuture<void> fp_InstallOSDependencies(TCMap<CStr, TCVector<CStr>> _Dependencies);
 		NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> fp_HostMonitorRebootNeededFunctor(NEncoding::CEJsonSorted const &_AutoUpdateConfig);
@@ -998,6 +1010,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_RestartEnvironmentWhenIdle(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_SetEnvironmentSensorStatus(TCSharedPointer<CEnvironment> _pEnvironment, CStr _Status, CAppManagerInterface::EStatusSeverity _Severity);
 		TCFuture<void> fp_StopEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment);
 		void fp_StopEnvironmentAfterFailedStart(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_Failure);
 		TCFuture<void> fp_SetEnvironmentStoppedManually(TCSharedPointer<CEnvironment> _pEnvironment, bool _bStoppedManually);
 		TCFuture<void> fp_PullEnvironment(CStr _Name, CCallingHostInfo _CallingHostInfo);
@@ -1062,6 +1075,9 @@ namespace NMib::NCloud::NAppManager
 
 		TCFuture<void> fp_RegisterWithEnvironmentHost();
 		void fp_ForwardApplicationStateChange(CAppManagerEnvironmentInterface::CApplicationStateChange _Change);
+		TCFuture<void> fp_ReportEnvironmentUpdateStateToHost(bool _bUpdating);
+		TCFuture<void> fp_ReportEnvironmentBusyToHost();
+		TCFuture<void> fp_RequestEnvironmentRestartFromHost();
 
 		TCFuture<uint32> fp_CommandLine_EnumEnvironments(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_AddEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
@@ -1402,9 +1418,11 @@ namespace NMib::NCloud::NAppManager
 		CActorSubscription mp_EnvironmentHostRegistration;
 		bool mp_bEnvironmentAgent = false;
 		bool mp_bStoppingApp = false;                                       /// In-progress starts must abandon long retries because shutdown waits for them.
-		bool mp_bEnvironmentContainer = false;                              /// Agent side: the environment is a container
+		bool mp_bEnvironmentContainer = false;                              /// A container uses the kernel of its host or outer VM.
 		CStr mp_EnvironmentHostID;                                          /// The deployment settings supply the launching AppManager's host ID.
 		CStr mp_EnvironmentDataRoot;                                        /// The deployment settings supply the root of environment-managed application storage.
+		bool mp_bEnvironmentPatching = false;                               /// The agent reports an in-progress patch installation again when the host reconnects.
+		umint mp_nEnvironmentOSDependencyInstalls = 0;                      /// The agent reports dependency installations like OS updates to prevent reboots during them.
 		bool mp_bEnvironmentDataRootReady = false;
 		bool mp_bEnvironmentDataRootPreparing = false;
 		TCVector<TCPromise<void>> mp_OnEnvironmentDataRootReady;
@@ -1451,10 +1469,15 @@ namespace NMib::NCloud::NAppManager
 		fp64 mp_HostMonitorMemoryInterval = CHostMonitor::mc_DefaultHostMonitorMemoryInterval;
 
 		TCActor<CHostMonitor> mp_HostMonitor;
-		CStr mp_AppliedAgentOSDependenciesFingerprint;                           /// Agent side
-		CSequencer mp_OSDependenciesSequencer{"AppManagerActor OSDependencies"}; /// Package managers hold exclusive locks, so installs run one at a time
-		TCSet<CStr> mp_InstalledOSDependenciesFingerprints;                      /// Fingerprints of the installed application OS dependencies; not persisted
+		CStr mp_AppliedHostMonitorConfig;                                                             /// Configuration used by the last successful agent host monitor initialization.
+		TCOptional<CStr> mp_PendingHostMonitorConfig;                                                 /// A replacement configuration waits until patching ends.
+		CSequencer mp_HostMonitorConfigureSequencer{"AppManagerActor HostMonitorConfigureSequencer"}; /// Serializes agent host monitor replacements.
+		CSequencer mp_OSDependenciesSequencer{"AppManagerActor OSDependencies"};                      /// Package managers hold exclusive locks. Serialize dependency installs with patching.
+		CActorSubscription mp_PatchingOSDependenciesSequence;                                         /// Holds the package-manager turn for the duration of automatic patching.
+		umint mp_HostMonitorGeneration = 0;                                                           /// In-flight callbacks from a replaced monitor abandon their results.
+		TCSet<CStr> mp_InstalledOSDependenciesFingerprints;                                           /// The set is scoped to this process.
 		CActorSubscription mp_MainDirectoryMonitorSubscription;
+		CActorSubscription mp_EnvironmentDataRootMonitorSubscription;                                 /// Monitors the environment-managed application storage volume when present.
 		CActorSubscription mp_MainConfigFileMonitorSubscription;
 		CStr mp_OsName;
 
