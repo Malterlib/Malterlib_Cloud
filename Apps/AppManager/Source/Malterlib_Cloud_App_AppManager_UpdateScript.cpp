@@ -287,6 +287,12 @@ namespace NMib::NCloud::NAppManager
 
 			co_await fp_EnsureEnvironmentStarted(pEnvironment);
 
+			co_await (fp_WaitForEnvironmentAgentConfiguration(pEnvironment) % "Cannot run update script: failed to configure the environment");
+
+			// The agent resolves application storage by name. A forced removal can let a new entry take that name.
+			if (_pApplication->m_bDeleted)
+				co_return DMibErrorInstance("Cannot run update script: application '{}' was removed"_f << _pApplication->m_Name);
+
 			// Account names are resolved inside the environment.
 			EnvironmentScript.m_RunAsUser = _pApplication->m_Settings.m_RunAsUser;
 			EnvironmentScript.m_RunAsGroup = _pApplication->m_Settings.m_RunAsGroup;
