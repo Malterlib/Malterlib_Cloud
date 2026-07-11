@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include <Mib/Encoding/JsonShortcuts>
+#include <Mib/Concurrency/LogError>
 #include "Malterlib_Cloud_App_AppManager.h"
 
 namespace
@@ -130,6 +131,104 @@ namespace NMib::NCloud::NAppManager
 
 				co_return Result.f_GetException();
 			}
+		}
+
+		// The agent installs application dependencies at launch, so update scripts cannot rely on newly declared packages. The host installs
+		// dependencies only for executables it launches. A self-update source describes agent dependencies and does not wait for a package
+		// manager.
+		if (_pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty() && !_pApplication->m_Settings.m_bSelfUpdateSource && !_pApplication->m_Settings.m_Executable.f_IsEmpty())
+		{
+			auto OnResume = co_await fg_OnResume
+				(
+					[_pApplication]() -> CExceptionPointer
+					{
+						if (_pApplication->m_bDeleted)
+							return DMibErrorInstance("Application deleted");
+
+						return {};
+					}
+				)
+			;
+
+			auto Result = co_await fp_EnsureOSDependencies(_pApplication).f_Wrap();
+
+			// A dependency can stop the application while installation is suspended.
+			if (_pApplication->m_bStopped)
+				co_return DMibErrorInstance("Application was stopped while installing its OS dependencies");
+
+			if (!Result)
+			{
+				fp_AppLaunchStateChanged(_pApplication, Result.f_GetExceptionStr(), CAppManagerInterface::EStatusSeverity_Error);
+				if (!_pApplication->m_bStopped && !_pApplication->m_bDeleted)
+					fp_ScheduleRelaunchApp(_pApplication);
+
+				co_return Result.f_GetException();
+			}
+
+#ifdef DPlatformFamily_Linux
+			// Dependencies can provide setcap. Retry only for executables whose digests still match those recorded when capabilities could not
+			// be set.
+			if (!_pApplication->m_LowPortExecutablesToGrant.f_IsEmpty())
+			{
+				auto BlockingActorCheckout = fg_BlockingActor();
+
+				auto HandledResult = co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [Directory = _pApplication->f_GetDirectory(), ToGrant = _pApplication->m_LowPortExecutablesToGrant]()
+						{
+							// A grant is handled when it succeeds or the executable is no longer eligible. Keep grants that fail with an
+							// exception pending for retry.
+							TCMap<CStr, CStr> Handled;
+							for (auto &Digest : ToGrant)
+							{
+								auto &Executable = ToGrant.fs_GetKey(Digest);
+								try
+								{
+									CStr ExecutablePath = fg_AppManager_InstalledLowPortExecutablePath(Directory, Executable, Digest);
+									if (!ExecutablePath.f_IsEmpty())
+										CProcessLaunch::fs_LaunchTool("setcap", {"cap_net_bind_service=ep", ExecutablePath});
+
+									Handled[Executable] = Digest;
+								}
+								catch (CException const &_Exception)
+								{
+									DMibLogWithCategory
+										(
+											Malterlib/Cloud/AppManager
+											, Warning
+											, "Failed to set the capabilities of the low port executable '{}': {}"
+											, Directory / Executable
+											, _Exception
+										)
+									;
+								}
+							}
+
+							return Handled;
+						}
+					)
+					.f_Wrap()
+				;
+
+				if (!HandledResult)
+					fg_Move(HandledResult) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to set the capabilities of the low port executables");
+				else if (!HandledResult->f_IsEmpty())
+				{
+					// An install can replace the pending capability entries while this pass is suspended.
+					for (auto &Digest : *HandledResult)
+					{
+						auto &Executable = HandledResult->fs_GetKey(Digest);
+						if (auto *pCurrent = _pApplication->m_LowPortExecutablesToGrant.f_FindEqual(Executable); pCurrent && *pCurrent == Digest)
+							_pApplication->m_LowPortExecutablesToGrant.f_Remove(pCurrent);
+					}
+
+					co_await fp_UpdateApplicationJson(_pApplication).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to save application state");
+				}
+
+				if (_pApplication->m_bStopped)
+					co_return DMibErrorInstance("Application was stopped while setting the capabilities of its low port executables");
+			}
+#endif
 		}
 
 		auto &Application = *_pApplication;
