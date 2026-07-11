@@ -166,7 +166,13 @@ namespace NMib::NCloud
 			fp64 m_ReportErrorAfter_RebootRequired = 2_weeks;
 
 			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> m_fOnRebootNeeded;
+			/// Called with true before automatic installation and false after the attempt. An error from the first call skips installation and the second call.
+			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> (bool _bPatching)> m_fOnPatchingChanged;
 			EAutomaticUpdatesFlag m_AutomaticUpdateFlags = EAutomaticUpdatesFlag::mc_None;
+			bool m_bKernelManagedExternally = false; ///< An external kernel limits needrestart to library checks.
+			bool m_bRefreshPackageIndexes = false;   ///< Refresh on patch checks when no other service does.
+			bool m_bPatchCheckRequired = false;      ///< Missing apt-check makes pending patches unknown.
+			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<NConcurrency::CActorSubscription> ()> m_fPackageManagerTurn; /// Returns a turn subscription to hold through index refresh.
 		};
 
 		struct [[nodiscard]] CInitResult

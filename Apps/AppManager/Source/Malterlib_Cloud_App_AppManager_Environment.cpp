@@ -13,6 +13,67 @@
 
 namespace NMib::NCloud
 {
+	// Returns encoded AutoUpdate settings or an empty string for monitoring only. Local agents share the host OS, and read-only containers
+	// cannot install packages.
+	NStr::CStr fg_AppManager_EnvironmentAgentAutoUpdateConfig(CAppManagerInterface::EEnvironmentType _Type, bool _bReadOnly, NEncoding::CEJsonSortedYaml const &_HostConfig)
+	{
+		using namespace NMib::NEncoding;
+
+		if (_Type == CAppManagerInterface::EEnvironmentType_Local || (_Type == CAppManagerInterface::EEnvironmentType_Container && _bReadOnly))
+			return {};
+
+		if (auto pAutoUpdate = _HostConfig.f_GetMember("AutoUpdate", EJsonType_Object))
+			return CEJsonSorted::fs_FromCompatible(*pAutoUpdate).f_ToString();
+
+		return {};
+	}
+
+	bool fg_AppManager_EnvironmentAgentAutomaticReboot(CAppManagerInterface::EEnvironmentType _Type, bool _bReadOnly, NEncoding::CEJsonSortedYaml const &_HostConfig)
+	{
+		using namespace NMib::NEncoding;
+
+		if (_Type == CAppManagerInterface::EEnvironmentType_Local || (_Type == CAppManagerInterface::EEnvironmentType_Container && _bReadOnly))
+			return false;
+
+		if (auto pAutoUpdate = _HostConfig.f_GetMember("AutoUpdate", EJsonType_Object))
+			return pAutoUpdate->f_GetMemberValue("AutomaticReboot", false).f_Boolean();
+
+		return false;
+	}
+
+	// Replaces guest control characters, including UTF-8 C1 controls, with '?', except for tabs and line feeds. Truncates to at most _MaxLength
+	// bytes at a character boundary.
+	NStr::CStr fg_AppManager_SanitizeGuestText(NStr::CStr const &_Text, umint _MaxLength)
+	{
+		umint Length = _Text.f_GetLen();
+		if (Length > _MaxLength)
+		{
+			Length = _MaxLength;
+			while (Length && (uint8(_Text.f_GetStr()[Length]) & 0xC0) == 0x80)
+				--Length;
+		}
+
+		ch8 const *pText = _Text.f_GetStr();
+		NContainer::TCVector<ch8> Sanitized;
+		Sanitized.f_SetLen(Length);
+		umint nSanitized = 0;
+		for (umint iText = 0; iText < Length; ++iText)
+		{
+			uint8 Byte = uint8(pText[iText]);
+			if (Byte == 0xC2 && iText + 1 < Length && uint8(pText[iText + 1]) >= 0x80 && uint8(pText[iText + 1]) <= 0x9F)
+			{
+				Sanitized[nSanitized++] = '?';
+				++iText;
+			}
+			else if ((Byte < 0x20 && Byte != '\n' && Byte != '\t') || Byte == 0x7F)
+				Sanitized[nSanitized++] = '?';
+			else
+				Sanitized[nSanitized++] = ch8(Byte);
+		}
+
+		return NStr::CStr(Sanitized.f_GetArray(), nSanitized);
+	}
+
 	// Other host accounts can't create the socket directories first, which would block the listen, in the AppManager's root directory or /var/run,
 	// but they can in the temporary directory that a non-root AppManager falls back to when a socket path in its root directory is too long. The
 	// socket directory is dedicated to the socket, so mounting it into a container exposes no other AppManager files. A VM guest agent listens on
@@ -169,6 +230,26 @@ namespace NMib::NCloud::NAppManager
 	bool CAppManagerActor::CEnvironment::f_IsStarted() const
 	{
 		return m_bStarted && m_AgentInterface;
+	}
+
+	// Container and VM updates defer host reboots and environment stops only within CAppManagerGuestDeferral. A Local agent's updates count as
+	// host work.
+	bool CAppManagerActor::CEnvironment::f_AgentUpdateDefers() const
+	{
+		if (m_AgentUpdateInProgress.f_IsEmpty())
+			return false;
+
+		if (m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Local)
+			return true;
+
+		return m_AgentUpdateDeferral.f_Defers(CAppManagerGuestDeferral::fs_Now());
+	}
+
+	// An empty update description ends its deferral.
+	void CAppManagerActor::CEnvironment::f_SetAgentUpdateInProgress(CStr &&_Description)
+	{
+		m_AgentUpdateDeferral.f_Update(!_Description.f_IsEmpty(), CAppManagerGuestDeferral::fs_Now());
+		m_AgentUpdateInProgress = fg_Move(_Description);
 	}
 
 	void CAppManagerActor::fp_BuildCommandLine_Environments(CDistributedAppCommandLineSpecification &o_CommandLine)
@@ -1643,6 +1724,14 @@ namespace NMib::NCloud::NAppManager
 		// broken.
 		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment operations" % Auditor);
 
+		// Close update admission after the idle wait and before the next suspension so the stop cannot interrupt a newly admitted update.
+		++pEnvironment->m_nUpdateAdmissionClosed;
+		auto ReopenUpdateAdmission = g_OnScopeExit / [pEnvironment]
+			{
+				--pEnvironment->m_nUpdateAdmissionClosed;
+			}
+		;
+
 		bool bContainer = pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container;
 
 		// Closed parent encryption hides the environment storage.
@@ -2122,6 +2211,14 @@ namespace NMib::NCloud::NAppManager
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
+		// Close update admission after the idle wait and before the next suspension so the stop cannot interrupt a newly admitted update.
+		++pEnvironment->m_nUpdateAdmissionClosed;
+		auto ReopenUpdateAdmission = g_OnScopeExit / [pEnvironment]
+			{
+				--pEnvironment->m_nUpdateAdmissionClosed;
+			}
+		;
+
 		// Only an in-guest shutdown request can reach the VM hosted by a window client here.
 		if (pEnvironment->m_bWindowOpen && !pEnvironment->m_AgentInterface)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' runs in a window and its agent is not connected. Close the window to stop it.", _Name));
@@ -2173,8 +2270,6 @@ namespace NMib::NCloud::NAppManager
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
-		co_await (fp_SetEnvironmentStoppedManually(pEnvironment, false) % "Failed to save environment state" % Auditor);
-
 		// Run dependency handling after a restart attempt because applications could not launch while the environment was stopping.
 		auto UpdateDependencies = g_OnScopeExit / [this]
 			{
@@ -2183,7 +2278,19 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
+		{
+			// Close update admission after the idle wait and before the next suspension so the stop cannot interrupt a newly admitted update.
+			++pEnvironment->m_nUpdateAdmissionClosed;
+			auto ReopenUpdateAdmission = g_OnScopeExit / [pEnvironment]
+				{
+					--pEnvironment->m_nUpdateAdmissionClosed;
+				}
+			;
+
+			co_await (fp_SetEnvironmentStoppedManually(pEnvironment, false) % "Failed to save environment state" % Auditor);
+			co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
+		}
+
 		co_await (fp_EnsureEnvironmentStarted(pEnvironment) % "Failed to start environment" % Auditor);
 
 		Auditor.f_Info(fg_Format("Restarted environment '{}'", _Name));
@@ -2222,6 +2329,14 @@ namespace NMib::NCloud::NAppManager
 			if (_pEnvironment->m_nPendingInstalls)
 				bInProgress = true;
 
+			// Stopping a container in the middle of an OS package installation leaves the packages broken
+			if (_pEnvironment->f_AgentUpdateDefers())
+				bInProgress = true;
+
+			// An error script can keep running after its application operation ends.
+			if (_pEnvironment->m_nRunningScripts)
+				bInProgress = true;
+
 			if (!bInProgress)
 				co_return {};
 
@@ -2257,6 +2372,25 @@ namespace NMib::NCloud::NAppManager
 		if (_pEnvironment->m_bWindowOpen)
 			co_return DMibErrorInstance("Environment '{}' is open in a window. Close the window to restart it."_f << _pEnvironment->m_Name);
 
+		// Coalesce guest restart requests while waiting so the request rate cannot queue repeated restarts.
+		if (_pEnvironment->m_bRestartWhenIdlePending)
+			co_return {};
+
+		_pEnvironment->m_bRestartWhenIdlePending = true;
+		auto ClearRestartPending = g_OnScopeExit / [_pEnvironment]
+			{
+				_pEnvironment->m_bRestartWhenIdlePending = false;
+			}
+		;
+
+		// A manual restart takes over the pending restart. A manual stop, window session or removal cancels it.
+		umint nStops = _pEnvironment->m_nStops;
+		auto fSuperseded = [&]
+			{
+				return _pEnvironment->m_bDeleted || _pEnvironment->m_bStopping || _pEnvironment->m_bStoppedManually || _pEnvironment->m_bWindowOpen || _pEnvironment->m_nStops != nStops;
+			}
+		;
+
 		// An application can prevent the restart while the operations of the others finish, so both are checked together
 		auto fRestartPrevented = [&]
 			{
@@ -2267,14 +2401,14 @@ namespace NMib::NCloud::NAppManager
 		CStopwatch Stopwatch{true};
 		while (true)
 		{
-			if (_pEnvironment->m_bDeleted || _pEnvironment->m_bStopping || _pEnvironment->m_bStoppedManually)
+			if (fSuperseded())
 				co_return {};
 
 			if (!fRestartPrevented())
 			{
 				co_await (fp_WaitForEnvironmentIdle(_pEnvironment) % CStr("Aborted the restart of environment '{}'"_f << _pEnvironment->m_Name));
 
-				if (_pEnvironment->m_bDeleted || _pEnvironment->m_bStopping || _pEnvironment->m_bStoppedManually)
+				if (fSuperseded())
 					co_return {};
 
 				if (!fRestartPrevented())
@@ -2287,6 +2421,11 @@ namespace NMib::NCloud::NAppManager
 			co_await fg_Timeout(10.0);
 		}
 
+		// Clear the pending flag after the idle wait so a later request for newer agent files can be considered. A request received while
+		// m_bStopping is set is superseded.
+		ClearRestartPending.f_Clear();
+		_pEnvironment->m_bRestartWhenIdlePending = false;
+
 		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Restarting environment '{}'", _pEnvironment->m_Name);
 
 		// Run dependency handling after a restart attempt because applications could not launch while the environment was stopping.
@@ -2297,7 +2436,17 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		co_await fp_StopEnvironmentInternal(_pEnvironment);
+		{
+			// The stop suspends before it starts, and an update admitted meanwhile would be cut off
+			++_pEnvironment->m_nUpdateAdmissionClosed;
+			auto ReopenUpdateAdmission = g_OnScopeExit / [_pEnvironment]
+				{
+					--_pEnvironment->m_nUpdateAdmissionClosed;
+				}
+			;
+
+			co_await fp_StopEnvironmentInternal(_pEnvironment);
+		}
 
 		// A manual stop or removal can supersede the restart while the stop is suspended.
 		if (_pEnvironment->m_bDeleted || _pEnvironment->m_bStoppedManually)
@@ -4357,17 +4506,27 @@ namespace NMib::NCloud::NAppManager
 
 		CAppManagerEnvironmentInterface::CAgentConfig AgentConfig;
 
+		AgentConfig.m_AutoUpdateConfig = fg_AppManager_EnvironmentAgentAutoUpdateConfig
+			(
+				_Environment.m_Settings.m_Type
+				, _Environment.m_Settings.m_bContainerReadOnly
+				, mp_State.m_ConfigDatabase.m_Data
+			)
+		;
+
 		// The agent installs the OS dependencies of its own application inside
 		// the environment. Reading installed version info makes them available even if
-		// metadata settings were disabled when the distribution was added.
-		if (auto pAgentApplication = fp_FindEnvironmentAgentApplication(_Environment))
+		// metadata settings were disabled when the distribution was added. These packages provide the patching tools, so omit the agent's
+		// dependencies for read-only containers, which cannot install patches.
+		auto pAgentApplication = fp_FindEnvironmentAgentApplication(_Environment);
+		if (pAgentApplication && !(_Environment.m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container && _Environment.m_Settings.m_bContainerReadOnly))
 		{
 			try
 			{
 				CApplicationSettings VersionInfoSettings;
 				EApplicationSetting ChangedSettings = EApplicationSetting_None;
 				VersionInfoSettings.f_FromVersionInfo(pAgentApplication->m_LastInstalledVersionInfo, ChangedSettings);
-				AgentConfig.m_OSDependencies = fg_Move(VersionInfoSettings.m_OSDependencies);
+				AgentConfig.m_AgentOSDependencies = fg_Move(VersionInfoSettings.m_OSDependencies);
 			}
 			catch (CException const &_Exception)
 			{
@@ -4401,12 +4560,14 @@ namespace NMib::NCloud::NAppManager
 			.f_Timeout(60.0 * 60.0, "Timed out configuring the environment agent (1 hour)")
 			> [pEnvironment, Sequence](TCAsyncResult<void> &&_Result)
 			{
+				// The guest controls the error text that can reach the host.
+				CStr Error = _Result ? CStr() : fg_AppManager_SanitizeGuestText(_Result.f_GetExceptionStr(), 16 * 1024);
 				if (!_Result)
-					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to configure the agent of environment '{}': {}", pEnvironment->m_Name, _Result.f_GetExceptionStr());
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to configure the agent of environment '{}': {}", pEnvironment->m_Name, Error);
 
 				// Only the newest configuration can set m_AgentConfigurationError, regardless of completion order.
 				if (Sequence == pEnvironment->m_AgentConfigurationSequence)
-					pEnvironment->m_AgentConfigurationError = _Result ? CStr() : _Result.f_GetExceptionStr();
+					pEnvironment->m_AgentConfigurationError = fg_Move(Error);
 
 				if (--pEnvironment->m_nPendingAgentConfigurations)
 					return;
@@ -4442,6 +4603,8 @@ namespace NMib::NCloud::NAppManager
 
 		_pEnvironment->m_AgentInterface = fg_Move(_Interface);
 
+		// The agent monitors the environment with the update settings inherited
+		// from this AppManager
 		fp_SendEnvironmentAgentConfig(*_pEnvironment);
 
 		_pEnvironment->m_bStarted = true;
@@ -4471,6 +4634,10 @@ namespace NMib::NCloud::NAppManager
 		}
 		_pEnvironment->m_AgentHostID = {};
 
+		// End reboot prevention when an agent disappears because no one else can report that its update ended. A reconnecting agent reports its
+		// update again.
+		_pEnvironment->f_SetAgentUpdateInProgress({});
+
 		if (!_pEnvironment->m_bStopping && bWasStarted)
 			_pEnvironment->f_SetStatus("Agent disconnected", CAppManagerInterface::EStatusSeverity_Error);
 
@@ -4497,7 +4664,8 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		// The container or virtual machine can outlive the agent connection, and the applications and mounts in it would
-		// keep running unsupervised. A start runs after this stop
+		// keep running unsupervised. That also holds for an OS update in progress, which this stop interrupts. A start runs
+		// after this stop
 		if (!_pEnvironment->m_bStopping && !_pEnvironment->m_bStarting && !_pEnvironment->m_bDeleted)
 		{
 			fp_StopEnvironmentInternal(_pEnvironment) > [this, _pEnvironment, bRelaunch = !RelaunchApplications.f_IsEmpty()](TCAsyncResult<void> &&_Result)
@@ -4551,7 +4719,30 @@ namespace NMib::NCloud::NAppManager
 		;
 	}
 
-	// Returns once the environment is down
+	// Stops without waiting for application idle state. Let the agent finish OS updates within its deferral so interruption does not leave
+	// broken packages.
+	TCFuture<void> CAppManagerActor::fp_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		auto CheckDestroy = co_await f_CheckDestroyedOnResume();
+
+		++_pEnvironment->m_nUpdateAdmissionClosed;
+		auto ReopenUpdateAdmission = g_OnScopeExit / [_pEnvironment]
+			{
+				--_pEnvironment->m_nUpdateAdmissionClosed;
+			}
+		;
+
+		while (_pEnvironment->f_AgentUpdateDefers() && !_pEnvironment->m_bDeleted)
+			co_await fg_Timeout(1.0);
+
+		co_await fp_StopEnvironmentInternal(_pEnvironment);
+
+		co_return {};
+	}
+
+	// Callers that need idle applications or completed agent updates must wait for them before the stop and close update admission. Fails if the
+	// final container stop or the shutdown request for a VM owned by an --environment-window client fails. An accepted shutdown request does not
+	// confirm power-off. Other teardown failures are logged.
 	TCFuture<void> CAppManagerActor::fp_StopEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
 		// Wait for startup to abort before stopping, or it could launch the environment after teardown. Ask it to give up rather than waiting
@@ -4618,6 +4809,7 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		_pEnvironment->m_bStarted = false;
+		++_pEnvironment->m_nStops;
 
 		// A logged-in guest can turn a host stop into a confirmation dialog. Request shutdown through a connected guest agent even for a
 		// window-hosted VM. If this AppManager hosts the VM, wait up to 120 seconds for guest shutdown after an accepted request before calling
@@ -4662,6 +4854,9 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		_pEnvironment->m_AgentHostID = {};
+
+		// A stopped agent cannot clear its update report.
+		_pEnvironment->f_SetAgentUpdateInProgress({});
 
 		// Stop through the runtime and wait for the attached client to exit on its own. Signal the client only if it remains. The Apple client
 		// does not forward signals to the container.
@@ -5093,7 +5288,7 @@ namespace NMib::NCloud::NAppManager
 			fp_AppLaunchStateChanged
 				(
 					_pApplication
-					, "Failed launch in environment '{}': {}"_f << _pEnvironment->m_Name << LaunchResult.f_GetExceptionStr()
+					, "Failed launch in environment '{}': {}"_f << _pEnvironment->m_Name << fg_AppManager_SanitizeGuestText(LaunchResult.f_GetExceptionStr(), 16 * 1024)
 					, CAppManagerInterface::EStatusSeverity_Error
 				)
 			;

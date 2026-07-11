@@ -38,6 +38,8 @@ namespace NMib::NCloud::NAppManager
 		DPublishActorFunction(CAppManagerEnvironmentHostInterface::f_RegisterEnvironmentAgent);
 		DPublishActorFunction(CAppManagerEnvironmentHostInterface::f_ReportApplicationState);
 		DPublishActorFunction(CAppManagerEnvironmentHostInterface::f_RequestApplicationConnectionTicket);
+		DPublishActorFunction(CAppManagerEnvironmentHostInterface::f_ReportEnvironmentUpdateState);
+		DPublishActorFunction(CAppManagerEnvironmentHostInterface::f_RequestEnvironmentRestart);
 	}
 
 	CAppManagerEnvironmentHostInterface::~CAppManagerEnvironmentHostInterface()
@@ -161,7 +163,9 @@ namespace NMib::NCloud::NAppManager
 	template <typename tf_CStream>
 	void CAppManagerEnvironmentInterface::CAgentConfig::f_Stream(tf_CStream &_Stream)
 	{
+		_Stream % m_AutoUpdateConfig;
 		_Stream % m_OSDependencies;
+		_Stream % m_AgentOSDependencies;
 	}
 	DMibDistributedStreamImplement(CAppManagerEnvironmentInterface::CAgentConfig);
 
@@ -1407,6 +1411,7 @@ namespace NMib::NCloud::NAppManager
 		if (!pEnvironment)
 			co_return DErrorInstance("Environment agent not associated with your host");
 
+		_Change.m_Status = fg_AppManager_SanitizeGuestText(_Change.m_Status, 16 * 1024);
 		pThis->fp_OnEnvironmentApplicationStateChange(pEnvironment, _Change);
 
 		co_return {};
@@ -1523,25 +1528,37 @@ namespace NMib::NCloud::NAppManager
 		if (!pThis->mp_bEnvironmentAgent)
 			co_return DMibErrorInstance("Not running as an environment agent");
 
-		CStr DependencyError;
-		if (!_Config.m_OSDependencies.f_IsEmpty())
+		// The monitor can run without the agent's OS dependencies. Leave a failed installation retryable by the next configuration.
+		if (!_Config.m_AgentOSDependencies.f_IsEmpty())
 		{
-			CStr Fingerprint = fsp_GetOSDependenciesFingerprint(_Config.m_OSDependencies);
-			if (Fingerprint != pThis->mp_AppliedAgentOSDependenciesFingerprint)
+			CStr Fingerprint = fsp_GetOSDependenciesFingerprint(_Config.m_AgentOSDependencies);
+			if (!pThis->mp_InstalledOSDependenciesFingerprints.f_FindEqual(Fingerprint))
 			{
 				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Installing the agent OS dependencies");
 
-				auto Result = co_await pThis->fp_InstallOSDependencies(fg_Move(_Config.m_OSDependencies)).f_Wrap();
+				auto Result = co_await pThis->fp_InstallOSDependencies(fg_Move(_Config.m_AgentOSDependencies)).f_Wrap();
 				if (Result)
-				{
-					pThis->mp_AppliedAgentOSDependenciesFingerprint = fg_Move(Fingerprint);
-
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Installed the agent OS dependencies");
-				}
 				else
-					DependencyError = "Failed to install the agent OS dependencies: {}"_f << Result.f_GetExceptionStr();
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to install the agent OS dependencies, which the host monitor uses: {}", Result.f_GetExceptionStr());
 			}
 		}
+
+		CStr DependencyError;
+		if (!_Config.m_OSDependencies.f_IsEmpty())
+		{
+			auto Result = co_await pThis->fp_InstallOSDependencies(fg_Move(_Config.m_OSDependencies)).f_Wrap();
+			if (!Result)
+				DependencyError = "Failed to install the environment OS dependencies: {}"_f << Result.f_GetExceptionStr();
+		}
+
+		// Applications can run without the monitor. A later configuration can retry failed setup.
+		if (auto Result = co_await pThis->fp_ConfigureHostMonitorFromHost(fg_Move(_Config.m_AutoUpdateConfig)).f_Wrap(); !Result)
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to configure the host monitor of the environment agent: {}", Result.f_GetExceptionStr());
+
+		// The host loses the update state on disconnect, so report it again on configuration after reconnect.
+		if (pThis->mp_bEnvironmentPatching || pThis->mp_nEnvironmentOSDependencyInstalls)
+			co_await pThis->fp_ReportEnvironmentBusyToHost().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to report the environment update state");
 
 		// Return environment dependency failures so the host holds launches until configuration succeeds.
 		if (!DependencyError.f_IsEmpty())
@@ -1600,5 +1617,114 @@ namespace NMib::NCloud::NAppManager
 
 		co_return {};
 #endif
+	}
+
+	// An admitted update defers host reboot until completion or disconnection. For container and VM agents, the guest deadline also ends the
+	// deferral. Refuse new updates once environment stop, host reboot or AppManager shutdown has begun.
+	TCFuture<void> CAppManagerActor::CAppManagerEnvironmentHostInterfaceImplementation::f_ReportEnvironmentUpdateState(bool _bUpdating, CStr _Description)
+	{
+		auto pThis = m_pThis;
+
+		auto pEnvironment = pThis->fp_EnvironmentFromHostID(fg_GetCallingHostInfo().f_GetRealHostID());
+		if (!pEnvironment)
+			co_return DErrorInstance("Environment agent not associated with your host");
+
+		// A stop waiting for startup to abort may not yet have set m_bStopping or closed update admission.
+		if
+		(
+			_bUpdating
+			&& pEnvironment->m_AgentUpdateInProgress.f_IsEmpty()
+			&& (pEnvironment->m_bStopping || pEnvironment->m_bStartAbortRequested || pEnvironment->m_nUpdateAdmissionClosed || pThis->mp_bRebooting || pThis->mp_bStoppingApp)
+		)
+		{
+			co_return DErrorInstance("The environment is stopping");
+		}
+
+		CStr Description = fg_AppManager_SanitizeGuestText(_Description, 256);
+		CStr PreviousState = pEnvironment->m_AgentUpdateInProgress;
+		if (_bUpdating)
+			pEnvironment->f_SetAgentUpdateInProgress(Description.f_IsEmpty() ? CStr("Installing updates") : fg_Move(Description));
+		else
+			pEnvironment->f_SetAgentUpdateInProgress({});
+
+		// The guest can report at any rate, so log only state changes.
+		if (pEnvironment->m_AgentUpdateInProgress == PreviousState)
+			co_return {};
+
+		DMibLogWithCategory
+			(
+				Malterlib/Cloud/AppManager
+				, Info
+				, "Environment '{}' update state: {}"
+				, pEnvironment->m_Name
+				, _bUpdating ? pEnvironment->m_AgentUpdateInProgress : CStr("Finished")
+			)
+		;
+
+		co_return {};
+	}
+
+	// Schedules a restart for when the environment is idle. The reply acknowledges scheduling. The restart first stops dependent applications
+	// wherever they run, so an administrator who configures those dependencies ties their uptime to environment restarts.
+	TCFuture<void> CAppManagerActor::CAppManagerEnvironmentHostInterfaceImplementation::f_RequestEnvironmentRestart(CStr _Reason)
+	{
+		auto pThis = m_pThis;
+
+		auto pEnvironment = pThis->fp_EnvironmentFromHostID(fg_GetCallingHostInfo().f_GetRealHostID());
+		if (!pEnvironment)
+			co_return DErrorInstance("Environment agent not associated with your host");
+
+		// Check the host setting because it can change after the guest is configured and the guest can request a restart directly.
+		if (!fg_AppManager_EnvironmentAgentAutomaticReboot(pEnvironment->m_Settings.m_Type, pEnvironment->m_Settings.m_bContainerReadOnly, pThis->mp_State.m_ConfigDatabase.m_Data))
+			co_return DErrorInstance("Automatic restarts are not enabled for this environment");
+
+		// Pending requests share a restart, so only the first is logged.
+		if (!pEnvironment->m_bRestartWhenIdlePending)
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Environment '{}' requested a restart: {}", pEnvironment->m_Name, fg_AppManager_SanitizeGuestText(_Reason, 256));
+
+		// Reply after scheduling the restart because waiting for completion can shut down the requesting agent before the reply arrives.
+		fg_CallSafe
+			(
+				TCFunctionMovable<TCFuture<void> ()>
+				(
+					[pThis, pEnvironment]() -> TCFuture<void>
+					{
+						co_return co_await pThis->fp_RestartEnvironmentWhenIdle(pEnvironment);
+					}
+				)
+			)
+			> fg_LogError("Malterlib/Cloud/AppManager", "Failed to restart environment after agent request")
+		;
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::fp_ReportEnvironmentUpdateStateToHost(bool _bUpdating)
+	{
+		if (!mp_EnvironmentHostActor)
+			co_return {};
+
+		co_return co_await mp_EnvironmentHostActor.f_CallActor(&CAppManagerEnvironmentHostInterface::f_ReportEnvironmentUpdateState)
+			(_bUpdating, CStr("Installing OS updates"))
+			.f_Timeout(60.0, "Timed out reporting the environment update state")
+		;
+	}
+
+	TCFuture<void> CAppManagerActor::fp_ReportEnvironmentBusyToHost()
+	{
+		co_return co_await fp_ReportEnvironmentUpdateStateToHost(mp_bEnvironmentPatching || mp_nEnvironmentOSDependencyInstalls);
+	}
+
+	TCFuture<void> CAppManagerActor::fp_RequestEnvironmentRestartFromHost()
+	{
+		if (!mp_EnvironmentHostActor)
+			co_return DMibErrorInstance("Not connected to the environment host");
+
+		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Requesting an environment restart to finish OS updates");
+
+		co_return co_await mp_EnvironmentHostActor.f_CallActor(&CAppManagerEnvironmentHostInterface::f_RequestEnvironmentRestart)
+			(CStr("OS updates require a restart"))
+			.f_Timeout(60.0, "Timed out requesting the environment restart")
+		;
 	}
 }
