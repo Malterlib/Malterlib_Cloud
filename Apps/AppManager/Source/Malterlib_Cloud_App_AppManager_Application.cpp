@@ -91,6 +91,20 @@ namespace NMib::NCloud::NAppManager
 		return !m_Settings.m_ParentApplication.f_IsEmpty();
 	}
 
+	// Returns the platform of a non-self-update application named SelfUpdate.<Platform> whose installed version matches that platform. Returns
+	// an empty string for other applications. Application names are assigned by a trusted caller.
+	CStr CAppManagerActor::CApplication::f_AgentDistributionPlatform() const
+	{
+		if (m_Settings.m_bSelfUpdateSource || !m_Name.f_StartsWith("SelfUpdate."))
+			return {};
+
+		CStr Platform = m_Name.f_Extract(CStr("SelfUpdate.").f_GetLen());
+		if (Platform != m_LastInstalledVersion.m_Platform)
+			return {};
+
+		return Platform;
+	}
+
 	bool CAppManagerActor::CApplication::f_IsLaunched() const
 	{
 		return m_bLaunching || !m_ProcessLaunch.f_IsOfType<void>() || m_bLaunched;

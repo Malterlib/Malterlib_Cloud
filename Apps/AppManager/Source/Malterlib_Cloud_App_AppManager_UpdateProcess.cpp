@@ -140,10 +140,18 @@ namespace NMib::NCloud::NAppManager
 
 		if (!State.m_SourcePath.f_IsEmpty())
 		{
+			// The agent distribution must match the platform in the package metadata.
+			CStr AgentPlatform = State.m_pApplication->f_AgentDistributionPlatform();
+
 			// The operator must keep the package unchanged between reading its metadata and unpacking its files.
 			auto PackageInfo = co_await fp_ReadPackageVersionInfo(State.m_SourcePath, State.m_fOnInfo);
 			if (!PackageInfo)
+			{
+				if (!AgentPlatform.f_IsEmpty())
+					co_return DMibErrorInstance("The package has no readable version info, which application '{}' needs for its agent platform"_f << State.m_pApplication->m_Name);
+
 				co_return {};
+			}
 
 			// A copied package can have different file times from the uploaded build. Preserve the recorded installed time for the same version
 			// so the copy's file times do not change its ordering.
@@ -152,7 +160,7 @@ namespace NMib::NCloud::NAppManager
 				PackageInfo->m_VersionInfo.m_Time = Installed.m_LastInstalledVersionInfo.m_Time;
 
 			// The versions of another application don't compare with those the update source offers, so such a package installs its files without
-			// its version info and settings
+			// its version info and settings, and an agent distribution refuses it
 			auto &VersionManagerApplication = State.m_pApplication->m_Settings.m_VersionManagerApplication;
 			if (!VersionManagerApplication.f_IsEmpty() && PackageInfo->m_Application != VersionManagerApplication)
 			{
@@ -163,8 +171,23 @@ namespace NMib::NCloud::NAppManager
 					<< VersionManagerApplication
 				;
 
+				if (!AgentPlatform.f_IsEmpty())
+					co_return DMibErrorInstance(Mismatch);
+
 				State.m_fOnInfo("{}, so its version info isn't applied"_f << Mismatch);
 				co_return {};
+			}
+
+			if (!AgentPlatform.f_IsEmpty() && PackageInfo->m_VersionID.m_Platform != AgentPlatform)
+			{
+				co_return DMibErrorInstance
+					(
+						"The package is for platform '{}', but application '{}' provides the agent for platform '{}'"_f
+						<< PackageInfo->m_VersionID.m_Platform
+						<< State.m_pApplication->m_Name
+						<< AgentPlatform
+					)
+				;
 			}
 
 			// Keep the package time for later update selection. For a selected candidate with a higher ID on the same branch, fp_FindVersion
@@ -223,7 +246,10 @@ namespace NMib::NCloud::NAppManager
 		if (State.m_bDryRun)
 			co_return {};
 
-		if (State.m_bUpdateSettings)
+		// Agent distribution settings describe the guest platform and must not be applied on the host.
+		bool bAgentDistribution = !Application.f_AgentDistributionPlatform().f_IsEmpty();
+
+		if (State.m_bUpdateSettings && !bAgentDistribution)
 		{
 			CApplicationSettings NewSettings = Application.m_Settings;
 			EApplicationSetting NewChangedSettings = EApplicationSetting_None;
@@ -703,7 +729,8 @@ namespace NMib::NCloud::NAppManager
 	{
 		for (auto &pEnvironment : mp_Environments)
 		{
-			if (pEnvironment->m_Settings.m_AgentApplication != _ApplicationName)
+			auto pAgentApplication = fp_FindEnvironmentAgentApplication(*pEnvironment);
+			if (!pAgentApplication || pAgentApplication->m_Name != _ApplicationName)
 				continue;
 
 			if (!pEnvironment->f_IsStarted() && !pEnvironment->m_bStarting)
