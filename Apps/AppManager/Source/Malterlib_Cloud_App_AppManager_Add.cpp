@@ -43,6 +43,300 @@ namespace NMib::NCloud::NAppManager
 		;
 	}
 
+	TCFuture<uint32> CAppManagerActor::fp_CommandLine_EnableSelfUpdate(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
+	{
+		bool bFromFile = _Params["FromFile"].f_Boolean();
+		auto CallingHostInfo = fg_GetCallingHostInfo();
+
+		// Access to the named application is required before reading the caller's host path. If the package identifies another platform's agent,
+		// check access to that application too.
+		{
+			auto Auditor = f_Auditor({}, CallingHostInfo);
+
+			NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> Permissions;
+			Permissions["Command"] = {{"AppManager/CommandAll", "AppManager/Command/ApplicationAdd"}};
+
+			auto fAddApplicationPermission = [&](CStr const &_Name)
+				{
+					Permissions[CStr("App/{}"_f << _Name)] =
+						{
+							CPermissionQuery{"AppManager/AppAll", fg_Format("AppManager/App/{}", _Name)}.f_Description("Access application {} in AppManager"_f << _Name)
+						}
+					;
+				}
+			;
+
+			if (bFromFile && !_Params["Package"].f_AsString().f_IsEmpty())
+				fAddApplicationPermission(_Params["Name"].f_String());
+
+			if (auto *pPlatforms = _Params.f_GetMember("AgentPlatforms"))
+			{
+				for (auto &Platform : pPlatforms->f_Array())
+				{
+					CStr const &Entry = Platform.f_String();
+					auto iEquals = Entry.f_Find("=");
+					if (iEquals >= 0)
+						fAddApplicationPermission("SelfUpdate.{}"_f << Entry.f_Left(iEquals));
+				}
+			}
+
+			NContainer::TCMap<NStr::CStr, bool> HasPermissions = co_await
+				(
+					mp_Permissions.f_HasPermissions("Enable self update in AppManager", Permissions, CallingHostInfo) % "Permission denied enabling self update" % Auditor
+				)
+			;
+
+			for (auto &bHasPermission : HasPermissions)
+			{
+				if (!bHasPermission)
+				{
+					auto &Key = HasPermissions.fs_GetKey(bHasPermission);
+					co_return Auditor.f_AccessDenied(CStr("(Enable self update, {})"_f << Key), Permissions[Key]);
+				}
+			}
+		}
+
+		CStr DetectedPlatform;
+		if (bFromFile)
+		{
+			CStr Package = _Params["Package"].f_AsString();
+			if (!Package.f_IsEmpty())
+			{
+				CStr FromLocalFile = CFile::fs_GetExpandedPath(CFile::fs_GetFullPath(Package, mp_State.m_RootDirectory));
+
+				// If the package platform cannot be read, use the package as the host self-update source. The operator is trusted to supply the
+				// right package.
+				auto PackageInfo = co_await fp_ReadPackageVersionInfo
+					(
+						FromLocalFile
+						, [](CStr const &_Info)
+						{
+						}
+					)
+					.f_Wrap()
+				;
+
+				if (PackageInfo && *PackageInfo)
+					DetectedPlatform = (**PackageInfo).m_VersionID.m_Platform;
+			}
+		}
+
+		bool bPackageIsAgent = bFromFile && !DetectedPlatform.f_IsEmpty() && DetectedPlatform != DMalterlibCloudPlatform;
+
+		struct CAgentPlatform
+		{
+			CStr m_Platform;
+			CStr m_LocalPath;
+		};
+
+		TCVector<CAgentPlatform> AgentPlatforms;
+		if (auto *pPlatforms = _Params.f_GetMember("AgentPlatforms"))
+		{
+			for (auto &Platform : pPlatforms->f_Array())
+			{
+				CAgentPlatform AgentPlatform;
+				AgentPlatform.m_Platform = Platform.f_String();
+
+				auto iEquals = AgentPlatform.m_Platform.f_Find("=");
+				if (iEquals >= 0)
+				{
+					AgentPlatform.m_LocalPath = AgentPlatform.m_Platform.f_Extract(iEquals + 1);
+					AgentPlatform.m_Platform = AgentPlatform.m_Platform.f_Left(iEquals);
+				}
+
+				if (bPackageIsAgent && AgentPlatform.m_LocalPath.f_IsEmpty() && AgentPlatform.m_Platform == DetectedPlatform)
+					continue;
+
+				// A second copy for the host platform could shadow the self-update source used as the host agent.
+				if (AgentPlatform.m_Platform == DMalterlibCloudPlatform)
+					continue;
+
+				if (AgentPlatform.m_LocalPath.f_IsEmpty() && bFromFile)
+				{
+					co_return DMibErrorInstance
+						(
+							"Agent platform '{}' needs a local file or directory when using --from-file. "
+							"Specify it as <Platform>=<Path>, for example {}=/opt/Deploy/AppManager_Linux_arm64."_f
+							<< AgentPlatform.m_Platform
+							<< AgentPlatform.m_Platform
+						)
+					;
+				}
+
+				AgentPlatforms.f_Insert(fg_Move(AgentPlatform));
+			}
+		}
+
+		// The declared platform selects the agent application. Reject a local package with metadata for another platform before installing
+		// anything.
+		for (auto &AgentPlatform : AgentPlatforms)
+		{
+			if (AgentPlatform.m_LocalPath.f_IsEmpty())
+				continue;
+
+			auto PackageInfo = co_await fp_ReadPackageVersionInfo
+				(
+					CFile::fs_GetExpandedPath(CFile::fs_GetFullPath(AgentPlatform.m_LocalPath, mp_State.m_RootDirectory))
+					, [_pCommandLine](CStr const &_Info)
+					{
+						*_pCommandLine += _Info + DMibNewLine;
+					}
+				)
+			;
+
+			// An agent distribution requires an installed platform and update source from the package metadata.
+			if (!PackageInfo)
+				co_return DMibErrorInstance("The package '{}' for agent platform '{}' has no readable version info"_f << AgentPlatform.m_LocalPath << AgentPlatform.m_Platform);
+
+			// The add reopens the input. The operator and the host file they supply are trusted.
+			if (PackageInfo->m_VersionID.m_Platform != AgentPlatform.m_Platform)
+			{
+				co_return DMibErrorInstance
+					(
+						"The package '{}' for agent platform '{}' is for platform '{}'"_f << AgentPlatform.m_LocalPath << AgentPlatform.m_Platform << PackageInfo->m_VersionID.m_Platform
+					)
+				;
+			}
+		}
+
+		CStr MainName = bPackageIsAgent ? CStr("SelfUpdate.{}"_f << DetectedPlatform) : _Params["Name"].f_String();
+
+		// Keep existing self-update sources and agent distributions so the command can extend an installation or resume after interruption.
+		// Check that existing entries have the expected roles and platforms.
+		auto fIsInstalled = [&](CStr const &_Name, CStr const &_AgentPlatform, CStr &o_Error)
+			{
+				auto *pApplication = mp_Applications.f_FindEqual(_Name);
+				if (!pApplication)
+					return false;
+
+				if (!_AgentPlatform.f_IsEmpty() && (*pApplication)->f_AgentDistributionPlatform() != _AgentPlatform)
+				{
+					o_Error = "Application '{}' is installed, but isn't the agent distribution for platform '{}'"_f << _Name << _AgentPlatform;
+					return true;
+				}
+
+				if (_AgentPlatform.f_IsEmpty() && !(*pApplication)->m_Settings.m_bSelfUpdateSource)
+				{
+					o_Error = "Application '{}' is installed, but isn't the self update source"_f << _Name;
+					return true;
+				}
+
+				*_pCommandLine += "Application '{}' is already installed\n"_f << _Name;
+				return true;
+			}
+		;
+
+		// Reporting which applications are installed requires access to each of them.
+		if (!AgentPlatforms.f_IsEmpty())
+		{
+			auto Auditor = f_Auditor({}, CallingHostInfo);
+
+			NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> Permissions;
+			// A concurrent request can add a missing application while an add below is suspended.
+			auto fAddInstalledPermission = [&](CStr const &_Name)
+				{
+					Permissions[_Name] =
+						{
+							CPermissionQuery{"AppManager/AppAll", fg_Format("AppManager/App/{}", _Name)}.f_Description("Access application {} in AppManager"_f << _Name)
+						}
+					;
+				}
+			;
+
+			fAddInstalledPermission(MainName);
+			for (auto &AgentPlatform : AgentPlatforms)
+				fAddInstalledPermission("SelfUpdate.{}"_f << AgentPlatform.m_Platform);
+
+			if (!Permissions.f_IsEmpty())
+			{
+				NContainer::TCMap<NStr::CStr, bool> HasPermissions = co_await
+					(
+						mp_Permissions.f_HasPermissions("Enable self update in AppManager", Permissions, CallingHostInfo) % "Permission denied enabling self update" % Auditor
+					)
+				;
+
+				for (auto &bHasPermission : HasPermissions)
+				{
+					if (!bHasPermission)
+					{
+						auto &Key = HasPermissions.fs_GetKey(bHasPermission);
+						co_return Auditor.f_AccessDenied(CStr("(Enable self update, App/{})"_f << Key), Permissions[Key]);
+					}
+				}
+			}
+		}
+
+		// The distribution has no launch environment, so any update script would execute on the host.
+		auto fRemoveUpdateScripts = [](CEJsonSorted &o_Params)
+			{
+				for (auto *pScript : {"UpdateScript_PreUpdate", "UpdateScript_PostUpdate", "UpdateScript_PostLaunch", "UpdateScript_OnError"})
+				{
+					if (o_Params.f_GetMember(pScript))
+						o_Params.f_RemoveMember(pScript);
+				}
+			}
+		;
+
+		// Add agent distributions before the host source can trigger a self-update and restart the AppManager.
+		for (auto &AgentPlatform : AgentPlatforms)
+		{
+			CStr InstalledError;
+			if (fIsInstalled(CStr("SelfUpdate.{}"_f << AgentPlatform.m_Platform), AgentPlatform.m_Platform, InstalledError))
+			{
+				if (!InstalledError.f_IsEmpty())
+					co_return DMibErrorInstance(InstalledError);
+
+				continue;
+			}
+
+			CEJsonSorted PlatformParams = _Params;
+			PlatformParams["Name"] = "SelfUpdate.{}"_f << AgentPlatform.m_Platform;
+			PlatformParams["VersionManagerPlatform"] = AgentPlatform.m_Platform;
+			PlatformParams["SelfUpdateSource"] = false;
+			PlatformParams["SettingsFromVersionInfo"] = false;
+			fRemoveUpdateScripts(PlatformParams);
+
+			if (!AgentPlatform.m_LocalPath.f_IsEmpty())
+			{
+				PlatformParams["FromFile"] = true;
+				PlatformParams["Package"] = AgentPlatform.m_LocalPath;
+			}
+
+			uint32 PlatformStatus = co_await fp_CommandLine_AddApplication(fg_Move(PlatformParams), _pCommandLine);
+			if (PlatformStatus != 0)
+				co_return PlatformStatus;
+		}
+
+		if (!AgentPlatforms.f_IsEmpty())
+		{
+			CStr InstalledError;
+			if (fIsInstalled(MainName, bPackageIsAgent ? DetectedPlatform : CStr(), InstalledError))
+			{
+				if (!InstalledError.f_IsEmpty())
+					co_return DMibErrorInstance(InstalledError);
+
+				co_return 0;
+			}
+		}
+
+		uint32 Status;
+		if (bPackageIsAgent)
+		{
+			CEJsonSorted AgentParams = _Params;
+			AgentParams["Name"] = "SelfUpdate.{}"_f << DetectedPlatform;
+			AgentParams["VersionManagerPlatform"] = DetectedPlatform;
+			AgentParams["SelfUpdateSource"] = false;
+			AgentParams["SettingsFromVersionInfo"] = false;
+			fRemoveUpdateScripts(AgentParams);
+
+			Status = co_await fp_CommandLine_AddApplication(fg_Move(AgentParams), _pCommandLine);
+		}
+		else
+			Status = co_await fp_CommandLine_AddApplication(_Params, _pCommandLine);
+
+		co_return Status;
+	}
+
 	TCFuture<uint32> CAppManagerActor::fp_CommandLine_AddApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
 	{
 		auto CallingHostInfo = fg_GetCallingHostInfo();
@@ -215,20 +509,36 @@ namespace NMib::NCloud::NAppManager
 					CStr Error;
 					CVersionManager::CVersionInformation VersionInfo;
 					bool bNewestUnconditionalVersionChanged = false;
-					VersionID = CAppManagerActor::fp_FindVersion
-						(
-							pApplication
-							, pApplication->m_Settings.m_UpdateTags
-							, pApplication->m_Settings.m_UpdateBranches
-							, Platform
-							, Error
-							, EFindVersionFlag_ForAdd
-							, VersionInfo
-							, pApplication->m_NewestUnconditionalVersion
-							, pApplication->m_NewestUnconditionalVersionInfo
-							, bNewestUnconditionalVersionChanged
-						)
+					auto fFindVersion = [&]
+						{
+							return CAppManagerActor::fp_FindVersion
+								(
+									pApplication
+									, pApplication->m_Settings.m_UpdateTags
+									, pApplication->m_Settings.m_UpdateBranches
+									, Platform
+									, Error
+									, EFindVersionFlag_ForAdd
+									, VersionInfo
+									, pApplication->m_NewestUnconditionalVersion
+									, pApplication->m_NewestUnconditionalVersionInfo
+									, bNewestUnconditionalVersionChanged
+								)
+							;
+						}
 					;
+
+					// A subscription can omit the newest version for a specific platform because it selects across all platforms.
+					bool bAgentDistribution = !pApplication->m_Settings.m_bSelfUpdateSource && pApplication->m_Name.f_StartsWith("SelfUpdate.");
+					if (bAgentDistribution)
+						co_await fp_VersionManagerListPlatformVersions(VersionManagerApplication, Platform);
+
+					VersionID = fFindVersion();
+					if (!VersionID.f_IsValid() && !bAgentDistribution)
+					{
+						co_await fp_VersionManagerListPlatformVersions(VersionManagerApplication, Platform);
+						VersionID = fFindVersion();
+					}
 
 					if (!VersionID.f_IsValid())
 						co_return Auditor.f_Exception(fg_Format("No suitable version found for application '{}': {}", VersionManagerApplication, Error));
@@ -345,19 +655,38 @@ namespace NMib::NCloud::NAppManager
 
 			if (PackageInfo)
 			{
+				bool bTakeUpdateSource = false;
 				try
 				{
 					fApplyVersion(PackageInfo->m_VersionID, PackageInfo->m_VersionInfo);
 
-					// The update source is a setting of the package, which an add without settings from the version info leaves unset, so that
-					// the version manager doesn't replace the package
-					if (_bSettingsFromVersionInfo)
-						pApplication->m_Settings.m_VersionManagerApplication = PackageInfo->m_Application;
+					// Without package settings, leave the update source unset to prevent the version manager from replacing the local package.
+					// An agent distribution always uses the source in its metadata.
+					bTakeUpdateSource = _bSettingsFromVersionInfo || !pApplication->f_AgentDistributionPlatform().f_IsEmpty();
 				}
 				catch (CException const &_Exception)
 				{
 					_fOnInfo("Failed to apply version info from package: {}"_f << _Exception);
 				}
+
+				// A version manager application named by the package requires the same access as one named by the caller.
+				if (bTakeUpdateSource && PackageInfo->m_Application != _Settings.m_VersionManagerApplication && !PackageInfo->m_Application.f_IsEmpty())
+				{
+					NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> VersionPermissions;
+					VersionPermissions["Version"] = {{"AppManager/VersionAppAll", fg_Format("AppManager/VersionApp/{}", PackageInfo->m_Application)}};
+
+					NContainer::TCMap<NStr::CStr, bool> HasVersionPermissions = co_await
+						(
+							mp_Permissions.f_HasPermissions("Add application to AppManager", VersionPermissions, _CallingHostInfo) % "Permission denied adding application" % Auditor
+						)
+					;
+
+					if (!HasVersionPermissions["Version"])
+						co_return Auditor.f_AccessDenied("(Application add, version application of the package)", VersionPermissions["Version"]);
+				}
+
+				if (bTakeUpdateSource)
+					pApplication->m_Settings.m_VersionManagerApplication = PackageInfo->m_Application;
 			}
 
 			SourcePath = _FromLocalFile;
@@ -465,6 +794,25 @@ namespace NMib::NCloud::NAppManager
 
 		pApplication->m_LastInstalledVersionFinished = pApplication->m_LastInstalledVersion;
 		pApplication->m_LastInstalledVersionInfoFinished = pApplication->m_LastInstalledVersionInfo;
+
+		// Subscriptions can omit this agent distribution's platform, and a resubscription can finish before the application is published. List
+		// its platform explicitly after publication so automatic updates see its versions.
+		if (!_FromLocalFile.f_IsEmpty())
+		{
+			CStr AgentPlatform = pApplication->f_AgentDistributionPlatform();
+			CStr const &UpdateSource = pApplication->m_Settings.m_VersionManagerApplication;
+			if (!AgentPlatform.f_IsEmpty() && !UpdateSource.f_IsEmpty())
+			{
+				fp_VersionManagerListPlatformVersions(UpdateSource, AgentPlatform) > [this](TCAsyncResult<void> &&_Result)
+					{
+						if (!_Result)
+							DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to list the versions of an added agent distribution: {}", _Result.f_GetExceptionStr());
+
+						fp_AutoUpdate_Update();
+					}
+				;
+			}
+		}
 
 		co_await (fp_UpdateApplicationJson(pApplication) % "Failed to save state" % Auditor);
 
