@@ -263,6 +263,7 @@ namespace NMib::NCloud::NAppManager
 			bool f_EncryptionOpened() const;
 			bool f_EncryptionClosing() const;
 			bool f_IsChildApp() const;
+			CStr f_AgentDistributionPlatform() const;
 			bool f_IsInProgress() const;
 			CStr f_InProgressDescription() const;
 			fp64 f_InProgressTime() const;
@@ -791,6 +792,7 @@ namespace NMib::NCloud::NAppManager
 
 		TCFuture<uint32> fp_CommandLine_EnumApplications(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_AddApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_EnableSelfUpdate(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_ChangeApplicationSettings(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_RemoveApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_UpdateApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
@@ -832,6 +834,8 @@ namespace NMib::NCloud::NAppManager
 
 		TCSharedPointer<CEnvironment> fp_EnvironmentFromHostID(CStr const &_HostID);
 		TCSharedPointer<CApplication> fp_GetEnvironmentParentApplication(CEnvironment const &_Environment);
+		TCSharedPointer<CApplication> fp_FindEnvironmentAgentApplication(CEnvironment const &_Environment);
+		TCSharedPointer<CApplication> fp_FindAgentApplication(CStr const &_AgentApplication);
 		CStr fp_GetEnvironmentStorageDirectory(CEnvironment const &_Environment);
 		CStr fp_CheckLocalEnvironmentAccounts(CEnvironmentSettings const &_Settings);
 		CStr fp_CheckLocalEnvironmentApplicationAccount(CStr const &_Application, CApplicationSettings const &_NewSettings);
@@ -960,6 +964,10 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_KeyManagersUpdated();
 
 		TCFuture<void> fp_VersionManagerResubscribeAll();
+		TCFuture<void> fp_VersionManagerListPlatformVersions(CStr _Application, CStr _Platform);
+		TCFuture<void> fp_VersionManagerListPlatformVersionsFrom(TCDistributedActor<CVersionManager> _Manager, CStr _Application, CStr _Platform);
+		TCFuture<void> fp_VersionManagerRetryListPlatformVersions(TCDistributedActor<CVersionManager> _Manager, CStr _Application, CStr _Platform, umint _SubscribeSequence);
+		TCFuture<void> fp_VersionManagerTryListPlatformVersionsFrom(TCDistributedActor<CVersionManager> _Manager, CStr _Application, CStr _Platform);
 		TCFuture<void> fp_VersionManagerSubscribe(TCDistributedActor<CVersionManager> _VersionManager);
 		TCFuture<void> fp_VersionManagerAdded(TCDistributedActor<CVersionManager> _VersionManager, CTrustedActorInfo _Info);
 		void fp_VersionManagerRemoved(TCWeakDistributedActor<CActor> const &_VersionManager);

@@ -3,6 +3,7 @@
 
 #include <Mib/Encoding/JsonShortcuts>
 #include <Mib/Concurrency/ActorSubscription>
+#include <Mib/Concurrency/LogError>
 #include "Malterlib_Cloud_App_AppManager.h"
 
 namespace NMib::NCloud::NAppManager
@@ -112,6 +113,27 @@ namespace NMib::NCloud::NAppManager
 					Version.f_SetApplication(&Application);
 				}
 
+				// A full resend clears this manager's cached versions. Query agent distribution platforms again because the subscription can
+				// omit them.
+				if (_NewVersions.m_bFullResend)
+				{
+					auto VersionManager = Manager.f_GetManager();
+
+					TCMap<CStr, TCSet<CStr>> AgentPlatforms;
+					for (auto &pApplication : mp_Applications)
+					{
+						CStr Platform = pApplication->f_AgentDistributionPlatform();
+						if (!Platform.f_IsEmpty() && !pApplication->m_Settings.m_VersionManagerApplication.f_IsEmpty())
+							AgentPlatforms[pApplication->m_Settings.m_VersionManagerApplication][Platform];
+					}
+
+					for (auto &Platforms : AgentPlatforms)
+					{
+						for (auto &Platform : Platforms)
+							co_await fp_VersionManagerListPlatformVersionsFrom(VersionManager, AgentPlatforms.fs_GetKey(Platforms), Platform);
+					}
+				}
+
 				if (_NewVersions.m_bFullResend && mp_AutoUpdateDelay >= 0.01)
 				{
 					DMibLog(Debug, "Delaying after first version notification: {}", mp_AutoUpdateDelay);
@@ -161,6 +183,97 @@ namespace NMib::NCloud::NAppManager
 			fp_VersionManagerSubscribe(Manager.f_GetManager()) > Results;
 
 		co_await fg_AllDone(Results);
+
+		co_return {};
+	}
+
+	// Lists versions for _Platform because a subscription that selects across all platforms can omit that platform.
+	TCFuture<void> CAppManagerActor::fp_VersionManagerListPlatformVersions(CStr _Application, CStr _Platform)
+	{
+		TCVector<TCDistributedActor<CVersionManager>> Managers;
+		for (auto &Manager : mp_VersionManagers)
+			Managers.f_Insert(Manager.f_GetManager());
+
+		for (auto &Manager : Managers)
+			co_await fp_VersionManagerListPlatformVersionsFrom(Manager, _Application, _Platform);
+
+		co_return {};
+	}
+
+	// Retry listing after failure until it succeeds or _Manager's subscription changes. A full resend can clear platform-specific results that
+	// the subscription may omit.
+	TCFuture<void> CAppManagerActor::fp_VersionManagerListPlatformVersionsFrom(TCDistributedActor<CVersionManager> _Manager, CStr _Application, CStr _Platform)
+	{
+		auto *pState = mp_VersionManagers.f_FindEqual(_Manager);
+		if (!pState)
+			co_return {};
+
+		umint SubscribeSequence = pState->m_SubscribeSequence;
+
+		auto Result = co_await fp_VersionManagerTryListPlatformVersionsFrom(_Manager, _Application, _Platform).f_Wrap();
+		if (Result)
+			co_return {};
+
+		DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to list the versions of '{}' from a version manager: {}", _Application, Result.f_GetExceptionStr());
+
+		fp_VersionManagerRetryListPlatformVersions(_Manager, _Application, _Platform, SubscribeSequence)
+			> fg_LogError("Malterlib/Cloud/AppManager", "Failed to list the versions of an agent platform again")
+		;
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::fp_VersionManagerRetryListPlatformVersions(TCDistributedActor<CVersionManager> _Manager, CStr _Application, CStr _Platform, umint _SubscribeSequence)
+	{
+		auto CheckDestroy = co_await f_CheckDestroyedOnResume();
+
+		while (true)
+		{
+			co_await fg_Timeout(60.0);
+
+			auto *pState = mp_VersionManagers.f_FindEqual(_Manager);
+			if (!pState || pState->m_SubscribeSequence != _SubscribeSequence)
+				co_return {};
+
+			auto Result = co_await fp_VersionManagerTryListPlatformVersionsFrom(_Manager, _Application, _Platform).f_Wrap();
+			if (Result)
+				break;
+
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to list the versions of '{}' from a version manager again: {}", _Application, Result.f_GetExceptionStr());
+		}
+
+		fp_AutoUpdate_Update();
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::fp_VersionManagerTryListPlatformVersionsFrom(TCDistributedActor<CVersionManager> _Manager, CStr _Application, CStr _Platform)
+	{
+		CVersionManager::CListVersions Params;
+		Params.m_ForApplication = _Application;
+
+		auto Result = co_await _Manager.f_CallActor(&CVersionManager::f_ListVersions)(fg_Move(Params)).f_Timeout(60.0, "Timed out listing the versions of the application");
+
+		auto *pState = mp_VersionManagers.f_FindEqual(_Manager);
+		if (!pState)
+			co_return {};
+
+		auto *pVersions = Result.m_Versions.f_FindEqual(_Application);
+		if (!pVersions)
+			co_return {};
+
+		for (auto &VersionInfo : *pVersions)
+		{
+			auto &VersionID = pVersions->fs_GetKey(VersionInfo);
+			if (VersionID.m_Platform != _Platform)
+				continue;
+
+			auto &Version = *(pState->m_Versions[_Application](VersionID, pState));
+			Version.f_SetApplication(nullptr);
+			auto &Application = *mp_VersionManagerApplications(_Application, *this);
+			Version.m_VersionInfo = VersionInfo;
+			Version.f_SetApplication(&Application);
+		}
 
 		co_return {};
 	}
