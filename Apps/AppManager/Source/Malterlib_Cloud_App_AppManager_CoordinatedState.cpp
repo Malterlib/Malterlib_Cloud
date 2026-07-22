@@ -306,7 +306,20 @@ namespace NMib::NCloud::NAppManager
 		_pApplication->m_LaunchStatus = _LaunchStatus;
 		_pApplication->m_LaunchStatusSeverity = _Severity;
 
-		fp_SetApplicationSensorStatus(_pApplication, _LaunchStatus, _Severity) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to report application sensor status");
+		if (mp_bEnvironmentAgent && _pApplication->m_bEphemeral)
+		{
+			CAppManagerEnvironmentInterface::CApplicationStateChange Change;
+			Change.m_Application = _pApplication->m_Name;
+			Change.m_Status = _LaunchStatus;
+			Change.m_StatusSeverity = _Severity;
+
+			fp_ForwardApplicationStateChange(fg_Move(Change));
+		}
+		else
+		{
+			// Reporting status from the agent would duplicate the host AppManager's status sensor for an environment launch.
+			fp_SetApplicationSensorStatus(_pApplication, _LaunchStatus, _Severity) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to report application sensor status");
+		}
 
 		fp_SendAppChange_Status(*_pApplication);
 	}
