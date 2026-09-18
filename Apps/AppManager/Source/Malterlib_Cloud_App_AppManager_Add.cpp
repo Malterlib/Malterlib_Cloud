@@ -563,6 +563,28 @@ namespace NMib::NCloud::NAppManager
 		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty() && !fp_EnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment))
 			co_return Auditor.f_Exception(fg_Format("Launch environment '{}' does not exist. Add it with --environment-add.", pApplication->m_Settings.m_LaunchEnvironment));
 
+		// For environment-managed storage, the host stages the package and the agent applies it in the application directory.
+		auto pRemoteStorageEnvironment = fp_ApplicationRemoteStorageEnvironment(*pApplication);
+
+		// Host-side application encryption cannot protect files managed by the guest. The environment's encrypted parent can protect its
+		// storage.
+		auto fCheckEncryptionStorage = [&]() -> CStr
+			{
+				if (pRemoteStorageEnvironment && !pApplication->m_Settings.m_EncryptionStorage.f_IsEmpty())
+				{
+					return "Applications in environment-managed storage cannot have encryption storage of their own. Give environment '{}' an encrypted parent "
+						"application instead."_f
+						<< pRemoteStorageEnvironment->m_Name
+					;
+				}
+
+				return {};
+			}
+		;
+
+		if (CStr Error = fCheckEncryptionStorage(); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
+
 		if (pApplication->f_IsChildApp())
 		{
 			auto *pParentApplication = mp_Applications.f_FindEqual(pApplication->m_Settings.m_ParentApplication);
@@ -586,6 +608,18 @@ namespace NMib::NCloud::NAppManager
 			if (pApplicationsState->f_GetMember(pApplication->m_Name))
 				co_return Auditor.f_Exception(fg_Format("Application with name '{}' already exists", pApplication->m_Name));
 		}
+
+		// Concurrent adds of the same name would share application and staging directories.
+		if (mp_AddingApplicationNames.f_FindEqual(pApplication->m_Name))
+			co_return Auditor.f_Exception(fg_Format("Application with name '{}' is already being added", pApplication->m_Name));
+
+		mp_AddingApplicationNames[pApplication->m_Name];
+		auto AddingScope = g_OnScopeExit / [this, Name = pApplication->m_Name]
+			{
+				mp_AddingApplicationNames.f_Remove(Name);
+				mp_AddingApplicationsInStorage.f_Remove(Name);
+			}
+		;
 
 		auto Directory = pApplication->f_GetDirectory();
 
@@ -693,7 +727,24 @@ namespace NMib::NCloud::NAppManager
 		}
 		else
 		{
-			CStr DownloadDirectoryRoot = Directory / "TempVersionDownload";
+			// Reserve the storage name before the download suspends. A concurrent add with different casing could share the download root on a
+			// case-insensitive filesystem and lose it if this add fails.
+			if (CStr Sharing = fp_FindApplicationSharingEnvironmentStorage(pApplication->m_Name, pApplication->m_Settings); !Sharing.f_IsEmpty())
+				co_return Auditor.f_Exception(fg_Format("Application '{}' would share the environment storage of application '{}'", pApplication->m_Name, Sharing));
+
+			if (pRemoteStorageEnvironment)
+			{
+				if (CStr Error = fp_CheckEnvironmentStagingStorage(*pRemoteStorageEnvironment); !Error.f_IsEmpty())
+					co_return Auditor.f_Exception(Error);
+
+				mp_AddingApplicationsInStorage[pApplication->m_Name] = pApplication;
+			}
+
+			CStr DownloadDirectoryRoot;
+			if (pRemoteStorageEnvironment)
+				DownloadDirectoryRoot = fp_GetEnvironmentStorageDirectory(*pRemoteStorageEnvironment) / ".AppStage" / pApplication->m_Name / "Download";
+			else
+				DownloadDirectoryRoot = Directory / "TempVersionDownload";
 			CStr DownloadDirectory = DownloadDirectoryRoot / fg_FastRandomID();
 			_fOnInfo(fg_Format("Downloading version '{}' from version managers", VersionID));
 			auto VersionInfo = co_await (fp_DownloadApplication(VersionManagerApplication, VersionID, DownloadDirectory) % "Failed to download application from version manager" % Auditor);
@@ -713,6 +764,19 @@ namespace NMib::NCloud::NAppManager
 		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
 			co_await fp_CheckEnvironmentAccess(pApplication->m_Settings.m_LaunchEnvironment, _CallingHostInfo);
 
+		pRemoteStorageEnvironment = fp_ApplicationRemoteStorageEnvironment(*pApplication);
+
+		if (CStr Error = fCheckEncryptionStorage(); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
+
+		if (CStr Error = fp_CheckParentApplicationStorage(pApplication->m_Settings); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
+
+		if (CStr Sharing = fp_FindApplicationSharingEnvironmentStorage(pApplication->m_Name, pApplication->m_Settings); !Sharing.f_IsEmpty())
+			co_return Auditor.f_Exception(fg_Format("Application '{}' would share the environment storage of application '{}'", pApplication->m_Name, Sharing));
+
+		mp_AddingApplicationsInStorage[pApplication->m_Name] = pApplication;
+
 #ifdef DPlatformFamily_Windows
 		if (!pApplication->m_Settings.m_RunAsUser.f_IsEmpty() && pApplication->m_Settings.m_RunAsUserPassword.f_IsEmpty())
 			pApplication->m_Settings.m_RunAsUserPassword = fg_HighEntropyRandomID("23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz&=*!@~^") + "2Dg&";
@@ -720,6 +784,138 @@ namespace NMib::NCloud::NAppManager
 		_fOnInfo("Unpacking application");
 
 		TCVector<CStr> Files;
+		// Include the pending install in idle waits and reject environment removal until the application is added.
+		TCSharedPointer<CEnvironment> pPendingInstallEnvironment;
+		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
+		{
+			if (!fp_EnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment))
+				co_return Auditor.f_Exception(fg_Format("Launch environment '{}' is being removed", pApplication->m_Settings.m_LaunchEnvironment));
+
+			pPendingInstallEnvironment = *mp_Environments.f_FindEqual(pApplication->m_Settings.m_LaunchEnvironment);
+			++pPendingInstallEnvironment->m_nPendingInstalls;
+		}
+
+		auto PendingInstall = g_OnScopeExit / [pPendingInstallEnvironment]
+			{
+				if (pPendingInstallEnvironment)
+					--pPendingInstallEnvironment->m_nPendingInstalls;
+			}
+		;
+
+		if (pRemoteStorageEnvironment)
+		{
+			// A package is required for an executable because an application without a package has no directory in guest storage.
+			if (!bNullApplication)
+			{
+				if (CStr Error = fp_CheckEnvironmentStagingStorage(*pRemoteStorageEnvironment); !Error.f_IsEmpty())
+					co_return Auditor.f_Exception(Error);
+
+				CStr UnpackRoot = fp_GetEnvironmentStorageDirectory(*pRemoteStorageEnvironment) / ".AppStage" / pApplication->m_Name / "Unpack";
+				CStr UnpackDirectory = UnpackRoot / fg_FastRandomID();
+
+				auto CleanupUnpack = g_BlockingActorSubscription / [UnpackRoot]
+					{
+						try
+						{
+							if (CFile::fs_FileExists(UnpackRoot))
+								CFile::fs_DeleteDirectoryRecursive(UnpackRoot);
+						}
+						catch (CExceptionFile const &_Exception)
+						{
+							[[maybe_unused]] auto &Exception = _Exception;
+							DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up the application unpack: {}", Exception);
+						}
+					}
+				;
+
+				{
+					auto BlockingActorCheckout = fg_BlockingActor();
+
+					Files = co_await
+						(
+							g_Dispatch(BlockingActorCheckout)
+							/
+							[
+								=
+								, Settings = pApplication->m_Settings
+								, ApplicationName = pApplication->m_Name
+								, pUniqueUserGroup = mp_pUniqueUserGroup
+								, RootDirectory = mp_State.m_RootDirectory
+							]
+							() mutable
+							{
+								// Leave ownership unset during host unpacking. The agent resolves the guest users and groups and assigns
+								// ownership.
+								Settings.m_RunAsUser = {};
+								Settings.m_RunAsGroup = {};
+
+								if (CFile::fs_FileExists(SourcePath, EFileAttrib_Directory))
+								{
+									auto SourceFiles = CFile::fs_FindFiles(SourcePath + "/*");
+									if (SourceFiles.f_GetLen() == 1 && (SourceFiles[0].f_EndsWith(".tar.gz") || SourceFiles[0].f_EndsWith(".tar.zst") || SourceFiles[0].f_EndsWith(".tar")))
+										SourcePath = SourceFiles[0];
+								}
+
+								if (CFile::fs_FileExists(UnpackRoot))
+									CFile::fs_DeleteDirectoryRecursive(UnpackRoot);
+
+								TCVector<CStr> Files;
+								CStr Output = fsp_UnpackApplication(RootDirectory, SourcePath, UnpackDirectory, ApplicationName, Settings, Files, {}, false, true, pUniqueUserGroup);
+								if (!Output.f_IsEmpty())
+									_fOnInfo(Output.f_TrimRight());
+								return Files;
+							}
+							% "Failed to unpack application"
+							% Auditor
+						)
+					;
+				}
+
+				TCSharedPointerSupportWeak<CUpdateApplicationState> pStageState = fg_Construct();
+				pStageState->m_pApplication = pApplication;
+				pStageState->m_pRemoteStorageEnvironment = pRemoteStorageEnvironment;
+				pStageState->m_fOnInfo = _fOnInfo;
+				pStageState->m_TempraryPath = UnpackDirectory;
+				pStageState->m_Files = Files;
+
+				co_await (fp_StageApplicationInEnvironment(pStageState, pRemoteStorageEnvironment) % "Failed to stage the application in the environment" % Auditor);
+
+				CAppManagerEnvironmentInterface::CApplicationApply Apply;
+				Apply.m_Name = pApplication->m_Name;
+				Apply.m_StageID = pStageState->m_AgentStageID;
+				Apply.m_Files = Files;
+				Apply.m_RunAsUser = pApplication->m_Settings.m_RunAsUser;
+				Apply.m_RunAsGroup = pApplication->m_Settings.m_RunAsGroup;
+				Apply.m_bRunAsUserHasShell = pApplication->m_Settings.m_bRunAsUserHasShell;
+				Apply.m_bFailOnExisting = !_bForceInstall;
+				// Absent extra info has no JSON representation. The agent accepts an empty string, while invalid nested values still fail
+				// encoding.
+				if (pApplication->m_LastInstalledVersionInfo.m_ExtraInfo.f_IsValid())
+				{
+					auto CaptureScope = co_await (g_CaptureExceptions % "Failed to encode the extra info of the version" % Auditor);
+					Apply.m_VersionExtraInfo = pApplication->m_LastInstalledVersionInfo.m_ExtraInfo.f_ToString(nullptr);
+				}
+
+				// Recheck the agent before applying because it can disconnect after staging.
+				if (!pRemoteStorageEnvironment->m_AgentInterface)
+					co_return Auditor.f_Exception(fg_Format("The agent of environment '{}' disconnected before the application files were applied", pRemoteStorageEnvironment->m_Name));
+
+				co_await
+					(
+						pRemoteStorageEnvironment->m_AgentInterface.f_CallActor(&CAppManagerEnvironmentInterface::f_ApplyApplicationFiles)
+						(fg_Move(Apply))
+						.f_Timeout(60.0 * 60.0, "Timed out applying the application files in the environment (1 hour)")
+						% "Failed to apply the application files in the environment"
+						% Auditor
+					)
+				;
+
+				pStageState->m_AgentStageCleanup.f_Clear();
+
+				co_await CleanupUnpack->f_Destroy();
+			}
+		}
+		else
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
 			auto [UnpackedFiles, LowPortExecutablesToGrant] = co_await
@@ -756,6 +952,7 @@ namespace NMib::NCloud::NAppManager
 									, Files
 									, AllowExist
 									, _bForceInstall
+									, false
 									, pUniqueUserGroup
 								)
 							;
@@ -780,6 +977,10 @@ namespace NMib::NCloud::NAppManager
 			if (pApplicationsState->f_GetMember(pApplication->m_Name))
 				co_return Auditor.f_Exception(fg_Format("Application with name '{}' already exists", pApplication->m_Name));
 		}
+
+		// Recheck whether the application can use the storage because another application can be added while unpacking is suspended.
+		if (CStr Sharing = fp_FindApplicationSharingEnvironmentStorage(pApplication->m_Name, pApplication->m_Settings); !Sharing.f_IsEmpty())
+			co_return Auditor.f_Exception(fg_Format("Application '{}' would share the environment storage of application '{}'", pApplication->m_Name, Sharing));
 
 		if (CleanupDownload)
 			co_await CleanupDownload->f_Destroy();
