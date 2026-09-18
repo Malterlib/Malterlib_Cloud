@@ -61,6 +61,7 @@ namespace NMib::NCloud::NAppManager
 			, TCVector<CStr> &o_Files
 			, TCSet<CStr> const &_AllowExist
 			, bool _bForceInstall
+			, bool _bEnvironmentManagedStorage
 			, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 		)
 		-> CStr
@@ -126,11 +127,9 @@ namespace NMib::NCloud::NAppManager
 		{
 			CStr ExcutableFile = fg_Format("{}/{}", _Destination, Settings.m_Executable);
 
-			// A linked executable of an application in a launch environment can point to a file that only exists inside the environment,
-			// which checks it when it launches the application. On the host the link must resolve to an executable here
-			bool bLink
-				= !Settings.m_LaunchEnvironment.f_IsEmpty() && CFile::fs_FileExists(ExcutableFile, EFileAttrib_Link) && (CFile::fs_GetAttributesOnLink(ExcutableFile) & EFileAttrib_Link)
-			;
+			// An executable link in environment-managed storage can target a file available only in the guest. The agent checks it at launch. In
+			// host storage the install check requires EFileAttrib_File on Windows or EFileAttrib_Executable on POSIX.
+			bool bLink = _bEnvironmentManagedStorage && CFile::fs_FileExists(ExcutableFile, EFileAttrib_Link) && (CFile::fs_GetAttributesOnLink(ExcutableFile) & EFileAttrib_Link);
 			if
 			(
 				!bLink

@@ -12,6 +12,22 @@ namespace NMib::NCloud::NAppManager
 	void CAppManagerActor::fp_ApplicationStartBackup(TCSharedPointer<CApplication> const &_pApplication)
 	{
 		auto &Application = *_pApplication;
+
+		// The backup client can only read host application directories, which are absent for environment-managed storage.
+		if (fp_ApplicationRemoteStorageEnvironment(Application))
+		{
+			DMibLogWithCategory
+				(
+					Malterlib/Cloud/AppManager
+					, Warning
+					, "Backups are not supported for application '{}': its storage is managed inside environment '{}'"
+					, Application.m_Name
+					, Application.m_Settings.m_LaunchEnvironment
+				)
+			;
+			return;
+		}
+
 		CBackupManagerClient::CConfig BackupConfig;
 
 		auto &ManifestConfig = BackupConfig.m_ManifestConfig;
@@ -19,6 +35,14 @@ namespace NMib::NCloud::NAppManager
 		ManifestConfig.m_Root = Application.f_GetDirectory();
 		ManifestConfig.m_IncludeWildcards = Application.m_Settings.m_Backup_IncludeWildcards;
 		ManifestConfig.m_ExcludeWildcards = Application.m_Settings.m_Backup_ExcludeWildcards;
+
+		// Exclude guest-written storage and VM image paths at any depth. Exclusions match backup paths, so an include rule that remaps those
+		// directories can still include them.
+		for (auto *pDirectory : {mcp_pEnvironmentStorageDirectory, mcp_pVMImagesDirectory})
+		{
+			ManifestConfig.m_ExcludeWildcards[CStr("{}/*"_f << pDirectory)];
+			ManifestConfig.m_ExcludeWildcards[CStr("*/{}/*"_f << pDirectory)];
+		}
 		ManifestConfig.m_AddSyncFlagsWildcards = Application.m_Settings.m_Backup_AddSyncFlagsWildcards;
 		ManifestConfig.m_RemoveSyncFlagsWildcards = Application.m_Settings.m_Backup_RemoveSyncFlagsWildcards;
 
@@ -63,5 +87,21 @@ namespace NMib::NCloud::NAppManager
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to start backup client for '{}' app: {}", ApplicationName, _Result.f_GetExceptionStr());
 			}
 		;
+	}
+
+	// Read the final backup settings at startup of the backup client so it uses the settings saved for that run.
+	TCFuture<void> CAppManagerActor::fp_RestartApplicationBackup(TCSharedPointer<CApplication> _pApplication)
+	{
+		if (!_pApplication->m_BackupClient)
+			co_return {};
+
+		co_await fg_Move(_pApplication->m_BackupClient).f_Destroy();
+
+		if (_pApplication->m_bDeleted || !_pApplication->m_Settings.m_bBackupEnabled || _pApplication->m_BackupClient)
+			co_return {};
+
+		fp_ApplicationStartBackup(_pApplication);
+
+		co_return {};
 	}
 }

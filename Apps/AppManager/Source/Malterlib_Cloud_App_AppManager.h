@@ -19,6 +19,7 @@
 #include <Mib/Concurrency/ActorSequencerActor>
 #include <Mib/Concurrency/DistributedAppSensorStoreLocal>
 #include <Mib/Concurrency/DistributedAppLogStoreLocal>
+#include <Mib/Virtualization/VirtualMachine>
 
 #include "Malterlib_Cloud_App_AppManagerApp.h"
 #include "Malterlib_Cloud_App_AppManager_CoordinationInterface.h"
@@ -166,6 +167,11 @@ namespace NMib::NCloud::NAppManager
 			, EEnvironmentSetting_AutoStart         = DBit(2)
 			, EEnvironmentSetting_ParentApplication = DBit(3)
 			, EEnvironmentSetting_OSDependencies    = DBit(4)
+			, EEnvironmentSetting_VMImage           = DBit(5)
+			, EEnvironmentSetting_VMBackend         = DBit(6)
+			, EEnvironmentSetting_VMCPUCount        = DBit(7)
+			, EEnvironmentSetting_VMMemoryMB        = DBit(8)
+			, EEnvironmentSetting_VMDataDiskGB      = DBit(9)
 		};
 
 		struct CEnvironmentSettings
@@ -176,10 +182,17 @@ namespace NMib::NCloud::NAppManager
 			void f_ApplySettings(EEnvironmentSetting _ChangedSettings, CEnvironmentSettings const &_Source);
 			void f_FromInterfaceSettings(CAppManagerInterface::CEnvironmentSettings const &_Settings, EEnvironmentSetting &o_ChangedSettings);
 			EEnvironmentSetting f_ChangedSettings(CEnvironmentSettings const &_Other) const;
+			bool f_Validate(CStr &o_Error) const;
 
 			EEnvironmentType m_Type = CAppManagerInterface::EEnvironmentType_Local;
 			CStr m_AgentApplication;
 			CStr m_ParentApplication; /// Stores the environment under this application's directory, which can be encrypted.
+
+			CStr m_VMImage;
+			CStr m_VMBackend;
+			uint32 m_VMCPUCount = 0;
+			uint64 m_VMMemoryMB = 0;
+			uint64 m_VMDataDiskGB = 0; /// Initial size of the VM data disk; 0 selects the default
 
 			bool m_bAutoStart = true;
 
@@ -210,10 +223,21 @@ namespace NMib::NCloud::NAppManager
 			/// While set, only an explicit start or restart, storage removal or the VM window can boot the environment. An explicit start or restart clears it. The flag is persisted.
 			bool m_bStoppedManually = false;
 
+			CStr m_VMMACAddress; /// Persists so the guest retains its network identity across restarts.
+
+			CStr m_VMAgentLaunchID;           /// Saved after installation so a surviving guest agent can reconnect with its launch ID.
+			CStr m_VMAgentFingerprint;        /// Identifies the files installed under m_VMAgentLaunchID.
+			CStr m_VMAgentDesiredFingerprint; /// Exists only in memory.
+
 			CStr m_LaunchID;
 			CStr m_AgentHostID;
 			TCActor<CDistributedAppInterfaceLaunchActor> m_AgentLaunch;
 			CActorSubscription m_AgentLaunchSubscription;
+			CActorSubscription m_AgentTicketSubscription;
+			TCActor<NVirtualization::CVirtualMachineActor> m_VMActor;
+			umint m_nStorageRemovals = 0;                /// The last agent-mediated removal may stop a manually stopped environment still running or starting, with no window or teardown.
+			bool m_bWindowOpen = false;                  /// Reserves the image while a window session is being prepared or running.
+			umint m_nPendingInstalls = 0;                /// Counts application adds from unpacking onward.
 			TCDistributedActorInterface<CDistributedAppInterfaceClient> m_AgentAppInterface;
 			TCDistributedActorInterface<CAppManagerEnvironmentInterface> m_AgentInterface;
 			umint m_AgentAppInterfaceAssignSequence = 0; /// Prevents a lost registration from clearing a newer m_AgentAppInterface.
@@ -225,6 +249,7 @@ namespace NMib::NCloud::NAppManager
 			TCVector<TCPromise<void>> m_OnAgentConfigured;
 			CStr m_AgentConfigurationError;              /// A launch retries the most recent failed configuration.
 			bool m_bStarting = false;
+			bool m_bStartAbortRequested = false;         /// A stop waits for startup to abort its retries and agent connection wait.
 			bool m_bStarted = false;
 			bool m_bStopping = false;
 			bool m_bRemoving = false;
@@ -238,7 +263,12 @@ namespace NMib::NCloud::NAppManager
 			TCFuture<CStr> f_LaunchApplication(CEnvironmentLaunch _Launch) override;
 			TCFuture<uint32> f_StopApplication(CStr _Name) override;
 			TCFuture<void> f_RunScript(CEnvironmentScript _Script) override;
+			TCFuture<CApplicationStageResult> f_StageApplicationFiles(CApplicationStage _Stage) override;
+			TCFuture<void> f_ApplyApplicationFiles(CApplicationApply _Apply) override;
+			TCFuture<void> f_DiscardApplicationStage(CStr _Name, CStr _StageID) override;
+			TCFuture<void> f_RemoveApplicationStorage(CStr _Name) override;
 			TCFuture<void> f_ConfigureAgent(CAgentConfig _Config) override;
+			TCFuture<void> f_ShutdownEnvironment() override;
 
 			DMibDelegatedActorImplementation(CAppManagerActor);
 		};
@@ -486,7 +516,8 @@ namespace NMib::NCloud::NAppManager
 
 			TCFuture<void> f_Add(CStr _Name, CApplicationAdd _Add, CApplicationSettings _Settings) override;
 			TCFuture<void> f_Remove(CStr _Name) override;
-			TCFuture<void> f_RemoveInternal(CStr _Name, bool _bForce);
+			TCFuture<void> f_RemoveWithSettings(CStr _Name, CApplicationRemoveSettings _Settings) override;
+			TCFuture<void> f_RemoveInternal(CStr _Name, bool _bForce, bool _bDeleteApplicationData);
 
 			TCFuture<void> f_Update(CStr _Name, CApplicationUpdate _Update) override;
 
@@ -632,8 +663,14 @@ namespace NMib::NCloud::NAppManager
 			TCFunction<void ()> m_fUpdateVersionInfo;
 			CActorSubscription m_DownloadDirectoryCleanup;
 			CActorSubscription m_TemporaryDirectoryCleanup;
+			CActorSubscription m_AgentStageCleanup;
 			CStr m_SourcePath;
 			CStr m_TempraryPath;
+
+			TCSharedPointer<CEnvironment> m_pRemoteStorageEnvironment; /// Null when the host manages the application files.
+			CStr m_AgentStageID;
+			TCActor<CFileTransferSend> m_StageSend;                    /// Transfers staged files into the environment. Destroy it to abort an in-flight transfer.
+			TCActorFunctorWithID<TCFuture<void> ()> m_fStageFinish;    /// Dropping the functor uncalled aborts an in-flight receive.
 			TCSharedPointer<CApplicationSettings> m_pNewSettings;
 			TCSet<CStr> m_AllowSourceExist;
 			CAppManagerInterface::CVersionIDAndPlatform m_VersionID;
@@ -720,11 +757,24 @@ namespace NMib::NCloud::NAppManager
 			, mc_AlreadyScheduled
 		};
 
+		enum class EEnvironmentStart : uint8
+		{
+			mc_UnlessStoppedManually
+			, mc_EvenIfStoppedManually
+		};
+
 		struct CPackageVersionInfo
 		{
 			CVersionManager::CVersionIDAndPlatform m_VersionID;
 			CVersionManager::CVersionInformation m_VersionInfo;
 			CStr m_Application;
+		};
+
+		struct CApplicationStageReceive
+		{
+			TCActor<CFileTransferReceive> m_Receive;
+			CStr m_Name;
+			CStr m_StageDirectory;
 		};
 
 		void fp_BuildCommandLine(CDistributedAppCommandLineSpecification &o_CommandLine) override;
@@ -783,6 +833,15 @@ namespace NMib::NCloud::NAppManager
 				, TCFunction<void (CStr const &_Info)> const &_fLogInfo
 			)
 			-> TCMap<CStr, CStr>
+		;
+		static void fsp_ReassignApplicationFileOwnership(CStr const &_Directory, CStr const &_User, CStr const &_Group);
+		static void fsp_SetDirectoryOwnerSkippingLinks(CStr const &_Directory, CStr const &_User, CStr const &_Group);
+		static void fsp_ApplyStagedApplicationFiles
+			(
+				CAppManagerEnvironmentInterface::CApplicationApply const &_Apply
+				, CStr const &_Directory
+				, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
+			)
 		;
 		TCFuture<void> fp_UpdateAppManagerApplicationVersion(TCSharedPointer<CApplication> _pApplication, uint32 _OldVersion);
 
@@ -856,12 +915,33 @@ namespace NMib::NCloud::NAppManager
 		CStr fp_CheckLocalEnvironmentApplicationAccount(CStr const &_Application, CApplicationSettings const &_NewSettings);
 		CStr fp_FindEnvironmentStoringDataInApplication(CStr const &_Application);
 		bool fp_EnvironmentStorageReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity);
+		CStr fp_CheckEnvironmentStagingStorage(CEnvironment const &_Environment);
 		void fp_AutoStartEnvironments();
 		bool fp_EnvironmentAcceptsApplications(CStr const &_Name);
 		TCFuture<void> fp_CheckEnvironmentAccess(CStr _Name, CCallingHostInfo _CallingHostInfo);
+		TCFuture<void> fp_CheckEnvironmentRestartAccess(TCVector<CStr> _Names, CStr _Description, CCallingHostInfo _CallingHostInfo);
+		auto fp_RestartEnvironmentsForSettings(TCVector<TCSharedPointer<CEnvironment>> _Environments, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine, bool _bConnected)
+			-> TCFuture<uint32>
+		;
+		TCFuture<bool> fp_CommandLineProgress(NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine, bool _bConnected, CStr _Output, bool _bError);
 		TCFuture<void> fp_EnsureOSDependencies(TCSharedPointer<CApplication> _pApplication);
-		TCFuture<void> fp_EnsureEnvironmentStarted(TCSharedPointer<CEnvironment> _pEnvironment);
-		TCFuture<void> fp_StartEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_EnsureEnvironmentStarted(TCSharedPointer<CEnvironment> _pEnvironment, EEnvironmentStart _Start = EEnvironmentStart::mc_UnlessStoppedManually);
+		bool fp_EnvironmentUsesAgentSocket(TCSharedPointer<CEnvironment> const &_pEnvironment);
+		CAppManagerEnvironmentSocketDirectory fp_GetEnvironmentAgentSocketDirectory(CEnvironment const &_Environment);
+		CStr fp_GetEnvironmentAgentSocketPath(CEnvironment const &_Environment);
+		void fp_StartAgentHostSocketForwarder();
+		TCFuture<NWeb::NHTTP::CURL> fp_EnsureEnvironmentListen(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_RemoveEnvironmentListen(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_StartEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment, EEnvironmentStart _Start);
+		TCFuture<void> fp_StartEnvironmentVM(TCSharedPointer<CEnvironment> _pEnvironment);
+		CStr fp_GetEnvironmentVMBundleDirectory(CEnvironment const &_Environment);
+		NVirtualization::CVirtualMachineConfig fp_BuildEnvironmentVMConfig(CEnvironment &_Environment);
+		TCFuture<NVirtualization::CMacOSGuestProvisioning> fp_LoadVMImageProvisioning(CStr _BundleDirectory);
+		CStr fp_GetVMBootstrapAskPassPath(CEnvironment const &_Environment);
+		auto fp_BootstrapVMAgentOverSSH(TCSharedPointer<CEnvironment> _pEnvironment, NVirtualization::CMacOSGuestProvisioning _Provisioning, CStr _AgentExecutable, CStr _ConnectSettings)
+			-> TCFuture<void>
+		;
+		TCFuture<CStr> fp_FetchVMAgentGuestLog(TCSharedPointer<CEnvironment> _pEnvironment, NVirtualization::CMacOSGuestProvisioning _Provisioning);
 		void fp_RestartEnvironmentsForAgentApplication(CStr const &_ApplicationName);
 		TCFuture<void> fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_RestartEnvironmentWhenIdle(TCSharedPointer<CEnvironment> _pEnvironment);
@@ -880,6 +960,19 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<CAppLaunchResult> fp_LaunchAppInEnvironment(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_AbortEnvironmentLaunch(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment);
 
+		bool fp_EnvironmentUsesRemoteStorage(CEnvironment const &_Environment);
+		TCSharedPointer<CEnvironment> fp_ApplicationRemoteStorageEnvironment(CApplication const &_Application);
+		CStr fp_CheckParentApplicationStorage(CApplicationSettings const &_Settings);
+		CStr fp_FindEnvironmentSharingVMImage(CStr const &_Name, CEnvironmentSettings const &_Settings);
+		CStr fp_FindApplicationSharingEnvironmentStorage(CStr const &_Name, CApplicationSettings const &_Settings);
+		TCSharedPointer<CEnvironment> fp_LaunchEnvironmentRemoteStorage(CStr const &_LaunchEnvironment);
+		TCFuture<void> fp_StageApplicationInEnvironment(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_RemoveApplicationEnvironmentStorage(TCSharedPointer<CApplication> _pApplication);
+
+		TCFuture<void> fp_EnsureEnvironmentDataRoot();
+		TCFuture<void> fp_WaitForApplicationFilesApply(CStr _Name);
+		CStr fp_GetAgentApplicationDirectory(CStr const &_Name);
+
 		TCFuture<void> fp_RegisterWithEnvironmentHost();
 		void fp_ForwardApplicationStateChange(CAppManagerEnvironmentInterface::CApplicationStateChange _Change);
 
@@ -890,6 +983,12 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<uint32> fp_CommandLine_StartEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_StopEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_RestartEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_CreateVMImage(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+#ifdef DPlatformFamily_macOS
+		TCFuture<void> fp_EndEnvironmentWindowSession(TCSharedPointer<CEnvironment> _pEnvironment, bool _bWasStarted);
+		TCFuture<uint32> fp_CommandLine_EnvironmentWindow(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_VMSettings(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+#endif
 
 		TCFuture<uint32> fp_CommandLine_ListAvailableVersions(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_VersionManagerList(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
@@ -972,6 +1071,7 @@ namespace NMib::NCloud::NAppManager
 				, TCVector<CStr> &o_Files
 				, TCSet<CStr> const &_AllowExist
 				, bool _bForceInstall
+				, bool _bEnvironmentManagedStorage
 				, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 			)
 			-> CStr
@@ -1107,6 +1207,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_ClearPreventLaunch(TCSharedPointer<CApplication> _pApplication);
 
 		void fp_ApplicationStartBackup(TCSharedPointer<CApplication> const &_pApplication);
+		TCFuture<void> fp_RestartApplicationBackup(TCSharedPointer<CApplication> _pApplication);
 
 		CStr fp_GetRunAsUser(CApplicationSettings const &_Settings) const;
 		CStr fp_GetRunAsGroup(CApplicationSettings const &_Settings) const;
@@ -1140,6 +1241,10 @@ namespace NMib::NCloud::NAppManager
 		static constexpr ch8 const *mcp_pEnvironmentStorageDirectory = ".Environment";
 		static constexpr ch8 const *mcp_pVMImagesDirectory = ".VMImages";
 
+		static constexpr ch8 const *mcp_pEnvironmentDataVolumeName = "MalterlibData";
+		static constexpr ch8 const *mcp_pEnvironmentDataRootVM = "/Volumes/MalterlibData";
+		static constexpr uint32 mcp_VMAgentHostPort = 19788; /// Host virtio socket port that forwards VM guest connections to the environment listen address.
+
 #ifdef DPlatformFamily_Windows
 		TCSharedPointer<CUniqueUserGroup> mp_pUniqueUserGroup = fg_Construct("C:/M", CDistributedAppActor::mp_State.m_RootDirectory);
 #else
@@ -1147,11 +1252,15 @@ namespace NMib::NCloud::NAppManager
 #endif
 
 		TCMap<CStr, TCSharedPointer<CApplication>> mp_Applications;
+		TCSet<CStr> mp_AddingApplicationNames;
+		TCMap<CStr, TCSharedPointer<CApplication>> mp_AddingApplicationsInStorage; /// Keeps the checked environment storage in use until the application add finishes.
 		TCMap<CStr, TCSharedPointer<CEnvironment>> mp_Environments;
+		TCSet<CStr> mp_RemovingEnvironmentNames;                                   /// Prevents a name from being reused while its listen and permissions are being removed.
 		TCTrustedActorSubscription<CKeyManager> mp_KeyManagerSubscription;
 		TCTrustedActorSubscription<CVersionManager> mp_VersionManagerSubscription;
 		TCTrustedActorSubscription<CCloudManager> mp_CloudManagerSubscription;
 		TCSet<CStr> mp_KnownPlatforms;
+		TCSet<CStr> mp_CreatingVMImageBundles;                                     /// Lowercase bundle paths reserved against boot while the images are being created.
 
 		fp32 mp_PauseReportingForSecondsAtShutdown = 60.0;
 
@@ -1160,6 +1269,8 @@ namespace NMib::NCloud::NAppManager
 		bool mp_bPendingSelfUpdateInProgress = false;
 		bool mp_bEnableApplicationStatusSensors = true;
 		bool mp_bEnableEncryptionStatusSensors = true;
+
+		bool mp_bVMWindow = false; /// Host the VM in a window at startup if a graphical session is available.
 
 		fp64 mp_AutoUpdateDelay = mc_DefaultAutoUpdateDelay;
 
@@ -1187,8 +1298,17 @@ namespace NMib::NCloud::NAppManager
 		TCDistributedActor<CAppManagerEnvironmentHostInterface> mp_EnvironmentHostActor;
 		CActorSubscription mp_EnvironmentHostRegistration;
 		bool mp_bEnvironmentAgent = false;
-		bool mp_bStoppingApp = false; /// The shutdown waits for environment starts, so long start retries give up
-		CStr mp_EnvironmentHostID;    /// Agent side: host id of the launching AppManager, from the deployment settings
+		bool mp_bStoppingApp = false;                                       /// In-progress starts must abandon long retries because shutdown waits for them.
+		CStr mp_EnvironmentHostID;                                          /// The deployment settings supply the launching AppManager's host ID.
+		CStr mp_EnvironmentDataRoot;                                        /// The deployment settings supply the root of environment-managed application storage.
+		bool mp_bEnvironmentDataRootReady = false;
+		bool mp_bEnvironmentDataRootPreparing = false;
+		TCVector<TCPromise<void>> mp_OnEnvironmentDataRootReady;
+		TCMap<CStr, TCVector<TCPromise<void>>> mp_ApplyingApplicationFiles; /// Waiters for an in-progress file apply, keyed by application name.
+
+		TCActor<NVirtualization::CGuestHostSocketForwarder> mp_AgentHostSocketForwarder; /// Forwards a VM guest's connection to the environment listen address.
+
+		TCMap<CStr, CApplicationStageReceive> mp_ApplicationStageReceives; /// Stage receives keyed by stage ID. Dropping a stage's finish functor aborts its in-flight receive.
 
 		CTrustedPermissionSubscription mp_Permissions;
 
@@ -1248,6 +1368,14 @@ namespace NMib::NCloud::NAppManager
 	};
 
 	CStr fg_ConcatOutput(CStr const &_StdOut, CStr const &_StdErr);
+
+#ifdef DPlatformFamily_macOS
+	CEJsonSorted fg_AppManager_BuildVMWindowConfig(NVirtualization::CVirtualMachineConfig const &_Config, CStr const &_Backend, CStr const &_Title);
+	NVirtualization::CVirtualMachineConfig fg_AppManager_ParseVMWindowConfig(CEJsonSorted const &_Params, NVirtualization::EVirtualizationBackend &o_Backend, CStr &o_Title);
+	TCFuture<CEJsonSorted> fg_AppManager_HandleEnvironmentWindowRequest(CEJsonSorted _Params, CEJsonSorted _Request, NStorage::TCSharedPointer<CRunLoop> _pRunLoop);
+
+	uint32 fg_AppManager_RunVMWindowHost(CStr const &_ConfigPath);
+#endif
 }
 
 #include "Malterlib_Cloud_App_AppManager.hpp"

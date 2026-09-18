@@ -46,7 +46,17 @@ namespace NMib::NCloud::NAppManager
 		{
 			auto pUpdate = pUpdateWeak.f_Lock();
 			if (pUpdate)
+			{
 				pUpdate->m_bCancel = true;
+
+				// Dropping the finish functor aborts the guest receive. Aborting the send resolves the update's transfer wait, but a pending
+				// stage request must still finish.
+				if (!pUpdate->m_fStageFinish.f_IsEmpty())
+					fg_Move(pUpdate->m_fStageFinish).f_Destroy() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to destroy the application stage finish functor");
+
+				if (pUpdate->m_StageSend)
+					fg_Move(pUpdate->m_StageSend).f_Destroy() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to destroy the application stage send");
+			}
 		}
 
 		fp_OnAppUpdateInfoChange();
@@ -270,6 +280,7 @@ namespace NMib::NCloud::NAppManager
 
 		TCSharedPointerSupportWeak<CUpdateApplicationState> pState = fg_Construct();
 		pState->m_pApplication = pApplication;
+		pState->m_pRemoteStorageEnvironment = fp_ApplicationRemoteStorageEnvironment(*pApplication);
 		pState->m_fOnInfo = fg_Move(_fOnInfo);
 		pState->m_UniqueUpdateID = fg_RandomID();
 		pState->m_LastInstalledVersion = pApplication->m_LastInstalledVersion;
@@ -372,6 +383,14 @@ namespace NMib::NCloud::NAppManager
 			{
 				pUpdate->m_bCancelOnAppManagerStop = true;
 				bNeedCancel = true;
+
+				// Dropping the finish functor aborts the receive and aborting the send releases the transfer wait. A stage request still holds
+				// up the stop until it replies or times out.
+				if (!pUpdate->m_fStageFinish.f_IsEmpty())
+					fg_Move(pUpdate->m_fStageFinish).f_Destroy() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to destroy the application stage finish functor");
+
+				if (pUpdate->m_StageSend)
+					fg_Move(pUpdate->m_StageSend).f_Destroy() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to destroy the application stage send");
 			}
 		}
 
