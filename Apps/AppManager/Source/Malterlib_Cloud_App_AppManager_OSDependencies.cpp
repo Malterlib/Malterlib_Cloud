@@ -454,7 +454,8 @@ namespace NMib::NCloud::NAppManager
 
 		CStr Fingerprint = fsp_GetOSDependenciesFingerprint(Dependencies);
 
-		// The installed sets outlive the entries of applications, which an environment agent creates for each launch
+		// The installation cache outlives ephemeral application entries. Recreating the container starts a new agent with an empty cache and a
+		// fresh OS.
 		if (mp_InstalledOSDependenciesFingerprints.f_FindEqual(Fingerprint))
 			co_return {};
 

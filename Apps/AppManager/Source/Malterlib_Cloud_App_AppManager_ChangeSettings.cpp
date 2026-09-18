@@ -4,6 +4,7 @@
 #include "Malterlib_Cloud_App_AppManager.h"
 
 #include <Mib/Concurrency/AsyncDestroy>
+#include <Mib/Concurrency/LogError>
 
 namespace NMib::NCloud::NAppManager
 {
@@ -191,6 +192,13 @@ namespace NMib::NCloud::NAppManager
 
 		auto &Application = *pApplication;
 
+		// Compute the changed fields and old environment after any earlier settings operation has completed.
+		auto InProgressScope = co_await (fp_SetInProgressWithWait(pApplication, "ChangeApplicationSettings") % Auditor);
+		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
+
+		if (Application.m_bDeleted)
+			co_return Auditor.f_Exception("Application has been deleted, aborting");
+
 		CApplicationSettings Settings;
 		EApplicationSetting ChangedSettings = EApplicationSetting_None;
 
@@ -230,18 +238,38 @@ namespace NMib::NCloud::NAppManager
 				co_return Auditor.f_Exception(Error);
 		}
 
-		// The installed files stay where they are, so the new launch environment must keep them in the same storage. The
-		// environment can be removed and added again with another type while the application stops, so this is checked again
-		// before the settings change
+		// The installed files stay in place. A launch-environment change can reuse host storage or storage within the same guest, but cannot
+		// move guest-writable files to another environment or to the host. Recheck after stopping because an environment can be removed and
+		// re-added with another type.
 		auto fCheckStorage = [&]() -> CStr
 			{
-				if
-				(
-					(ChangedSettings & EApplicationSetting_LaunchEnvironment)
-					&& fp_LaunchEnvironmentRemoteStorage(NewSettings.m_LaunchEnvironment) != fp_ApplicationRemoteStorageEnvironment(Application)
-				)
+				if (ChangedSettings & EApplicationSetting_LaunchEnvironment)
 				{
-					return fg_Format("Launch environment '{}' keeps the application files in another storage. Remove and add the application instead.", NewSettings.m_LaunchEnvironment);
+					auto pOldStorage = fp_ApplicationRemoteStorageEnvironment(Application);
+					auto pNewStorage = fp_LaunchEnvironmentRemoteStorage(NewSettings.m_LaunchEnvironment);
+					if (pOldStorage != pNewStorage)
+					{
+						if (pOldStorage)
+						{
+							return fg_Format
+								(
+									"Application '{}' keeps its files in the storage of environment '{}', so it cannot move out of it. Remove the application and add it "
+									"again with the new launch environment instead."
+									, Application.m_Name
+									, pOldStorage->m_Name
+								)
+							;
+						}
+
+						return fg_Format
+							(
+								"Environment '{}' keeps application files in storage it manages, so application '{}' cannot move into it from host storage. Remove the "
+								"application and add it again with the new launch environment instead."
+								, NewSettings.m_LaunchEnvironment
+								, Application.m_Name
+							)
+						;
+					}
 				}
 
 				if (ChangedSettings & (EApplicationSetting_LaunchEnvironment | EApplicationSetting_ParentApplication))
@@ -274,9 +302,6 @@ namespace NMib::NCloud::NAppManager
 			co_return {};
 		}
 
-		auto InProgressScope = co_await (fp_SetInProgressWithWait(pApplication, "ChangeApplicationSettings") % Auditor);
-		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
-
 		if (!(ChangedSettings & EApplicationSetting_NeedUpdateSettings) && !_bForce)
 		{
 			Application.m_Settings = NewSettings;
@@ -302,52 +327,60 @@ namespace NMib::NCloud::NAppManager
 			co_return {};
 		}
 
-		co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Open, false) % "Failed to open encryption" % Auditor);
-
-		if (pApplication->m_bDeleted)
-			co_return Auditor.f_Exception("Application has been deleted, aborting");
-
-		_fOnInfo("Stopping old application");
-
-		TCAsyncResult<uint32> ExitStatus = co_await pApplication->f_Stop(EStopFlag_None).f_Wrap();
-
-		CStr Error = fp_GetApplicationStopErrors(ExitStatus, pApplication->m_Name);
-
-		if (!Error.f_IsEmpty())
+		// Launch after the settings deletion-check scope ends. The application operation remains in progress through launch, and launch errors
+		// still propagate.
 		{
-			_fOnInfo(Error);
-			Auditor.f_Warning(Error);
-		}
+			auto OnResume = co_await fg_OnResume
+				(
+					[&]() -> CExceptionPointer
+					{
+						if (pApplication->m_bDeleted)
+							return Auditor.f_Exception("Application has been deleted, aborting");
 
-		if (!ExitStatus)
-			co_return Auditor.f_Exception("Failed to exit old application, aborting update");
+						return {};
+					}
+				)
+			;
 
-		if (pApplication->m_bDeleted)
-			co_return Auditor.f_Exception("Application has been deleted, aborting");
+			co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Open, false) % "Failed to open encryption" % Auditor);
 
-		// The new launch environment can be removed while the application stops; once the settings refer to it, it cannot
-		if (!NewSettings.m_LaunchEnvironment.f_IsEmpty() && !fp_EnvironmentAcceptsApplications(NewSettings.m_LaunchEnvironment))
-			co_return Auditor.f_Exception(fg_Format("Launch environment '{}' was removed while the settings changed", NewSettings.m_LaunchEnvironment));
+			_fOnInfo("Stopping old application");
 
-		// A Local environment that uses the application can be added while the application stops
-		if (ChangedSettings & (EApplicationSetting_RunAsUser | EApplicationSetting_ParentApplication))
-		{
-			if (CStr AccountError = fp_CheckLocalEnvironmentApplicationAccount(pApplication->m_Name, NewSettings); !AccountError.f_IsEmpty())
-				co_return Auditor.f_Exception(AccountError);
-		}
+			TCAsyncResult<uint32> ExitStatus = co_await pApplication->f_Stop(EStopFlag_None).f_Wrap();
 
-		if (CStr StorageError = fCheckStorage(); !StorageError.f_IsEmpty())
-			co_return Auditor.f_Exception(StorageError);
+			CStr Error = fp_GetApplicationStopErrors(ExitStatus, pApplication->m_Name);
 
-		pApplication->m_Settings = NewSettings;
-		if (ChangedSettings & (EApplicationSetting_VersionManagerApplication | EApplicationSetting_UpdateGroup | EApplicationSetting_AutoUpdate))
-			fp_OnAppUpdateInfoChange(pApplication);
+			if (!Error.f_IsEmpty())
+			{
+				_fOnInfo(Error);
+				Auditor.f_Warning(Error);
+			}
 
-		fp_SendAppChange_AddedOrChanged(*pApplication);
+			if (!ExitStatus)
+				co_return Auditor.f_Exception("Failed to exit old application, aborting update");
 
-		_fOnInfo("Saving application state and update application files");
+			// Recheck the destination after stopping the application. It can be removed until the application settings reference it.
+			if (!NewSettings.m_LaunchEnvironment.f_IsEmpty() && !fp_EnvironmentAcceptsApplications(NewSettings.m_LaunchEnvironment))
+				co_return Auditor.f_Exception(fg_Format("Launch environment '{}' was removed while the settings changed", NewSettings.m_LaunchEnvironment));
 
-		{
+			// Recheck Local environment account restrictions because an environment can begin using this application while it stops.
+			if (ChangedSettings & (EApplicationSetting_RunAsUser | EApplicationSetting_ParentApplication))
+			{
+				if (CStr AccountError = fp_CheckLocalEnvironmentApplicationAccount(pApplication->m_Name, NewSettings); !AccountError.f_IsEmpty())
+					co_return Auditor.f_Exception(AccountError);
+			}
+
+			if (CStr StorageError = fCheckStorage(); !StorageError.f_IsEmpty())
+				co_return Auditor.f_Exception(StorageError);
+
+			pApplication->m_Settings = NewSettings;
+			if (ChangedSettings & (EApplicationSetting_VersionManagerApplication | EApplicationSetting_UpdateGroup | EApplicationSetting_AutoUpdate))
+				fp_OnAppUpdateInfoChange(pApplication);
+
+			fp_SendAppChange_AddedOrChanged(*pApplication);
+
+			_fOnInfo("Saving application state and update application files");
+
 			auto BlockingActorCheckout = fg_BlockingActor();
 
 			auto [Result, UpdateJsonResults] = co_await
@@ -392,9 +425,6 @@ namespace NMib::NCloud::NAppManager
 				co_await (fp_UpdateApplicationJson(pApplication) % "Failed to save application state" % Auditor);
 			}
 		}
-
-		if (pApplication->m_bDeleted)
-			co_return Auditor.f_Exception("Application has been deleted, aborting");
 
 		pApplication->m_bPreventLaunch_DelayAfterFailure = false;
 

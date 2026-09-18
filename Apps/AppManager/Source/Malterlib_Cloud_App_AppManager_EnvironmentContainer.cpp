@@ -1,0 +1,1699 @@
+// Copyright © Unbroken AB
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#include <Mib/Concurrency/LogError>
+
+#include "Malterlib_Cloud_App_AppManager.h"
+
+namespace NMib::NCloud
+{
+	NContainer::TCVector<NStr::CStr> fg_AppManager_BuildContainerRunArguments(CAppManagerContainerLaunch const &_Launch)
+	{
+		using namespace NMib::NStr;
+
+		TCVector<CStr> Arguments;
+
+		Arguments.f_Insert("run");
+		Arguments.f_Insert("--name");
+		Arguments.f_Insert(_Launch.m_ContainerName);
+		Arguments.f_Insert("--interactive");
+
+		// Use an init process to reap orphaned application processes.
+		Arguments.f_Insert("--init");
+
+		// The agent needs root to install packages and create application accounts regardless of the image's default user.
+		Arguments.f_Insert("--user");
+		Arguments.f_Insert("0:0");
+
+		if (_Launch.m_bReadOnly)
+		{
+			Arguments.f_Insert("--read-only");
+
+			// A read-only filesystem still needs a writable /tmp for guest programs.
+			Arguments.f_Insert("--tmpfs");
+			Arguments.f_Insert("/tmp");
+		}
+
+		if (!_Launch.m_Network.f_IsEmpty())
+		{
+			Arguments.f_Insert("--network");
+			Arguments.f_Insert(_Launch.m_Network);
+		}
+
+		if (_Launch.m_MemoryLimitMB != 0)
+		{
+			Arguments.f_Insert("--memory");
+			Arguments.f_Insert("{}m"_f << _Launch.m_MemoryLimitMB);
+		}
+
+		if (_Launch.m_CPULimit != 0.0)
+		{
+			Arguments.f_Insert("--cpus");
+
+			// The Apple runtime requires integral limits without a decimal point. Validation rejects fractions.
+			if (_Launch.m_CPULimit.f_Fraction() == 0.0)
+				Arguments.f_Insert(CStr::fs_ToStr(_Launch.m_CPULimit.f_ToIntRoundTowardZero()));
+			else
+				Arguments.f_Insert(CStr::fs_ToStr(_Launch.m_CPULimit));
+		}
+
+		for (auto &Mount : _Launch.m_Mounts)
+		{
+			Arguments.f_Insert("--volume");
+			Arguments.f_Insert("{}:{}"_f << _Launch.m_Mounts.fs_GetKey(Mount) << Mount);
+		}
+
+		// The Apple runtime accepts read-only binds only as mount options.
+		for (auto &Mount : _Launch.m_ReadOnlyMounts)
+		{
+			if (_Launch.m_bAppleContainer)
+			{
+				Arguments.f_Insert("--mount");
+				Arguments.f_Insert("type=bind,source={},target={},readonly"_f << _Launch.m_ReadOnlyMounts.fs_GetKey(Mount) << Mount);
+			}
+			else
+			{
+				Arguments.f_Insert("--volume");
+				Arguments.f_Insert("{}:{}:ro"_f << _Launch.m_ReadOnlyMounts.fs_GetKey(Mount) << Mount);
+			}
+		}
+
+		for (auto &AddHost : _Launch.m_AddHosts)
+		{
+			Arguments.f_Insert("--add-host");
+			Arguments.f_Insert("{}:{}"_f << _Launch.m_AddHosts.fs_GetKey(AddHost) << AddHost);
+		}
+
+		for (auto &Variable : _Launch.m_PassEnvironment)
+		{
+			Arguments.f_Insert("--env");
+			Arguments.f_Insert(Variable);
+		}
+
+		if (!_Launch.m_WorkingDirectory.f_IsEmpty())
+		{
+			Arguments.f_Insert("--workdir");
+			Arguments.f_Insert(_Launch.m_WorkingDirectory);
+		}
+
+		for (auto &Argument : _Launch.m_ExtraArguments)
+			Arguments.f_Insert(Argument);
+
+		// Arguments after the image go to its entrypoint. Override the entrypoint to run the agent itself.
+		Arguments.f_Insert("--entrypoint");
+		Arguments.f_Insert(_Launch.m_Executable);
+
+		Arguments.f_Insert(_Launch.m_Image);
+
+		for (auto &Parameter : _Launch.m_Parameters)
+			Arguments.f_Insert(Parameter);
+
+		return Arguments;
+	}
+
+	// Docker can report other failures, such as a missing context, as not found.
+	bool fg_AppManager_ContainerErrorReportsMissing(NStr::CStr const &_RuntimeExecutable, NStr::CStr const &_ErrorOutput)
+	{
+		if (_ErrorOutput.f_Find("No such container") >= 0)
+			return true;
+
+		return _RuntimeExecutable == "container" && _ErrorOutput.f_Find("not found") >= 0;
+	}
+
+	// Docker varies the case of its missing-volume error. Apple's volume inspect reports it as not found.
+	bool fg_AppManager_ContainerVolumeErrorReportsMissing(NStr::CStr const &_RuntimeExecutable, NStr::CStr const &_ErrorOutput)
+	{
+		if (_ErrorOutput.f_FindNoCase("No such volume") >= 0)
+			return true;
+
+		return _RuntimeExecutable == "container" && _ErrorOutput.f_Find("not found") >= 0;
+	}
+}
+
+namespace NMib::NCloud::NAppManager
+{
+	CStr CAppManagerActor::fp_GetContainerRuntimeExecutable(TCSharedPointer<CEnvironment> const &_pEnvironment)
+	{
+		auto &Runtime = _pEnvironment->m_Settings.m_ContainerRuntime;
+
+		if (Runtime.f_IsEmpty())
+		{
+#ifdef DPlatformFamily_macOS
+			return "container";
+#else
+			return "docker";
+#endif
+		}
+
+		if (Runtime == "Docker")
+			return "docker";
+
+		if (Runtime == "AppleContainer")
+			return "container";
+
+		// Colima runs the Docker daemon, so commands use the Docker CLI.
+		if (Runtime == "Colima")
+			return "docker";
+
+		return Runtime;
+	}
+
+	CStr CAppManagerActor::fp_GetContainerName(TCSharedPointer<CEnvironment> const &_pEnvironment)
+	{
+		// Container runtimes are shared across AppManager installations, so use the same installation-specific name transform as for user and
+		// group names.
+		return "mib-env-{}"_f << mp_pUniqueUserGroup->f_TransformUserGroup(_pEnvironment->m_Name);
+	}
+
+	bool CAppManagerActor::fp_UseOwnAppleContainerSystem()
+	{
+#ifdef DPlatformFamily_macOS
+		return CProcessLaunch::fs_GetElevation() == NProcess::EProcessElevation_IsRoot;
+#else
+		return false;
+#endif
+	}
+
+	CStr CAppManagerActor::fp_GetAppleContainerAppRoot()
+	{
+		return mp_State.m_RootDirectory / "AppleContainer";
+	}
+
+	void CAppManagerActor::fp_ApplyAppleContainerLaunchEnvironment(CProcessLaunchParams &_LaunchParams)
+	{
+		// The CLI needs the managed API server's data root. A login session with its own API server can still direct the CLI to that server.
+		_LaunchParams.m_Environment["CONTAINER_APP_ROOT"] = fp_GetAppleContainerAppRoot();
+
+		// Daemon PATH can omit the CLI's install location.
+		CStr Path = fg_GetSys()->f_GetEnvironmentVariable("PATH");
+		if (Path.f_Find("/usr/local/bin") < 0)
+			Path = "/usr/local/bin:" + Path;
+		if (Path.f_Find("/opt/homebrew/bin") < 0)
+			Path = "/opt/homebrew/bin:" + Path;
+		_LaunchParams.m_Environment["PATH"] = Path;
+	}
+
+	bool CAppManagerActor::fp_UseOwnColimaSystem(TCSharedPointer<CEnvironment> const &_pEnvironment)
+	{
+#ifdef DPlatformFamily_macOS
+		return _pEnvironment->m_Settings.m_ContainerRuntime == "Colima";
+#else
+		return false;
+#endif
+	}
+
+	bool CAppManagerActor::fsp_SettingsUseOwnColimaSystem(CEnvironmentSettings const &_Settings)
+	{
+#ifdef DPlatformFamily_macOS
+		return _Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container && _Settings.m_ContainerRuntime == "Colima";
+#else
+		return false;
+#endif
+	}
+
+	// Returns the names of Colima environments that are running or starting, excluding _ExcludeName. When an environment start changes the share
+	// set, running environments and starts that have acquired the shared runtime can be restarted.
+	TCVector<CStr> CAppManagerActor::fp_RunningColimaEnvironmentNames(CStr const &_ExcludeName)
+	{
+		TCVector<CStr> Names;
+		for (auto &pEnvironment : mp_Environments)
+		{
+			if (pEnvironment->m_Name == _ExcludeName || !fp_UseOwnColimaSystem(pEnvironment))
+				continue;
+
+			if (pEnvironment->f_IsStarted() || pEnvironment->m_bStarting)
+				Names.f_Insert(pEnvironment->m_Name);
+		}
+
+		return Names;
+	}
+
+	CStr CAppManagerActor::fp_GetColimaAppRoot()
+	{
+		return mp_State.m_RootDirectory / "Colima";
+	}
+
+	CStr CAppManagerActor::fp_GetColimaUser()
+	{
+#ifdef DPlatformFamily_macOS
+		// limactl refuses to run as root. A root AppManager runs Colima under a dedicated account, which performs all host-side operations on
+		// virtiofs shares regardless of the user inside the guest.
+		if (CProcessLaunch::fs_GetElevation() == NProcess::EProcessElevation_IsRoot)
+			return mp_pUniqueUserGroup->f_GetUser("MalterlibColima");
+#endif
+		return {};
+	}
+
+	CStr CAppManagerActor::fp_GetColimaGroup()
+	{
+#ifdef DPlatformFamily_macOS
+		if (CProcessLaunch::fs_GetElevation() == NProcess::EProcessElevation_IsRoot)
+			return mp_pUniqueUserGroup->f_GetGroup("MalterlibColima");
+#endif
+		return {};
+	}
+
+	void CAppManagerActor::fp_ApplyColimaLaunchEnvironment(CProcessLaunchParams &_LaunchParams)
+	{
+		CStr AppRoot = fp_GetColimaAppRoot();
+
+		// Point the clients at the managed VM's data location and endpoint so the caller's Docker context cannot select another daemon.
+		_LaunchParams.m_Environment["COLIMA_HOME"] = AppRoot / "colima";
+		_LaunchParams.m_Environment["DOCKER_CONFIG"] = AppRoot / "docker";
+		_LaunchParams.m_Environment["DOCKER_HOST"] = "unix://" + (AppRoot / "colima" / "default" / "docker.sock");
+		_LaunchParams.m_Environment["HOME"] = AppRoot / "home";
+
+		// Daemon PATH can omit the CLI's install location.
+		CStr Path = fg_GetSys()->f_GetEnvironmentVariable("PATH");
+		if (Path.f_Find("/usr/local/bin") < 0)
+			Path = "/usr/local/bin:" + Path;
+		if (Path.f_Find("/opt/homebrew/bin") < 0)
+			Path = "/opt/homebrew/bin:" + Path;
+		_LaunchParams.m_Environment["PATH"] = Path;
+	}
+
+	auto CAppManagerActor::fp_BuildContainerCommandParams(TCSharedPointer<CEnvironment> const &_pEnvironment, TCVector<CStr> &&_Arguments) -> CProcessLaunchParams
+	{
+		CStr Executable = fp_GetContainerRuntimeExecutable(_pEnvironment);
+
+		bool bOwnAppleContainerSystem = Executable == "container" && fp_UseOwnAppleContainerSystem();
+
+		CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable(Executable, fg_Move(_Arguments), mp_State.m_RootDirectory, {});
+		LaunchParams.m_bAllowExecutableLocate = true;
+		LaunchParams.m_bMergeEnvironment = true;
+
+		if (bOwnAppleContainerSystem)
+			fp_ApplyAppleContainerLaunchEnvironment(LaunchParams);
+		else if (fp_UseOwnColimaSystem(_pEnvironment))
+			fp_ApplyColimaLaunchEnvironment(LaunchParams);
+
+		return LaunchParams;
+	}
+
+	TCFuture<void> CAppManagerActor::fp_EnsureAppleContainerSystem(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		if (fp_GetContainerRuntimeExecutable(_pEnvironment) != "container" || !fp_UseOwnAppleContainerSystem())
+			co_return {};
+
+		if (mp_bAppleContainerSystemReady)
+			co_return {};
+
+		if (mp_bAppleContainerSystemStarting)
+			co_return co_await mp_OnAppleContainerSystemReady.f_Insert().f_Future();
+
+		mp_bAppleContainerSystemStarting = true;
+
+		bool bReady = false;
+		auto Cleanup = g_OnScopeExit / [&, this]
+			{
+				mp_bAppleContainerSystemStarting = false;
+				mp_bAppleContainerSystemReady = bReady;
+				auto Waiters = fg_Move(mp_OnAppleContainerSystemReady);
+				for (auto &Promise : Waiters)
+				{
+					if (bReady)
+						Promise.f_SetResult();
+					else
+						Promise.f_SetException(DMibErrorInstance("Failed to start the AppManager container system"));
+				}
+			}
+		;
+
+		CStr AppRoot = fp_GetAppleContainerAppRoot();
+		CStr KernelMarkerFile = AppRoot / ".MalterlibKernelInstalled";
+
+		struct CPrepareResult
+		{
+			CStr m_Error;
+			CStr m_PlistFile;
+			bool m_bKernelInstalled = false;
+		};
+
+		CPrepareResult Prepared;
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			Prepared = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [AppRoot, KernelMarkerFile]() -> CPrepareResult
+					{
+						CPrepareResult Result;
+
+						// Resolve the CLI path before locating the API server because launchd validates its signature by real path.
+						CStr Executable;
+						for (auto &Candidate : {CStr("/usr/local/bin/container"), CStr("/opt/homebrew/bin/container")})
+						{
+							if (CFile::fs_FileExists(Candidate))
+							{
+								Executable = Candidate;
+								break;
+							}
+						}
+						if (Executable.f_IsEmpty())
+							Executable = NProcess::NPlatform::fg_FindExecutable("container");
+						if (Executable.f_IsEmpty())
+						{
+							Result.m_Error = "The Apple container CLI was not found";
+							return Result;
+						}
+
+						for (aint Depth = 0; Depth < 16 && CFile::fs_FileExists(Executable, EFileAttrib_Link); ++Depth)
+						{
+							CStr Target = CFile::fs_ResolveSymbolicLink(Executable);
+							if (!Target.f_StartsWith("/"))
+								Target = CFile::fs_GetPath(Executable) / Target;
+							Executable = Target;
+						}
+
+						CStr BinaryDirectory = CFile::fs_GetPath(Executable);
+						CStr ApiServer = BinaryDirectory / "container-apiserver";
+						if (!CFile::fs_FileExists(ApiServer))
+						{
+							Result.m_Error = "Found no container-apiserver next to '{}'"_f << Executable;
+							return Result;
+						}
+
+						CStr InstallRoot = CFile::fs_GetPath(BinaryDirectory);
+
+						auto fEscapeXml = [](CStr const &_Text)
+							{
+								CStr Escaped = _Text;
+								Escaped.f_Replace("&", "&amp;");
+								Escaped.f_Replace("<", "&lt;");
+								return Escaped;
+							}
+						;
+
+						// Register the launchd job directly so the calling process's login session cannot select the domain.
+						CStr Plist = fg_Format
+							(
+								"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+								"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+								"<plist version=\"1.0\">\n"
+								"<dict>\n"
+								"	<key>Label</key>\n"
+								"	<string>com.apple.container.apiserver</string>\n"
+								"	<key>ProgramArguments</key>\n"
+								"	<array>\n"
+								"		<string>{}</string>\n"
+								"		<string>start</string>\n"
+								"	</array>\n"
+								"	<key>EnvironmentVariables</key>\n"
+								"	<dict>\n"
+								"		<key>CONTAINER_APP_ROOT</key>\n"
+								"		<string>{}</string>\n"
+								"		<key>CONTAINER_INSTALL_ROOT</key>\n"
+								"		<string>{}</string>\n"
+								"		<key>CONTAINER_LOG_ROOT</key>\n"
+								"		<string>{}</string>\n"
+								"	</dict>\n"
+								"	<key>MachServices</key>\n"
+								"	<dict>\n"
+								"		<key>com.apple.container.apiserver</key>\n"
+								"		<true/>\n"
+								"	</dict>\n"
+								"	<key>RunAtLoad</key>\n"
+								"	<true/>\n"
+								"	<key>LimitLoadToSessionType</key>\n"
+								"	<array>\n"
+								"		<string>Aqua</string>\n"
+								"		<string>Background</string>\n"
+								"		<string>System</string>\n"
+								"	</array>\n"
+								"</dict>\n"
+								"</plist>\n"
+								, fEscapeXml(ApiServer)
+								, fEscapeXml(AppRoot)
+								, fEscapeXml(InstallRoot)
+								, fEscapeXml(AppRoot / "logs")
+							)
+						;
+
+						CFile::fs_CreateDirectory(AppRoot);
+						CFile::fs_CreateDirectory(AppRoot / "apiserver");
+						CFile::fs_CreateDirectory(AppRoot / "logs");
+
+						Result.m_PlistFile = AppRoot / "apiserver" / "apiserver.plist";
+						CFile::fs_WriteStringToFile(Result.m_PlistFile, Plist);
+
+						Result.m_bKernelInstalled = CFile::fs_FileExists(KernelMarkerFile);
+
+						return Result;
+					}
+				)
+			;
+		}
+
+		if (!Prepared.m_Error.f_IsEmpty())
+			co_return DMibErrorInstance("Failed to start the AppManager container system: {}"_f << Prepared.m_Error);
+
+		auto fLaunchctl = [this](TCVector<CStr> &&_Arguments)
+			{
+				CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable("/bin/launchctl", fg_Move(_Arguments), mp_State.m_RootDirectory, {});
+				LaunchParams.m_bMergeEnvironment = true;
+
+				CProcessLaunchActor::CSimpleLaunch SimpleLaunch(LaunchParams, CProcessLaunchActor::ESimpleLaunchFlag_None);
+				SimpleLaunch.m_LogName = "AppleContainer/Launchctl";
+
+				return CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch);
+			}
+		;
+
+		// The API service can outlive AppManager, and the system domain allows one service with this label per host. Check the service's health
+		// even if launchctl bootstrap fails because it may already be loaded.
+		auto BootstrapResult = co_await fLaunchctl(fg_CreateVector<CStr>("bootstrap", "system", Prepared.m_PlistFile)).f_Wrap();
+
+		CStr LastError;
+		bool bHealthy = false;
+		for (aint Attempt = 0; !bHealthy && Attempt < 6; ++Attempt)
+		{
+			if (Attempt == 3)
+			{
+				// A loaded service can retain stale configuration.
+				auto BootOutResult = co_await fLaunchctl(fg_CreateVector<CStr>("bootout", "system/com.apple.container.apiserver")).f_Wrap();
+				BootstrapResult = co_await fLaunchctl(fg_CreateVector<CStr>("bootstrap", "system", Prepared.m_PlistFile)).f_Wrap();
+			}
+			else if (Attempt != 0)
+				co_await fg_Timeout(2.0);
+
+			CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+				(
+					fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("list"))
+					, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
+				)
+			;
+			SimpleLaunch.m_LogName = "AppleContainer/HealthCheck";
+
+			auto Health = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+
+			if (Health)
+				bHealthy = true;
+			else
+				LastError = Health.f_GetExceptionStr();
+		}
+
+		if (!bHealthy)
+		{
+			CStr LogFile = AppRoot / "logs" / "container-apiserver.log";
+
+			CStr LogTail;
+			{
+				auto BlockingActorCheckout = fg_BlockingActor();
+
+				LogTail = co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [LogFile]() -> CStr
+						{
+							try
+							{
+								if (!CFile::fs_FileExists(LogFile))
+									return {};
+
+								constexpr umint c_MaxTailLen = 4096;
+
+								CStr Contents = CFile::fs_ReadStringFromFile(LogFile);
+								if (Contents.f_GetLen() <= c_MaxTailLen)
+									return Contents;
+
+								CStr Tail = Contents.f_Extract(Contents.f_GetLen() - c_MaxTailLen);
+
+								// The byte limit can start output halfway through a log line.
+								aint iNewline = Tail.f_Find("\n");
+								if (iNewline >= 0)
+									Tail = Tail.f_Extract(iNewline + 1);
+
+								return Tail;
+							}
+							catch (CException const &)
+							{
+								return {};
+							}
+						}
+					)
+				;
+			}
+
+			if (LogTail.f_IsEmpty())
+				co_return DMibErrorInstance("Failed to start the AppManager container system: {}"_f << LastError);
+
+			co_return DMibErrorInstance
+				(
+					"Failed to start the AppManager container system: {}\n"
+					"API server log tail:\n"
+					"{}"_f
+					<< LastError
+					<< LogTail
+				)
+			;
+		}
+
+		// Apple containers need a default kernel before booting. Install the recommended one once per app root. The runtime fetches its init
+		// image on demand.
+		if (!Prepared.m_bKernelInstalled)
+		{
+			CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+				(
+					fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("system", "kernel", "set", "--recommended", "--force"))
+					, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
+				)
+			;
+			SimpleLaunch.m_LogName = "AppleContainer/KernelInstall";
+
+			auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+
+			if (!Result)
+				co_return DMibErrorInstance("Failed to install the default container kernel: {}"_f << Result.f_GetExceptionStr());
+
+			{
+				auto BlockingActorCheckout = fg_BlockingActor();
+
+				co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [KernelMarkerFile]()
+						{
+							CFile::fs_WriteStringToFile(KernelMarkerFile, "installed");
+						}
+					)
+				;
+			}
+		}
+
+		bReady = true;
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::fp_EnsureColimaSystem(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		if (!fp_UseOwnColimaSystem(_pEnvironment))
+			co_return {};
+
+		// Removal only needs a running VM, so defer dropping its shares until the next start.
+		if (_pEnvironment->m_bRemoving && mp_bColimaSystemReady)
+			co_return {};
+
+		// A container that escapes to the Colima VM can reach every share. Share only read-only agent directories, backing-image directories and
+		// approved extra mounts. The share set is fixed at startup, so a change requires a VM restart. Storage must be ready before its
+		// environment can start. Share newly available storage on the next start.
+		TCMap<CStr, bool> Mounts; // Maps host paths to whether the shares are writable.
+		TCVector<CColimaEnvironmentDirectories> EnvironmentDirectories;
+		for (auto &pOtherEnvironment : mp_Environments)
+		{
+			auto &Environment = *pOtherEnvironment;
+			if (Environment.m_bDeleted || Environment.m_bRemoving)
+				continue;
+
+			if (Environment.m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Container)
+				continue;
+
+			if (!fp_UseOwnColimaSystem(pOtherEnvironment))
+				continue;
+
+			CStr StorageError;
+			CAppManagerInterface::EStatusSeverity StorageSeverity;
+			if (!fp_EnvironmentStorageReady(Environment, StorageError, StorageSeverity))
+				continue;
+
+			auto &Directories = EnvironmentDirectories.f_Insert();
+			Directories.m_StorageDirectory = fp_GetEnvironmentStorageDirectory(Environment);
+			Directories.m_AgentDirectory = fp_GetEnvironmentAgentDirectory(Environment);
+			Directories.m_DataDirectory = fp_GetEnvironmentDataDirectory(Environment);
+
+			if (!Mounts.f_FindEqual(Directories.m_AgentDirectory))
+				Mounts[Directories.m_AgentDirectory] = false;
+			Mounts[Directories.m_DataDirectory] = true;
+
+			for (auto &Mount : Environment.m_Settings.m_ContainerExtraMounts)
+				Mounts[Environment.m_Settings.m_ContainerExtraMounts.fs_GetKey(Mount)] = true;
+		}
+
+		CStr ConfigFingerprint;
+		for (auto &bWritable : Mounts)
+			ConfigFingerprint += "{}{}\n"_f << Mounts.fs_GetKey(bWritable) << (bWritable ? ":w" : "");
+		ConfigFingerprint += "CPUCount={}\n"_f << mp_ColimaCPUCount;
+		ConfigFingerprint += "MemoryMB={}\n"_f << mp_ColimaMemoryMB;
+		ConfigFingerprint += "DiskGB={}\n"_f << mp_ColimaDiskGB;
+
+		if (mp_bColimaSystemReady && mp_ColimaConfigFingerprint == ConfigFingerprint)
+			co_return {};
+
+		if (mp_bColimaSystemStarting)
+		{
+			co_await mp_OnColimaSystemReady.f_Insert().f_Future();
+
+			// A concurrent start may have applied different settings.
+			if (mp_ColimaConfigFingerprint == ConfigFingerprint)
+				co_return {};
+
+			co_return co_await fp_EnsureColimaSystem(_pEnvironment);
+		}
+
+		mp_bColimaSystemStarting = true;
+
+		// A removal can invalidate the share list while startup is suspended. Do not record that stale list.
+		umint SharesGeneration = mp_ColimaSharesGeneration;
+
+		bool bReady = false;
+		auto Cleanup = g_OnScopeExit / [&, this]
+			{
+				mp_bColimaSystemStarting = false;
+				mp_bColimaSystemReady = bReady;
+				auto Waiters = fg_Move(mp_OnColimaSystemReady);
+				for (auto &Promise : Waiters)
+				{
+					if (bReady)
+						Promise.f_SetResult();
+					else
+						Promise.f_SetException(DMibErrorInstance("Failed to start the AppManager colima system"));
+				}
+			}
+		;
+
+		CStr AppRoot = fp_GetColimaAppRoot();
+		CStr User = fp_GetColimaUser();
+		CStr Group = fp_GetColimaGroup();
+		CStr MarkerFile = AppRoot / ".MalterlibColimaConfig";
+
+		struct CPrepareResult
+		{
+			CStr m_Error;
+			CStr m_Info;
+			CStr m_Executable;
+			CStr m_PreviousConfig;
+		};
+
+		CPrepareResult Prepared;
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			Prepared = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [AppRoot, User, Group, MarkerFile, EnvironmentDirectories]() -> CPrepareResult
+					{
+						CPrepareResult Result;
+
+						for (auto &Candidate : {CStr("/usr/local/bin/colima"), CStr("/opt/homebrew/bin/colima")})
+						{
+							if (CFile::fs_FileExists(Candidate))
+							{
+								Result.m_Executable = Candidate;
+								break;
+							}
+						}
+						if (Result.m_Executable.f_IsEmpty())
+							Result.m_Executable = NProcess::NPlatform::fg_FindExecutable("colima");
+						if (Result.m_Executable.f_IsEmpty())
+						{
+							Result.m_Error = "The colima CLI was not found";
+							return Result;
+						}
+
+						CFile::fs_CreateDirectory(AppRoot);
+						CFile::fs_CreateDirectory(AppRoot / "colima");
+						CFile::fs_CreateDirectory(AppRoot / "docker");
+						CFile::fs_CreateDirectory(AppRoot / "home");
+
+						if (CFile::fs_FileExists(MarkerFile))
+							Result.m_PreviousConfig = CFile::fs_ReadStringFromFile(MarkerFile);
+
+						if (!User.f_IsEmpty())
+						{
+							CStr GroupID;
+							if (!NSys::fg_UserManagement_GroupExists(Group, GroupID))
+							{
+								NSys::fg_UserManagement_CreateGroup(Group, GroupID);
+								Result.m_Info += fg_Format("Created group '{}' with resulting group ID: {}\n", Group, GroupID);
+							}
+
+							CStr UserID;
+							if (!NSys::fg_UserManagement_UserExists(User, UserID))
+							{
+								NSys::fg_UserManagement_CreateUser(Group, User, "", User, AppRoot / "home", UserID, NSys::EUserManagementCreateUserFlag_None);
+								Result.m_Info += fg_Format("Created user '{}' with resulting user ID: {}\n", User, UserID);
+							}
+
+							if (CFile::fs_GetOwner(AppRoot) != User)
+								CFile::fs_SetOwnerAndGroupRecursive(AppRoot, User, Group);
+						}
+
+						// Colima can only share existing directories.
+						for (auto &Directories : EnvironmentDirectories)
+							fsp_PrepareColimaEnvironmentDirectories(Directories, User, Group);
+
+						return Result;
+					}
+				)
+			;
+		}
+
+		if (!Prepared.m_Error.f_IsEmpty())
+			co_return DMibErrorInstance("Failed to start the AppManager colima system: {}"_f << Prepared.m_Error);
+
+		if (!Prepared.m_Info.f_IsEmpty())
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "{}", CStr(Prepared.m_Info.f_Trim()));
+
+		auto fColima = [this, &Prepared, &User, &Group](TCVector<CStr> &&_Arguments, auto _Flags)
+			{
+				CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable(Prepared.m_Executable, fg_Move(_Arguments), fp_GetColimaAppRoot(), {});
+				LaunchParams.m_bMergeEnvironment = true;
+				LaunchParams.m_RunAsUser = User;
+				LaunchParams.m_RunAsGroup = Group;
+				fp_ApplyColimaLaunchEnvironment(LaunchParams);
+
+				CProcessLaunchActor::CSimpleLaunch SimpleLaunch(LaunchParams, _Flags);
+				SimpleLaunch.m_LogName = "Colima/System";
+
+				return CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch);
+			}
+		;
+
+		// Attempt to restart the collected environments even if restarting the shared VM fails.
+		TCVector<TCSharedPointer<CEnvironment>> RestartEnvironments;
+		auto RestartCollected = g_OnScopeExit / [this, &RestartEnvironments]
+			{
+				for (auto &pEnvironment : RestartEnvironments)
+				{
+					if (pEnvironment->m_bDeleted || pEnvironment->m_bStoppedManually)
+						continue;
+
+					fp_EnsureEnvironmentStarted(pEnvironment) > [this, Name = pEnvironment->m_Name](TCAsyncResult<void> &&_Result)
+						{
+							if (!_Result)
+								DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to start environment '{}' after the colima restart: {}", Name, _Result.f_GetExceptionStr());
+
+							fp_UpdateApplicationDependencies();
+						}
+					;
+				}
+			}
+		;
+
+		bool bRunning = false;
+		{
+			auto Status = co_await fColima(fg_CreateVector<CStr>("status"), CProcessLaunchActor::ESimpleLaunchFlag_None).f_Wrap();
+			bRunning = Status && Status->m_ExitCode == 0;
+		}
+
+		// Keep the current shares during removal to avoid restarting every other Colima environment.
+		if (bRunning && _pEnvironment->m_bRemoving)
+			ConfigFingerprint = Prepared.m_PreviousConfig;
+
+		if (!bRunning || Prepared.m_PreviousConfig != ConfigFingerprint)
+		{
+			// Share and sizing changes require a VM restart.
+			if (bRunning)
+			{
+				// All running Colima environments share the VM, including _pEnvironment while an image pull ensures the system. Stop running
+				// environments and include in-progress starts only after they have acquired the shared runtime. Earlier starts are waiting for
+				// this operation, so waiting for them would deadlock.
+				for (auto &pEnvironment : mp_Environments)
+				{
+					if (!fp_UseOwnColimaSystem(pEnvironment))
+						continue;
+
+					if (pEnvironment->m_bStarting ? pEnvironment->m_bStartEnsuredContainerSystem : pEnvironment->f_IsStarted())
+						RestartEnvironments.f_Insert(fg_TempCopy(pEnvironment));
+				}
+
+				for (auto &pEnvironment : RestartEnvironments)
+				{
+					co_await fp_WaitForEnvironmentIdle(pEnvironment);
+					co_await fp_StopEnvironmentInternal(pEnvironment);
+				}
+
+				// A running VM would accept the start without applying the new shares.
+				auto StopResult = co_await fColima(fg_CreateVector<CStr>("stop"), CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode).f_Wrap();
+				if (!StopResult)
+				{
+					auto Status = co_await fColima(fg_CreateVector<CStr>("status"), CProcessLaunchActor::ESimpleLaunchFlag_None).f_Wrap();
+					if (!Status || Status->m_ExitCode == 0)
+						co_return DMibErrorInstance("Failed to stop the AppManager colima system to change its configuration: {}"_f << StopResult.f_GetExceptionStr());
+
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "colima stop failed, but the machine stopped: {}", StopResult.f_GetExceptionStr());
+				}
+			}
+
+			// Colima saves the previous sizing in its profile. Pass its defaults of two CPUs and 2 GiB of memory explicitly. The disk cannot
+			// shrink, so the default disk size applies only to a new VM.
+			TCVector<CStr> StartArguments = fg_CreateVector<CStr>("start", "--vm-type", "vz", "--mount-type", "virtiofs");
+			StartArguments.f_Insert("--cpu");
+			StartArguments.f_Insert("{}"_f << (mp_ColimaCPUCount ? mp_ColimaCPUCount : 2));
+			StartArguments.f_Insert("--memory");
+			StartArguments.f_Insert(CStr::fs_ToStr(fp64(mp_ColimaMemoryMB ? mp_ColimaMemoryMB : 2048) / 1024.0));
+			if (mp_ColimaDiskGB)
+			{
+				StartArguments.f_Insert("--disk");
+				StartArguments.f_Insert("{}"_f << mp_ColimaDiskGB);
+			}
+			for (auto &bWritable : Mounts)
+			{
+				StartArguments.f_Insert("--mount");
+				StartArguments.f_Insert("{}{}"_f << Mounts.fs_GetKey(bWritable) << (bWritable ? ":w" : ""));
+			}
+
+			auto StartResult = co_await fColima(fg_Move(StartArguments), CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode).f_Wrap();
+			if (!StartResult)
+				co_return DMibErrorInstance("Failed to start the AppManager colima system: {}"_f << StartResult.f_GetExceptionStr());
+
+			{
+				auto BlockingActorCheckout = fg_BlockingActor();
+
+				co_await
+					(
+						(
+							g_Dispatch(BlockingActorCheckout) / [MarkerFile, ConfigFingerprint]()
+							{
+								CFile::fs_WriteStringToFile(MarkerFile, ConfigFingerprint);
+							}
+						)
+						% "Failed to save the colima configuration state"
+					)
+				;
+			}
+
+			// A removal can delete this marker before the write recreates it.
+			if (SharesGeneration != mp_ColimaSharesGeneration)
+				co_await fp_ForgetColimaShares().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to reset the colima configuration state");
+		}
+
+		CStr LastError;
+		bool bHealthy = false;
+		for (aint Attempt = 0; !bHealthy && Attempt < 6; ++Attempt)
+		{
+			if (Attempt != 0)
+				co_await fg_Timeout(2.0);
+
+			CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+				(
+					fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("ps"))
+					, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
+				)
+			;
+			SimpleLaunch.m_LogName = "Colima/HealthCheck";
+
+			auto Health = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+
+			if (Health)
+				bHealthy = true;
+			else
+				LastError = Health.f_GetExceptionStr();
+		}
+
+		if (!bHealthy)
+			co_return DMibErrorInstance("The docker daemon in the colima virtual machine is not responding: {}"_f << LastError);
+
+		if (SharesGeneration == mp_ColimaSharesGeneration)
+			mp_ColimaConfigFingerprint = ConfigFingerprint;
+
+		bReady = true;
+
+		co_return {};
+	}
+
+	// Colima retains a share even if its directory is deleted. Forget the recorded configuration so the next start restarts the VM before
+	// reusing that host path.
+	TCFuture<void> CAppManagerActor::fp_ForgetColimaShares()
+	{
+		++mp_ColimaSharesGeneration;
+		mp_ColimaConfigFingerprint.f_Clear();
+
+		auto BlockingActorCheckout = fg_BlockingActor();
+
+		co_await
+			(
+				(
+					g_Dispatch(BlockingActorCheckout) / [MarkerFile = fp_GetColimaAppRoot() / ".MalterlibColimaConfig"]()
+					{
+						if (CFile::fs_FileExists(MarkerFile))
+							CFile::fs_DeleteFile(MarkerFile);
+					}
+				)
+				% "Failed to reset the colima configuration state"
+			)
+		;
+
+		co_return {};
+	}
+
+	// Blocks on filesystem access. The Colima user needs to traverse to the read-only agent share and own the data directory where the VM
+	// creates its image. Change only directory ownership because the VM can place links below it.
+	void CAppManagerActor::fsp_PrepareColimaEnvironmentDirectories(CColimaEnvironmentDirectories const &_Directories, CStr const &_User, CStr const &_Group)
+	{
+		if (!CFile::fs_FileExists(_Directories.m_AgentDirectory, EFileAttrib_Directory))
+		{
+			CFile::fs_CreateDirectory(_Directories.m_AgentDirectory);
+			CFile::fs_SetAttributes
+				(
+					_Directories.m_AgentDirectory
+					, EFileAttrib_UnixAttributesValid
+					| EFileAttrib_UserRead
+					| EFileAttrib_UserWrite
+					| EFileAttrib_UserExecute
+					| EFileAttrib_GroupRead
+					| EFileAttrib_GroupExecute
+					| EFileAttrib_EveryoneRead
+					| EFileAttrib_EveryoneExecute
+				)
+			;
+		}
+
+		// Restrict the data directory to its owner to protect the backing image from other host users. Colima still needs to traverse the
+		// storage directory above it.
+		if (!CFile::fs_FileExists(_Directories.m_DataDirectory, EFileAttrib_Directory))
+			CFile::fs_CreateDirectory(_Directories.m_DataDirectory);
+		CFile::fs_SetAttributes(_Directories.m_DataDirectory, EFileAttrib_UnixAttributesValid | EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute);
+
+		if (_User.f_IsEmpty())
+			return;
+
+		CFile::fs_SetAttributes
+			(
+				_Directories.m_StorageDirectory
+				, (CFile::fs_GetAttributes(_Directories.m_StorageDirectory) & ~EFileAttrib_Directory) | EFileAttrib_UnixAttributesValid | EFileAttrib_EveryoneExecute
+			)
+		;
+
+		CFile::fs_SetOwner(_Directories.m_DataDirectory, _User);
+		if (!_Group.f_IsEmpty())
+			CFile::fs_SetGroup(_Directories.m_DataDirectory, _Group);
+	}
+
+	TCFuture<void> CAppManagerActor::fp_PrepareColimaDataDirectory(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		CColimaEnvironmentDirectories Directories;
+		Directories.m_StorageDirectory = fp_GetEnvironmentStorageDirectory(*_pEnvironment);
+		Directories.m_AgentDirectory = fp_GetEnvironmentAgentDirectory(*_pEnvironment);
+		Directories.m_DataDirectory = fp_GetEnvironmentDataDirectory(*_pEnvironment);
+
+		auto BlockingActorCheckout = fg_BlockingActor();
+
+		co_await
+			(
+				(
+					g_Dispatch(BlockingActorCheckout) / [Directories, User = fp_GetColimaUser(), Group = fp_GetColimaGroup()]()
+					{
+						fsp_PrepareColimaEnvironmentDirectories(Directories, User, Group);
+					}
+				)
+				% "Failed to prepare the data directory for the colima user"
+			)
+		;
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::fp_EnsureContainerSystem(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		if (fp_UseOwnColimaSystem(_pEnvironment))
+			co_return co_await fp_EnsureColimaSystem(_pEnvironment);
+
+		co_return co_await fp_EnsureAppleContainerSystem(_pEnvironment);
+	}
+
+	// The container gets the host-written agent directory read-only, its data storage read-write and nothing else of the host but the agent socket
+	// and the extra mounts the host allowed. Everything the agent and the applications write lives in the data storage
+	auto CAppManagerActor::fp_BuildEnvironmentContainerLaunch(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_AgentExecutableName) -> CAppManagerContainerLaunch
+	{
+		auto &Settings = _pEnvironment->m_Settings;
+
+		bool bAppleContainer = fp_GetContainerRuntimeExecutable(_pEnvironment) == "container";
+
+		CStr AgentRoot = mcp_pEnvironmentAgentRootContainer;
+		CStr StateRoot = CStr(mcp_pEnvironmentDataRootContainer) / "Agent";
+
+		CAppManagerContainerLaunch Launch;
+		Launch.m_ContainerName = fp_GetContainerName(_pEnvironment);
+		Launch.m_Image = Settings.m_ContainerImage;
+		Launch.m_MemoryLimitMB = Settings.m_MemoryLimitMB;
+		Launch.m_CPULimit = Settings.m_CPULimit;
+		Launch.m_bReadOnly = Settings.m_bContainerReadOnly;
+		Launch.m_ExtraArguments = Settings.m_ContainerExtraArguments;
+		Launch.m_WorkingDirectory = AgentRoot;
+
+		// On restart, the container resolves Current again.
+		Launch.m_Executable = AgentRoot / "Current" / _AgentExecutableName;
+		Launch.m_Parameters = {"--daemon-run-standalone", "--log-to-stderr"};
+
+		// An empty setting selects the runtime's default network, which other environments share. The agent reaches AppManager through the agent
+		// socket or the environment listen, depending on the runtime.
+		Launch.m_Network = Settings.m_ContainerNetwork;
+
+		Launch.m_ReadOnlyMounts[fp_GetEnvironmentAgentDirectory(*_pEnvironment)] = AgentRoot;
+		Launch.m_bAppleContainer = bAppleContainer;
+
+		// Preserve application storage across container recreation. Colima shares the host directory containing the backing image over virtiofs
+		// and loop-mounts the image inside the VM.
+		if (fp_EnvironmentUsesHostDataDirectory(*_pEnvironment))
+			Launch.m_Mounts[fp_GetEnvironmentDataDirectory(*_pEnvironment) / "Root"] = mcp_pEnvironmentDataRootContainer;
+		else if (fp_UseOwnColimaSystem(_pEnvironment))
+			Launch.m_Mounts[fp_GetEnvironmentDataVolumeMountPath(*_pEnvironment)] = mcp_pEnvironmentDataRootContainer;
+		else
+			Launch.m_Mounts[fp_GetEnvironmentDataVolumeName(*_pEnvironment)] = mcp_pEnvironmentDataRootContainer;
+
+		// Mount the directory so the agent sees a replacement socket after AppManager restarts. Connecting needs no write access to the
+		// directory.
+		if (fp_EnvironmentUsesAgentSocket(_pEnvironment))
+		{
+			CStr SocketDirectory = fp_GetEnvironmentAgentSocketDirectory(*_pEnvironment).m_SocketDirectory;
+			Launch.m_ReadOnlyMounts[SocketDirectory] = SocketDirectory;
+		}
+
+		for (auto &Mount : Settings.m_ContainerExtraMounts)
+			Launch.m_Mounts[Settings.m_ContainerExtraMounts.fs_GetKey(Mount)] = Mount;
+
+		// The Apple runtime has no --add-host option.
+		if (Launch.m_Network != "host" && !bAppleContainer)
+		{
+			CStr Host = mp_State.m_LocalAddress.f_GetHost();
+			if (!Host.f_IsEmpty() && !Host.f_StartsWith("UNIX("))
+				Launch.m_AddHosts[Host] = "host-gateway";
+		}
+
+		// The agent identity and host id come from the deployment settings next
+		// to the agent executable, not from the environment: the container
+		// environment is inherited by everything running inside it
+		Launch.m_PassEnvironment =
+			{
+				"MalterlibDistributedAppInterfaceServerAddress"
+				, "MalterlibDistributedAppInterfaceServerRequestTicket"
+				, "MalterlibDistributedAppInterfaceServerLaunchID"
+				, "MalterlibDistributedAppInterfaceServerOptions"
+				, "MalterlibProtectedEnvironment"
+				, "HOME={}/.home"_f << StateRoot
+				, "TMPDIR={}/.tmp"_f << StateRoot
+			}
+		;
+
+		return Launch;
+	}
+
+	// Linux can keep container data in the host filesystem under an encrypted parent. macOS runtimes need the filesystem inside their VM.
+	bool CAppManagerActor::fp_EnvironmentUsesHostDataDirectory(CEnvironment const &_Environment)
+	{
+#ifdef DPlatformFamily_macOS
+		return false;
+#else
+		return _Environment.m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container;
+#endif
+	}
+
+	CStr CAppManagerActor::fp_GetEnvironmentDataVolumeName(CEnvironment const &_Environment)
+	{
+		return "mib-env-{}-data"_f << mp_pUniqueUserGroup->f_TransformUserGroup(_Environment.m_Name);
+	}
+
+	CStr CAppManagerActor::fp_GetEnvironmentDataVolumeImagePath(CEnvironment const &_Environment)
+	{
+		// Keep the backing image in the host environment storage so it survives a Colima VM rebuild.
+		return fp_GetEnvironmentDataDirectory(_Environment) / "DataDisk.img";
+	}
+
+	CStr CAppManagerActor::fp_GetEnvironmentDataVolumeMountPath(CEnvironment const &_Environment)
+	{
+		return "/mnt/malterlib/{}"_f << fp_GetEnvironmentDataVolumeName(_Environment);
+	}
+
+	auto CAppManagerActor::fp_RunColimaVMScript(CStr _Script, CStr _LogName) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
+	{
+		co_return co_await fp_RunColima(fg_CreateVector<CStr>("ssh", "--", "sudo", "/bin/sh", "-c", fg_Move(_Script)), fg_Move(_LogName));
+	}
+
+	auto CAppManagerActor::fp_RunColima(TCVector<CStr> _Arguments, CStr _LogName) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
+	{
+		CStr User = fp_GetColimaUser();
+		CStr Group = fp_GetColimaGroup();
+
+		CStr Executable;
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			Executable = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / []() -> CStr
+					{
+						for (auto &Candidate : {CStr("/usr/local/bin/colima"), CStr("/opt/homebrew/bin/colima")})
+						{
+							if (CFile::fs_FileExists(Candidate))
+								return fg_TempCopy(Candidate);
+						}
+
+						return NProcess::NPlatform::fg_FindExecutable("colima");
+					}
+				)
+			;
+		}
+
+		if (Executable.f_IsEmpty())
+			co_return DMibErrorInstance("The colima CLI was not found");
+
+		CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable(Executable, fg_Move(_Arguments), fp_GetColimaAppRoot(), {});
+		LaunchParams.m_bMergeEnvironment = true;
+		LaunchParams.m_RunAsUser = User;
+		LaunchParams.m_RunAsGroup = Group;
+		fp_ApplyColimaLaunchEnvironment(LaunchParams);
+
+		CProcessLaunchActor::CSimpleLaunch SimpleLaunch(LaunchParams, CProcessLaunchActor::ESimpleLaunchFlag_None);
+		SimpleLaunch.m_LogName = fg_Move(_LogName);
+
+		co_return co_await CProcessLaunchActor::fs_LaunchSimple(fg_Move(SimpleLaunch));
+	}
+
+	TCFuture<void> CAppManagerActor::fp_EnsureEnvironmentDataVolume(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		// The host data directory is private so other host users cannot access guest-created files such as set-user-ID executables. The
+		// container uses its mounted view of the directory.
+		if (fp_EnvironmentUsesHostDataDirectory(*_pEnvironment))
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			co_await
+				(
+					(
+						g_Dispatch(BlockingActorCheckout) / [DataDirectory = fp_GetEnvironmentDataDirectory(*_pEnvironment)]()
+						{
+							if (!CFile::fs_FileExists(DataDirectory, EFileAttrib_Directory))
+								CFile::fs_CreateDirectory(DataDirectory);
+							CFile::fs_SetAttributes(DataDirectory, EFileAttrib_UnixAttributesValid | EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute);
+
+							// Guest application accounts need to traverse the data root.
+							if (!CFile::fs_FileExists(DataDirectory / "Root", EFileAttrib_Directory))
+							{
+								CFile::fs_CreateDirectory(DataDirectory / "Root");
+								CFile::fs_SetAttributes
+									(
+										DataDirectory / "Root"
+										, EFileAttrib_UnixAttributesValid
+										| EFileAttrib_UserRead
+										| EFileAttrib_UserWrite
+										| EFileAttrib_UserExecute
+										| EFileAttrib_GroupRead
+										| EFileAttrib_GroupExecute
+										| EFileAttrib_EveryoneRead
+										| EFileAttrib_EveryoneExecute
+									)
+								;
+							}
+						}
+					)
+					% "Failed to create the environment data directory"
+				)
+			;
+
+			co_return {};
+		}
+
+		CStr VolumeName = fp_GetEnvironmentDataVolumeName(*_pEnvironment);
+
+		bool bColima = fp_UseOwnColimaSystem(_pEnvironment);
+
+		// A named volume sits outside any encryption provided by the parent application's directory.
+		if (!bColima && !_pEnvironment->m_Settings.m_ParentApplication.f_IsEmpty())
+			co_return DMibErrorInstance("Environments with a parent application need the Colima container runtime on this host");
+
+		CStr ImagePath;
+		if (bColima)
+			ImagePath = fp_GetEnvironmentDataVolumeImagePath(*_pEnvironment);
+
+		if (!bColima)
+		{
+			CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+				(
+					fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("volume", "inspect", VolumeName))
+					, CProcessLaunchActor::ESimpleLaunchFlag_None
+				)
+			;
+			SimpleLaunch.m_LogName = "Environment/{}/DataVolumeInspect"_f << _pEnvironment->m_Name;
+
+			auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+			if (Result && Result->m_ExitCode == 0)
+				co_return {};
+		}
+
+		if (bColima)
+		{
+			co_await fp_PrepareColimaDataDirectory(_pEnvironment);
+
+			// Share the image over virtiofs so the guest kernel handles ownership and permissions inside it.
+			uint64 SizeGB = _pEnvironment->m_Settings.m_VMDataDiskGB ? _pEnvironment->m_Settings.m_VMDataDiskGB : 64;
+
+			CStr MountPath = fp_GetEnvironmentDataVolumeMountPath(*_pEnvironment);
+
+			CStr Script = fg_Format
+				(
+					"set -e\n"
+					"Image={}\n"
+					"Mount={}\n"
+					"if [ ! -f \"$Image\" ]; then\n"
+					"	if ! command -v mkfs.xfs >/dev/null 2>&1; then\n"
+					"		export DEBIAN_FRONTEND=noninteractive\n"
+					"		apt-get update -q\n"
+					"		apt-get install -q -y xfsprogs\n"
+					"	fi\n"
+					"	rm -f \"$Image.tmp\"\n"
+					"	truncate -s {}G \"$Image.tmp\"\n"
+					"	mkfs.xfs -q \"$Image.tmp\"\n"
+					"	mv \"$Image.tmp\" \"$Image\"\n"
+					"fi\n"
+					"mkdir -p \"$Mount\"\n"
+					"if ! mountpoint -q \"$Mount\"; then\n"
+					"	mount -t xfs -o loop \"$Image\" \"$Mount\"\n"
+					"fi\n"
+					, NStr::fg_StrEscapeBashSingleQuotes(ImagePath)
+					, NStr::fg_StrEscapeBashSingleQuotes(MountPath)
+					, SizeGB
+				)
+			;
+
+			auto Result = co_await fp_RunColimaVMScript(fg_Move(Script), "Environment/{}/DataVolumeImage"_f << _pEnvironment->m_Name).f_Wrap();
+			if (!Result)
+				co_return DMibErrorInstance("Failed to prepare the data volume image '{}': {}"_f << ImagePath << Result.f_GetExceptionStr());
+			if (Result->m_ExitCode != 0)
+			{
+				co_return DMibErrorInstance
+					(
+						"Preparing the data volume image '{}' failed with status {}: {}"_f << ImagePath << Result->m_ExitCode << CStr(Result->f_GetCombinedOut().f_Trim())
+					)
+				;
+			}
+
+			co_return {};
+		}
+
+		CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+			(
+				fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("volume", "create", VolumeName))
+				, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
+			)
+		;
+		SimpleLaunch.m_LogName = "Environment/{}/DataVolumeCreate"_f << _pEnvironment->m_Name;
+
+		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+
+		if (!Result)
+			co_return DMibErrorInstance("Failed to create the environment data volume '{}': {}"_f << VolumeName << Result.f_GetExceptionStr());
+
+		co_return {};
+	}
+
+	// Reports whether the environment has runtime-managed storage. Colima counts the backing image or its temporary file on the host regardless
+	// of mount state. An inspection error other than a missing named volume fails the check.
+	TCFuture<bool> CAppManagerActor::fp_EnvironmentDataVolumeExists(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		if (_pEnvironment->m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Container || fp_EnvironmentUsesHostDataDirectory(*_pEnvironment))
+			co_return false;
+
+		if (fp_UseOwnColimaSystem(_pEnvironment))
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			co_return co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [ImagePath = fp_GetEnvironmentDataVolumeImagePath(*_pEnvironment)]()
+					{
+						return CFile::fs_FileExists(ImagePath) || CFile::fs_FileExists(ImagePath + ".tmp");
+					}
+				)
+			;
+		}
+
+		co_await (fp_EnsureContainerSystem(_pEnvironment) % "Failed to start the container system");
+
+		CStr VolumeName = fp_GetEnvironmentDataVolumeName(*_pEnvironment);
+
+		CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+			(
+				fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("volume", "inspect", VolumeName))
+				, CProcessLaunchActor::ESimpleLaunchFlag_None
+			)
+		;
+		SimpleLaunch.m_LogName = "Environment/{}/DataVolumeInspect"_f << _pEnvironment->m_Name;
+
+		auto Result = co_await (CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch) % CStr("Failed to inspect the data volume '{}'"_f << VolumeName));
+		if (Result.m_ExitCode == 0)
+			co_return true;
+
+		CStr ErrorOutput = CStr(Result.f_GetCombinedOut().f_Trim());
+		if (fg_AppManager_ContainerVolumeErrorReportsMissing(fp_GetContainerRuntimeExecutable(_pEnvironment), ErrorOutput))
+			co_return false;
+
+		co_return DMibErrorInstance("Failed to inspect the data volume '{}': {}"_f << VolumeName << ErrorOutput);
+	}
+
+	// Removes storage held by the runtime or removable only through it. The caller removes the remaining environment storage afterward.
+	TCFuture<void> CAppManagerActor::fp_RemoveEnvironmentDataVolume(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		// A short-lived cleanup container can delete files belonging to guest accounts that the host AppManager may not be able to remove. Links
+		// resolve inside the cleanup container's own namespace, and rm does not follow them. The caller removes the environment's container
+		// first and deletes the emptied data directory afterward.
+		if (fp_EnvironmentUsesHostDataDirectory(*_pEnvironment))
+		{
+			CStr DataDirectory = fp_GetEnvironmentDataDirectory(*_pEnvironment);
+
+			bool bHasRoot;
+			{
+				auto BlockingActorCheckout = fg_BlockingActor();
+
+				bHasRoot = co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [DataDirectory]()
+						{
+							return CFile::fs_FileExists(DataDirectory / "Root", EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link);
+						}
+					)
+				;
+			}
+
+			if (!bHasRoot)
+				co_return {};
+
+			CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+				(
+					fp_BuildContainerCommandParams
+					(
+						_pEnvironment
+						, fg_CreateVector<CStr>
+						(
+							"run"
+							, "--rm"
+							, "--user"
+							, "0:0"
+							, "--network"
+							, "none"
+							, "--volume"
+							, "{}:/Data"_f << DataDirectory
+							, "--entrypoint"
+							, "rm"
+							, _pEnvironment->m_Settings.m_ContainerImage
+							, "-rf"
+							, "/Data/Root"
+						)
+					)
+					, CProcessLaunchActor::ESimpleLaunchFlag_None
+				)
+			;
+			SimpleLaunch.m_LogName = "Environment/{}/DataDelete"_f << _pEnvironment->m_Name;
+
+			auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+			if (!Result)
+				co_return DMibErrorInstance("Failed to delete the data of environment '{}', so it is kept: {}"_f << _pEnvironment->m_Name << Result.f_GetExceptionStr());
+
+			if (Result->m_ExitCode != 0)
+			{
+				co_return DMibErrorInstance
+					(
+						"Deleting the data of environment '{}' failed with status {}, so it is kept: {}"_f
+						<< _pEnvironment->m_Name
+						<< Result->m_ExitCode
+						<< CStr(Result->f_GetCombinedOut().f_Trim())
+					)
+				;
+			}
+
+			co_return {};
+		}
+
+		// Colima uses a backing image instead of a named volume.
+		if (!fp_UseOwnColimaSystem(_pEnvironment))
+		{
+			CStr VolumeName = fp_GetEnvironmentDataVolumeName(*_pEnvironment);
+
+			CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+				(
+					fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("volume", "rm", VolumeName))
+					, CProcessLaunchActor::ESimpleLaunchFlag_None
+				)
+			;
+			SimpleLaunch.m_LogName = "Environment/{}/DataVolumeRemove"_f << _pEnvironment->m_Name;
+
+			auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+
+			// Treat only a confirmed missing volume as successful removal after an error.
+			if (!Result)
+				co_return DMibErrorInstance("Failed to remove the data volume '{}', so the application data is kept: {}"_f << VolumeName << Result.f_GetExceptionStr());
+
+			if (Result->m_ExitCode != 0)
+			{
+				CStr RuntimeExecutable = fp_GetContainerRuntimeExecutable(_pEnvironment);
+				CStr ErrorOutput = CStr(Result->f_GetCombinedOut().f_Trim());
+				bool bMissing = fg_AppManager_ContainerVolumeErrorReportsMissing(RuntimeExecutable, ErrorOutput);
+
+				// Apple's volume rm reports a missing volume as a generic failure. Use volume inspect to distinguish it.
+				if (!bMissing && RuntimeExecutable == "container")
+				{
+					CProcessLaunchActor::CSimpleLaunch InspectLaunch
+						(
+							fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("volume", "inspect", VolumeName))
+							, CProcessLaunchActor::ESimpleLaunchFlag_None
+						)
+					;
+					InspectLaunch.m_LogName = "Environment/{}/DataVolumeInspect"_f << _pEnvironment->m_Name;
+
+					auto InspectResult = co_await CProcessLaunchActor::fs_LaunchSimple(InspectLaunch).f_Wrap();
+					if (!InspectResult)
+						DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to inspect the data volume '{}': {}", VolumeName, InspectResult.f_GetExceptionStr());
+					else if (InspectResult->m_ExitCode != 0)
+					{
+						CStr InspectOutput = CStr(InspectResult->f_GetCombinedOut().f_Trim());
+						bMissing = fg_AppManager_ContainerVolumeErrorReportsMissing(RuntimeExecutable, InspectOutput);
+						if (bMissing)
+							ErrorOutput = InspectOutput;
+					}
+				}
+
+				if (!bMissing)
+					co_return DMibErrorInstance("Failed to remove the data volume '{}', so the application data is kept: {}"_f << VolumeName << ErrorOutput);
+
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "The data volume '{}' was already removed: {}", VolumeName, ErrorOutput);
+			}
+		}
+
+		// Keep the backing image if a running Colima VM cannot unmount it. An active mount can survive deleting the host path and be reused by
+		// an environment re-added with the same name. A stopped VM has no mount to release.
+		if (fp_UseOwnColimaSystem(_pEnvironment))
+		{
+			CStr ImagePath = fp_GetEnvironmentDataVolumeImagePath(*_pEnvironment);
+			CStr MountPath = fp_GetEnvironmentDataVolumeMountPath(*_pEnvironment);
+
+			auto UnmountResult = co_await fp_RunColimaVMScript
+				(
+					fg_Format
+					(
+						"Mount={}\n"
+						"if mountpoint -q \"$Mount\" && ! umount \"$Mount\"; then\n"
+						"	echo MalterlibDataVolumeStillMounted\n"
+						"	exit 1\n"
+						"fi\n"
+						"rmdir \"$Mount\" 2>/dev/null || true\n"
+						, NStr::fg_StrEscapeBashSingleQuotes(MountPath)
+					)
+					, "Environment/{}/DataVolumeUnmount"_f << _pEnvironment->m_Name
+				)
+				.f_Wrap()
+			;
+
+			if (UnmountResult && UnmountResult->m_ExitCode != 0 && UnmountResult->f_GetStdOut().f_Find("MalterlibDataVolumeStillMounted") >= 0)
+			{
+				co_return DMibErrorInstance
+					(
+						"The data volume image of environment '{}' is still mounted in the colima virtual machine, so it is kept: {}"_f
+						<< _pEnvironment->m_Name
+						<< CStr(UnmountResult->f_GetCombinedOut().f_Trim())
+					)
+				;
+			}
+
+			// A failing script may never reach the VM. Keep the image if colima status succeeds because the VM may still hold the mount.
+			// Deletion proceeds on a failed status check, which can leave the VM's state uncertain.
+			if (!UnmountResult || UnmountResult->m_ExitCode != 0)
+			{
+				CStr UnmountError = UnmountResult ? CStr(UnmountResult->f_GetCombinedOut().f_Trim()) : UnmountResult.f_GetExceptionStr();
+
+				auto StatusResult = co_await fp_RunColima(fg_CreateVector<CStr>("status"), "Environment/{}/DataVolumeUnmountStatus"_f << _pEnvironment->m_Name).f_Wrap();
+				if (StatusResult && StatusResult->m_ExitCode == 0)
+				{
+					co_return DMibErrorInstance
+						(
+							"Failed to unmount the data volume image of environment '{}' in the running colima virtual machine, so it is kept: {}"_f << _pEnvironment->m_Name << UnmountError
+						)
+					;
+				}
+
+				DMibLogWithCategory
+					(
+						Malterlib/Cloud/AppManager
+						, Info
+						, "Failed to unmount the data volume image of environment '{}', whose colima virtual machine is not running: {}"
+						, _pEnvironment->m_Name
+						, UnmountError
+					)
+				;
+			}
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			co_await
+				(
+					(
+						g_Dispatch(BlockingActorCheckout) / [ImagePath]()
+						{
+							if (CFile::fs_FileExists(ImagePath))
+								CFile::fs_DeleteFile(ImagePath);
+							if (CFile::fs_FileExists(ImagePath + ".tmp"))
+								CFile::fs_DeleteFile(ImagePath + ".tmp");
+						}
+					)
+					% "Failed to remove the data volume image, so the application data is kept"
+				)
+			;
+		}
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::fp_RemoveEnvironmentContainer(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		if (_pEnvironment->m_ContainerFingerprint.f_IsEmpty())
+			co_return {};
+
+		co_return co_await fp_RemoveEnvironmentContainerByName(_pEnvironment);
+	}
+
+	TCFuture<void> CAppManagerActor::fp_RemoveEnvironmentContainerByName(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		CStr ContainerName = fp_GetContainerName(_pEnvironment);
+
+		CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+			(
+				fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("rm", "--force", ContainerName))
+				, CProcessLaunchActor::ESimpleLaunchFlag_None
+			)
+		;
+		SimpleLaunch.m_LogName = "Environment/{}/ContainerRemove"_f << _pEnvironment->m_Name;
+
+		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+		if (Result && Result->m_ExitCode == 0)
+			co_return {};
+
+		// A surviving container would keep its old launch identity after the caller records a new one.
+		if (Result && fg_AppManager_ContainerErrorReportsMissing(fp_GetContainerRuntimeExecutable(_pEnvironment), Result->f_GetErrorOut()))
+			co_return {};
+
+		co_return DMibErrorInstance("Failed to remove container '{}': {}"_f << ContainerName << (Result ? CStr(Result->f_GetErrorOut().f_Trim()) : Result.f_GetExceptionStr()));
+	}
+
+	TCFuture<void> CAppManagerActor::fp_StopEnvironmentContainer(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		if (_pEnvironment->m_ContainerFingerprint.f_IsEmpty())
+			co_return {};
+
+		CStr ContainerName = fp_GetContainerName(_pEnvironment);
+
+		CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+			(
+				fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("stop", ContainerName))
+				, CProcessLaunchActor::ESimpleLaunchFlag_None
+			)
+		;
+		SimpleLaunch.m_LogName = "Environment/{}/ContainerStop"_f << _pEnvironment->m_Name;
+
+		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+		if (Result && Result->m_ExitCode == 0)
+			co_return {};
+
+		if (co_await fp_OwnContainerSystemStopped(_pEnvironment))
+			co_return {};
+
+		// Stopping a nonexistent container also fails. When the runtime is unreachable both commands fail, so only an explicit missing-container
+		// report counts as stopped.
+		if
+		(
+			!co_await fp_EnvironmentContainerExists(_pEnvironment)
+			&& Result
+			&& fg_AppManager_ContainerErrorReportsMissing(fp_GetContainerRuntimeExecutable(_pEnvironment), Result->f_GetErrorOut())
+		)
+		{
+			co_return {};
+		}
+
+		co_return DMibErrorInstance("Failed to stop container '{}': {}"_f << ContainerName << (Result ? CStr(Result->f_GetErrorOut().f_Trim()) : Result.f_GetExceptionStr()));
+	}
+
+	// Treats a completed colima status with a nonzero exit or a missing Apple Container launchd service as a stopped runtime. An ordinary stop
+	// can then succeed without starting it.
+	TCFuture<bool> CAppManagerActor::fp_OwnContainerSystemStopped(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		// Colima status can fail while the VM is running if the runtime lookup fails.
+		if (fp_UseOwnColimaSystem(_pEnvironment))
+		{
+			auto Status = co_await fp_RunColima(fg_CreateVector<CStr>("status"), "Environment/{}/ContainerSystemStatus"_f << _pEnvironment->m_Name).f_Wrap();
+			co_return Status && Status->m_ExitCode != 0;
+		}
+
+		if (fp_GetContainerRuntimeExecutable(_pEnvironment) != "container" || !fp_UseOwnAppleContainerSystem())
+			co_return false;
+
+		// Only a loaded API service can run the containers.
+		constexpr uint32 c_LaunchctlServiceNotFound = 113;
+
+		CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable
+			(
+				"/bin/launchctl"
+				, fg_CreateVector<CStr>("print", "system/com.apple.container.apiserver")
+				, mp_State.m_RootDirectory
+				, {}
+			)
+		;
+		LaunchParams.m_bMergeEnvironment = true;
+
+		CProcessLaunchActor::CSimpleLaunch SimpleLaunch(LaunchParams, CProcessLaunchActor::ESimpleLaunchFlag_None);
+		SimpleLaunch.m_LogName = "Environment/{}/ContainerSystemStatus"_f << _pEnvironment->m_Name;
+
+		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+
+		co_return Result && Result->m_ExitCode == c_LaunchctlServiceNotFound;
+	}
+
+	TCFuture<bool> CAppManagerActor::fp_EnvironmentContainerExists(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		CStr ContainerName = fp_GetContainerName(_pEnvironment);
+
+		// Docker's generic inspect also matches images, networks and volumes. Inspect containers specifically so a resource sharing the name
+		// does not count as a container.
+		TCVector<CStr> Arguments;
+		if (fp_GetContainerRuntimeExecutable(_pEnvironment) == "container")
+			Arguments = fg_CreateVector<CStr>("inspect", ContainerName);
+		else
+			Arguments = fg_CreateVector<CStr>("container", "inspect", ContainerName);
+
+		CProcessLaunchActor::CSimpleLaunch SimpleLaunch(fp_BuildContainerCommandParams(_pEnvironment, fg_Move(Arguments)), CProcessLaunchActor::ESimpleLaunchFlag_None);
+		SimpleLaunch.m_LogName = "Environment/{}/ContainerInspect"_f << _pEnvironment->m_Name;
+
+		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+
+		co_return Result && Result->m_ExitCode == 0;
+	}
+
+	TCFuture<void> CAppManagerActor::fp_PullEnvironmentContainerImage(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		TCVector<CStr> Arguments;
+		if (fp_GetContainerRuntimeExecutable(_pEnvironment) == "container")
+			Arguments = fg_CreateVector<CStr>("image", "pull", _pEnvironment->m_Settings.m_ContainerImage);
+		else
+			Arguments = fg_CreateVector<CStr>("pull", _pEnvironment->m_Settings.m_ContainerImage);
+
+		CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+			(
+				fp_BuildContainerCommandParams(_pEnvironment, fg_Move(Arguments))
+				, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
+			)
+		;
+		SimpleLaunch.m_LogName = "Environment/{}/ContainerPull"_f << _pEnvironment->m_Name;
+
+		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+
+		if (!Result)
+			co_return DMibErrorInstance("Failed to pull image '{}': {}"_f << _pEnvironment->m_Settings.m_ContainerImage << Result.f_GetExceptionStr());
+
+		co_return {};
+	}
+}

@@ -41,7 +41,7 @@ namespace NMib::NCloud::NAppManager
 			void f_Stream(tf_CStream &_Stream);
 
 			NStr::CStr m_Name;
-			NStr::CStr m_Directory;                                                           /// Same path as on the host; empty for environment-managed storage, derived from the name
+			NStr::CStr m_Directory;                                                           /// Empty for environment-managed storage. Local agents use the host directory.
 			NStr::CStr m_Executable;
 			NContainer::TCVector<NStr::CStr> m_Parameters;
 			NStr::CStr m_RunAsUser;
@@ -52,6 +52,7 @@ namespace NMib::NCloud::NAppManager
 			NStr::CStr m_InterfaceAddress;                                                    /// The application's distributed interface connects directly to this host address.
 			NStr::CStr m_LaunchID;                                                            /// The application registers with this launch ID assigned by the host.
 			NContainer::TCMap<NStr::CStr, NContainer::TCVector<NStr::CStr>> m_OSDependencies; /// The agent installs the matching packages inside the environment.
+			NContainer::TCVector<NStr::CStr> m_LowPortExecutables;                            /// Paths are relative to the application directory.
 		};
 
 		struct CEnvironmentScript
@@ -60,7 +61,7 @@ namespace NMib::NCloud::NAppManager
 			void f_Stream(tf_CStream &_Stream);
 
 			NStr::CStr m_Description;
-			NStr::CStr m_Script;                  /// Script path, expanded against the directory inside the environment
+			NStr::CStr m_Script;                  /// The agent expands the configured path against the directory inside the environment.
 			NStr::CStr m_Application;             /// Used to find the working directory when m_Directory is empty.
 			NStr::CStr m_Directory;               /// Empty when the environment manages the application storage.
 			NStr::CStr m_Parameter;
@@ -68,6 +69,7 @@ namespace NMib::NCloud::NAppManager
 			NStr::CStr m_RunAsUser;               /// The agent resolves the configured account name.
 			NStr::CStr m_RunAsGroup;              /// The agent resolves the configured group name.
 			NStr::CStrSecure m_RunAsUserPassword; /// Set only on Windows. Local agents use it to log on to host-created accounts.
+			bool m_bRunAsUserHasShell = false;
 		};
 
 		struct CStageFileContents
