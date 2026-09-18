@@ -161,17 +161,25 @@ namespace NMib::NCloud::NAppManager
 
 		enum EEnvironmentSetting
 		{
-			EEnvironmentSetting_None                = 0
-			, EEnvironmentSetting_Type              = DBit(0)
-			, EEnvironmentSetting_AgentApplication  = DBit(1)
-			, EEnvironmentSetting_AutoStart         = DBit(2)
-			, EEnvironmentSetting_ParentApplication = DBit(3)
-			, EEnvironmentSetting_OSDependencies    = DBit(4)
-			, EEnvironmentSetting_VMImage           = DBit(5)
-			, EEnvironmentSetting_VMBackend         = DBit(6)
-			, EEnvironmentSetting_VMCPUCount        = DBit(7)
-			, EEnvironmentSetting_VMMemoryMB        = DBit(8)
-			, EEnvironmentSetting_VMDataDiskGB      = DBit(9)
+			EEnvironmentSetting_None                      = 0
+			, EEnvironmentSetting_Type                    = DBit(0)
+			, EEnvironmentSetting_AgentApplication        = DBit(1)
+			, EEnvironmentSetting_AutoStart               = DBit(2)
+			, EEnvironmentSetting_ParentApplication       = DBit(3)
+			, EEnvironmentSetting_OSDependencies          = DBit(4)
+			, EEnvironmentSetting_VMImage                 = DBit(5)
+			, EEnvironmentSetting_VMBackend               = DBit(6)
+			, EEnvironmentSetting_VMCPUCount              = DBit(7)
+			, EEnvironmentSetting_VMMemoryMB              = DBit(8)
+			, EEnvironmentSetting_VMDataDiskGB            = DBit(9)
+			, EEnvironmentSetting_ContainerRuntime        = DBit(10)
+			, EEnvironmentSetting_ContainerImage          = DBit(11)
+			, EEnvironmentSetting_ContainerNetwork        = DBit(12)
+			, EEnvironmentSetting_ContainerExtraMounts    = DBit(13)
+			, EEnvironmentSetting_ContainerExtraArguments = DBit(14)
+			, EEnvironmentSetting_MemoryLimit             = DBit(15)
+			, EEnvironmentSetting_CPULimit                = DBit(16)
+			, EEnvironmentSetting_ContainerReadOnly       = DBit(17)
 		};
 
 		struct CEnvironmentSettings
@@ -183,16 +191,34 @@ namespace NMib::NCloud::NAppManager
 			void f_FromInterfaceSettings(CAppManagerInterface::CEnvironmentSettings const &_Settings, EEnvironmentSetting &o_ChangedSettings);
 			EEnvironmentSetting f_ChangedSettings(CEnvironmentSettings const &_Other) const;
 			bool f_Validate(CStr &o_Error) const;
+			void f_AddPermissionQueries
+				(
+					NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> &o_Permissions
+					, EEnvironmentSetting _ChangedSettings
+					, EEnvironmentType _Type
+				)
+				const
+			;
 
-			EEnvironmentType m_Type = CAppManagerInterface::EEnvironmentType_Local;
+			EEnvironmentType m_Type = CAppManagerInterface::EEnvironmentType_Container;
 			CStr m_AgentApplication;
 			CStr m_ParentApplication; /// Stores the environment under this application's directory, which can be encrypted.
+
+			CStr m_ContainerRuntime;
+			CStr m_ContainerImage;
+			CStr m_ContainerNetwork;
+			TCMap<CStr, CStr> m_ContainerExtraMounts;
+			TCVector<CStr> m_ContainerExtraArguments;
+
+			uint64 m_MemoryLimitMB = 0;
+			fp64 m_CPULimit = 0.0;
+			bool m_bContainerReadOnly = false; /// A read-only root still has a writable /tmp tmpfs.
 
 			CStr m_VMImage;
 			CStr m_VMBackend;
 			uint32 m_VMCPUCount = 0;
 			uint64 m_VMMemoryMB = 0;
-			uint64 m_VMDataDiskGB = 0; /// Initial size of the VM data disk; 0 selects the default
+			uint64 m_VMDataDiskGB = 0; /// Initial size of the VM data disk or Colima storage image. Zero selects the default.
 
 			bool m_bAutoStart = true;
 
@@ -223,6 +249,13 @@ namespace NMib::NCloud::NAppManager
 			/// While set, only an explicit start or restart, storage removal or the VM window can boot the environment. An explicit start or restart clears it. The flag is persisted.
 			bool m_bStoppedManually = false;
 
+			CStr m_ContainerFingerprint;                     /// Last recorded creation fingerprint, even on failure. Empty means no fingerprint is recorded. A mismatch requires recreation.
+			CStr m_ContainerLaunchID;                        /// Stays fixed for the lifetime of the container's process environment.
+			CStr m_ContainerRequestTicketMagic;              /// Stays fixed for the lifetime of the container's process environment.
+			NContainer::TCSet<NStr::CStr> m_ContainerMounts; /// The last launch's host paths and named volumes can keep encrypted storage busy.
+
+			uint32 m_ListenPort = 0; /// Host port of the listen address on the shared guest network, persisted so the container fingerprint survives restarts.
+
 			CStr m_VMMACAddress; /// Persists so the guest retains its network identity across restarts.
 
 			CStr m_VMAgentLaunchID;           /// Saved after installation so a surviving guest agent can reconnect with its launch ID.
@@ -232,6 +265,8 @@ namespace NMib::NCloud::NAppManager
 			CStr m_LaunchID;
 			CStr m_AgentHostID;
 			TCActor<CDistributedAppInterfaceLaunchActor> m_AgentLaunch;
+			bool m_bAgentLaunchFinished = false;         /// The launch client failed to start or exited, so there is no process to signal.
+			TCVector<TCPromise<void>> m_OnAgentLaunchFinished;
 			CActorSubscription m_AgentLaunchSubscription;
 			CActorSubscription m_AgentTicketSubscription;
 			TCActor<NVirtualization::CVirtualMachineActor> m_VMActor;
@@ -250,9 +285,11 @@ namespace NMib::NCloud::NAppManager
 			CStr m_AgentConfigurationError;              /// A launch retries the most recent failed configuration.
 			bool m_bStarting = false;
 			bool m_bStartAbortRequested = false;         /// A stop waits for startup to abort its retries and agent connection wait.
+			bool m_bStartEnsuredContainerSystem = false; /// A Colima restart waits for starts that have acquired the shared container system.
 			bool m_bStarted = false;
 			bool m_bStopping = false;
 			bool m_bRemoving = false;
+			bool m_bReplacingContainerAfterPull = false; /// New starts fail and automatic launches wait until container replacement finishes.
 
 			CAppManagerActor *m_pThis;
 		};
@@ -536,6 +573,7 @@ namespace NMib::NCloud::NAppManager
 			TCFuture<void> f_EnvironmentRemove(CStr _Name) override;
 			TCFuture<void> f_EnvironmentChangeSettings(CStr _Name, CEnvironmentSettings _Settings) override;
 			TCFuture<void> f_EnvironmentStart(CStr _Name) override;
+			TCFuture<void> f_EnvironmentPull(CStr _Name) override;
 			TCFuture<void> f_EnvironmentStop(CStr _Name) override;
 			TCFuture<void> f_EnvironmentRestart(CStr _Name) override;
 			TCFuture<TCMap<CStr, CEnvironmentInfo>> f_GetEnvironments() override;
@@ -777,6 +815,13 @@ namespace NMib::NCloud::NAppManager
 			CStr m_StageDirectory;
 		};
 
+		struct CColimaEnvironmentDirectories
+		{
+			CStr m_StorageDirectory;
+			CStr m_AgentDirectory;
+			CStr m_DataDirectory;
+		};
+
 		void fp_BuildCommandLine(CDistributedAppCommandLineSpecification &o_CommandLine) override;
 		void fp_BuildCommandLine_HostMonitor(CDistributedAppCommandLineSpecification &o_CommandLine);
 
@@ -891,7 +936,7 @@ namespace NMib::NCloud::NAppManager
 			)
 			-> TCFuture<void>
 		;
-		TCFuture<void> fp_RemoveEnvironment(CStr _Name, TCFunction<void (CStr const &_Info)> _fOnInfo, CCallingHostInfo _CallingHostInfo);
+		TCFuture<void> fp_RemoveEnvironment(CStr _Name, bool _bDeleteApplicationData, TCFunction<void (CStr const &_Info)> _fOnInfo, CCallingHostInfo _CallingHostInfo);
 		auto fp_ChangeEnvironmentSettings
 			(
 				CStr _Name
@@ -911,13 +956,18 @@ namespace NMib::NCloud::NAppManager
 		TCSharedPointer<CApplication> fp_FindEnvironmentAgentApplication(CEnvironment const &_Environment);
 		TCSharedPointer<CApplication> fp_FindAgentApplication(CStr const &_AgentApplication);
 		CStr fp_GetEnvironmentStorageDirectory(CEnvironment const &_Environment);
+		CStr fp_GetEnvironmentAgentDirectory(CEnvironment const &_Environment);
+		CStr fp_GetEnvironmentDataDirectory(CEnvironment const &_Environment);
+		TCFuture<void> fp_DeleteEnvironmentStorage(TCSharedPointer<CEnvironment> _pEnvironment);
 		CStr fp_CheckLocalEnvironmentAccounts(CEnvironmentSettings const &_Settings);
 		CStr fp_CheckLocalEnvironmentApplicationAccount(CStr const &_Application, CApplicationSettings const &_NewSettings);
 		CStr fp_FindEnvironmentStoringDataInApplication(CStr const &_Application);
 		bool fp_EnvironmentStorageReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity);
+		bool fp_EnvironmentMountsReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity);
 		CStr fp_CheckEnvironmentStagingStorage(CEnvironment const &_Environment);
 		void fp_AutoStartEnvironments();
 		bool fp_EnvironmentAcceptsApplications(CStr const &_Name);
+		static CStr fsp_GetEnvironmentGuestPlatform(CAppManagerInterface::EEnvironmentType _Type);
 		TCFuture<void> fp_CheckEnvironmentAccess(CStr _Name, CCallingHostInfo _CallingHostInfo);
 		TCFuture<void> fp_CheckEnvironmentRestartAccess(TCVector<CStr> _Names, CStr _Description, CCallingHostInfo _CallingHostInfo);
 		auto fp_RestartEnvironmentsForSettings(TCVector<TCSharedPointer<CEnvironment>> _Environments, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine, bool _bConnected)
@@ -944,11 +994,17 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<CStr> fp_FetchVMAgentGuestLog(TCSharedPointer<CEnvironment> _pEnvironment, NVirtualization::CMacOSGuestProvisioning _Provisioning);
 		void fp_RestartEnvironmentsForAgentApplication(CStr const &_ApplicationName);
 		TCFuture<void> fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment);
+		CStr fp_FindApplicationPreventingEnvironmentRestart(CEnvironment const &_Environment);
 		TCFuture<void> fp_RestartEnvironmentWhenIdle(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_SetEnvironmentSensorStatus(TCSharedPointer<CEnvironment> _pEnvironment, CStr _Status, CAppManagerInterface::EStatusSeverity _Severity);
 		TCFuture<void> fp_StopEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment);
 		void fp_StopEnvironmentAfterFailedStart(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_Failure);
 		TCFuture<void> fp_SetEnvironmentStoppedManually(TCSharedPointer<CEnvironment> _pEnvironment, bool _bStoppedManually);
+		TCFuture<void> fp_PullEnvironment(CStr _Name, CCallingHostInfo _CallingHostInfo);
+		TCFuture<void> fp_StopEnvironmentContainer(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<bool> fp_EnvironmentContainerExists(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<bool> fp_OwnContainerSystemStopped(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_PullEnvironmentContainerImage(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_OnEnvironmentAgentConnected(TCSharedPointer<CEnvironment> _pEnvironment, TCDistributedActorInterface<CAppManagerEnvironmentInterface> _Interface);
 		void fp_OnEnvironmentAgentDisconnected(TCSharedPointer<CEnvironment> _pEnvironment);
 		void fp_AbortPendingDistributedAppWaits(CApplication &_Application, CStr const &_Error);
@@ -957,6 +1013,29 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_WaitForEnvironmentAgentConfiguration(TCSharedPointer<CEnvironment> _pEnvironment);
 		void fp_OnEnvironmentApplicationStateChange(TCSharedPointer<CEnvironment> const &_pEnvironment, CAppManagerEnvironmentInterface::CApplicationStateChange const &_Change);
 		TCFuture<CStr> fp_GetEnvironmentAgentExecutable(TCSharedPointer<CEnvironment> _pEnvironment, TCSharedPointer<CStr> _pError);
+		CStr fp_GetContainerRuntimeExecutable(TCSharedPointer<CEnvironment> const &_pEnvironment);
+		CStr fp_GetContainerName(TCSharedPointer<CEnvironment> const &_pEnvironment);
+		CAppManagerContainerLaunch fp_BuildEnvironmentContainerLaunch(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_AgentExecutableName);
+		TCFuture<void> fp_RemoveEnvironmentContainer(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_RemoveEnvironmentContainerByName(TCSharedPointer<CEnvironment> _pEnvironment);
+		bool fp_UseOwnAppleContainerSystem();
+		CStr fp_GetAppleContainerAppRoot();
+		void fp_ApplyAppleContainerLaunchEnvironment(CProcessLaunchParams &_LaunchParams);
+		CProcessLaunchParams fp_BuildContainerCommandParams(TCSharedPointer<CEnvironment> const &_pEnvironment, TCVector<CStr> &&_Arguments);
+		TCFuture<void> fp_EnsureAppleContainerSystem(TCSharedPointer<CEnvironment> _pEnvironment);
+		bool fp_UseOwnColimaSystem(TCSharedPointer<CEnvironment> const &_pEnvironment);
+		static bool fsp_SettingsUseOwnColimaSystem(CEnvironmentSettings const &_Settings);
+		TCVector<CStr> fp_RunningColimaEnvironmentNames(CStr const &_ExcludeName);
+		bool fp_EnvironmentUsesHostDataDirectory(CEnvironment const &_Environment);
+		CStr fp_GetColimaAppRoot();
+		CStr fp_GetColimaUser();
+		CStr fp_GetColimaGroup();
+		void fp_ApplyColimaLaunchEnvironment(CProcessLaunchParams &_LaunchParams);
+		TCFuture<void> fp_EnsureColimaSystem(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_ForgetColimaShares();
+		static void fsp_PrepareColimaEnvironmentDirectories(CColimaEnvironmentDirectories const &_Directories, CStr const &_User, CStr const &_Group);
+		TCFuture<void> fp_PrepareColimaDataDirectory(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_EnsureContainerSystem(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<CAppLaunchResult> fp_LaunchAppInEnvironment(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_AbortEnvironmentLaunch(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment);
 
@@ -966,6 +1045,14 @@ namespace NMib::NCloud::NAppManager
 		CStr fp_FindEnvironmentSharingVMImage(CStr const &_Name, CEnvironmentSettings const &_Settings);
 		CStr fp_FindApplicationSharingEnvironmentStorage(CStr const &_Name, CApplicationSettings const &_Settings);
 		TCSharedPointer<CEnvironment> fp_LaunchEnvironmentRemoteStorage(CStr const &_LaunchEnvironment);
+		CStr fp_GetEnvironmentDataVolumeName(CEnvironment const &_Environment);
+		TCFuture<bool> fp_EnvironmentDataVolumeExists(TCSharedPointer<CEnvironment> _pEnvironment);
+		CStr fp_GetEnvironmentDataVolumeImagePath(CEnvironment const &_Environment);
+		CStr fp_GetEnvironmentDataVolumeMountPath(CEnvironment const &_Environment);
+		TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fp_RunColimaVMScript(CStr _Script, CStr _LogName);
+		TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fp_RunColima(TCVector<CStr> _Arguments, CStr _LogName);
+		TCFuture<void> fp_EnsureEnvironmentDataVolume(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_RemoveEnvironmentDataVolume(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_StageApplicationInEnvironment(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_RemoveApplicationEnvironmentStorage(TCSharedPointer<CApplication> _pApplication);
 
@@ -983,6 +1070,9 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<uint32> fp_CommandLine_StartEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_StopEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_RestartEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_EnvironmentBash(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_ColimaSettings(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_PullEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_CreateVMImage(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 #ifdef DPlatformFamily_macOS
 		TCFuture<void> fp_EndEnvironmentWindowSession(TCSharedPointer<CEnvironment> _pEnvironment, bool _bWasStarted);
@@ -1243,6 +1333,8 @@ namespace NMib::NCloud::NAppManager
 
 		static constexpr ch8 const *mcp_pEnvironmentDataVolumeName = "MalterlibData";
 		static constexpr ch8 const *mcp_pEnvironmentDataRootVM = "/Volumes/MalterlibData";
+		static constexpr ch8 const *mcp_pEnvironmentDataRootContainer = "/opt/Malterlib/Data";
+		static constexpr ch8 const *mcp_pEnvironmentAgentRootContainer = "/opt/Malterlib/Agent";
 		static constexpr uint32 mcp_VMAgentHostPort = 19788; /// Host virtio socket port that forwards VM guest connections to the environment listen address.
 
 #ifdef DPlatformFamily_Windows
@@ -1269,6 +1361,17 @@ namespace NMib::NCloud::NAppManager
 		bool mp_bPendingSelfUpdateInProgress = false;
 		bool mp_bEnableApplicationStatusSensors = true;
 		bool mp_bEnableEncryptionStatusSensors = true;
+		bool mp_bAppleContainerSystemReady = false;
+		bool mp_bAppleContainerSystemStarting = false;
+		TCVector<TCPromise<void>> mp_OnAppleContainerSystemReady;
+		bool mp_bColimaSystemReady = false;
+		bool mp_bColimaSystemStarting = false;
+		CStr mp_ColimaConfigFingerprint;
+		umint mp_ColimaSharesGeneration = 0; /// Invalidates shares computed by a start that was in progress when shares were forgotten.
+		TCVector<TCPromise<void>> mp_OnColimaSystemReady;
+		uint32 mp_ColimaCPUCount = 0;        /// Zero selects the Colima default.
+		uint64 mp_ColimaMemoryMB = 0;        /// Zero selects the Colima default.
+		uint64 mp_ColimaDiskGB = 0;          /// Zero keeps the Colima profile's disk size.
 
 		bool mp_bVMWindow = false; /// Host the VM in a window at startup if a graphical session is available.
 
@@ -1299,6 +1402,7 @@ namespace NMib::NCloud::NAppManager
 		CActorSubscription mp_EnvironmentHostRegistration;
 		bool mp_bEnvironmentAgent = false;
 		bool mp_bStoppingApp = false;                                       /// In-progress starts must abandon long retries because shutdown waits for them.
+		bool mp_bEnvironmentContainer = false;                              /// Agent side: the environment is a container
 		CStr mp_EnvironmentHostID;                                          /// The deployment settings supply the launching AppManager's host ID.
 		CStr mp_EnvironmentDataRoot;                                        /// The deployment settings supply the root of environment-managed application storage.
 		bool mp_bEnvironmentDataRootReady = false;
@@ -1368,6 +1472,8 @@ namespace NMib::NCloud::NAppManager
 	};
 
 	CStr fg_ConcatOutput(CStr const &_StdOut, CStr const &_StdErr);
+
+	bool fg_AppManager_PathsOverlap(CStr const &_Left, CStr const &_Right);
 
 #ifdef DPlatformFamily_macOS
 	CEJsonSorted fg_AppManager_BuildVMWindowConfig(NVirtualization::CVirtualMachineConfig const &_Config, CStr const &_Backend, CStr const &_Title);

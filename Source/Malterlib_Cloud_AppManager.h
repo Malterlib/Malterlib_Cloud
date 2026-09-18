@@ -71,8 +71,9 @@ namespace NMib::NCloud
 
 		enum EEnvironmentType : uint32
 		{
-			EEnvironmentType_Local /// Agent runs as a plain child process on the host (no isolation, mainly for tests)
-			, EEnvironmentType_VM  /// Agent runs as a daemon inside a virtual machine
+			EEnvironmentType_Local       /// Runs the agent as a host child process without isolation.
+			, EEnvironmentType_VM        /// Runs the agent as a daemon in the guest.
+			, EEnvironmentType_Container /// Runs the agent under the Linux container's init process.
 		};
 
 		struct CVersionIDAndPlatform : public CVersionManager::CVersionIDAndPlatform
@@ -245,11 +246,21 @@ namespace NMib::NCloud
 			NStorage::TCOptional<bool> m_AutoStart;
 			NStorage::TCOptional<NContainer::TCVector<NStr::CStr>> m_OSDependencies; /// Supplements the agent application's OS dependencies.
 
+			NStorage::TCOptional<NStr::CStr> m_ContainerRuntime; /// Empty selects the host platform's default runtime.
+			NStorage::TCOptional<NStr::CStr> m_ContainerImage;
+			NStorage::TCOptional<NStr::CStr> m_ContainerNetwork;
+			NStorage::TCOptional<NContainer::TCMap<NStr::CStr, NStr::CStr>> m_ContainerExtraMounts;
+			NStorage::TCOptional<NContainer::TCVector<NStr::CStr>> m_ContainerExtraArguments;
+			NStorage::TCOptional<bool> m_ContainerReadOnly;
+
+			NStorage::TCOptional<uint64> m_MemoryLimitMB;
+			NStorage::TCOptional<fp64> m_CPULimit;
+
 			NStorage::TCOptional<NStr::CStr> m_VMImage;
 			NStorage::TCOptional<NStr::CStr> m_VMBackend; /// Empty selects the host platform's default VM backend.
 			NStorage::TCOptional<uint32> m_VMCPUCount;
 			NStorage::TCOptional<uint64> m_VMMemoryMB;
-			NStorage::TCOptional<uint64> m_VMDataDiskGB;  /// Initial size of the VM data disk; 0 selects the default
+			NStorage::TCOptional<uint64> m_VMDataDiskGB;  /// Initial size of the VM data disk or Colima storage image. Zero selects the default.
 		};
 
 		struct CEnvironmentInfo
@@ -263,11 +274,21 @@ namespace NMib::NCloud
 			EStatusSeverity m_StatusSeverity = EStatusSeverity_None;
 			NStr::CStr m_HostID; /// Learned when the agent redeems its ticket or registers.
 
-			EEnvironmentType m_Type = EEnvironmentType_Local;
+			EEnvironmentType m_Type = EEnvironmentType_Container;
 			NStr::CStr m_AgentApplication;
 			NStr::CStr m_ParentApplication;
 			bool m_bAutoStart = true;
 			NContainer::TCVector<NStr::CStr> m_OSDependencies;
+
+			NStr::CStr m_ContainerRuntime;
+			NStr::CStr m_ContainerImage;
+			NStr::CStr m_ContainerNetwork;
+			NContainer::TCMap<NStr::CStr, NStr::CStr> m_ContainerExtraMounts;
+			NContainer::TCVector<NStr::CStr> m_ContainerExtraArguments;
+			bool m_bContainerReadOnly = false;
+
+			uint64 m_MemoryLimitMB = 0;
+			fp64 m_CPULimit = 0.0;
 
 			NStr::CStr m_VMImage;
 			NStr::CStr m_VMBackend;
@@ -453,6 +474,7 @@ namespace NMib::NCloud
 		virtual NConcurrency::TCFuture<void> f_EnvironmentRemove(NStr::CStr _Name) = 0;
 		virtual NConcurrency::TCFuture<void> f_EnvironmentChangeSettings(NStr::CStr _Name, CEnvironmentSettings _Settings) = 0;
 		virtual NConcurrency::TCFuture<void> f_EnvironmentStart(NStr::CStr _Name) = 0;
+		virtual NConcurrency::TCFuture<void> f_EnvironmentPull(NStr::CStr _Name) = 0;
 		virtual NConcurrency::TCFuture<void> f_EnvironmentStop(NStr::CStr _Name) = 0;
 		virtual NConcurrency::TCFuture<void> f_EnvironmentRestart(NStr::CStr _Name) = 0;
 		virtual NConcurrency::TCFuture<NContainer::TCMap<NStr::CStr, CEnvironmentInfo>> f_GetEnvironments() = 0;

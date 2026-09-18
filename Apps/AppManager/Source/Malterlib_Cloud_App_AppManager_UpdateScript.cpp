@@ -304,6 +304,7 @@ namespace NMib::NCloud::NAppManager
 #ifdef DPlatformFamily_Windows
 			EnvironmentScript.m_RunAsUserPassword = _pApplication->m_Settings.m_RunAsUserPassword;
 #endif
+			EnvironmentScript.m_bRunAsUserHasShell = _pApplication->m_Settings.m_bRunAsUserHasShell;
 
 			// Recheck the agent before handing over the script because it can disconnect while this call waits.
 			if (!pEnvironment->m_AgentInterface)
