@@ -19,15 +19,41 @@ namespace NMib::NCloud
 
 	bool fg_AppManager_IsValidVMProvisionUsername(NStr::CStr const &_Username);
 
-	/// Where the agent of a VM environment reaches the environment listen of the host
+	struct CAppManagerContainerLaunch
+	{
+		NStr::CStr m_ContainerName;
+		NStr::CStr m_Image;
+		NStr::CStr m_Network;
+		uint64 m_MemoryLimitMB = 0;
+		fp64 m_CPULimit = 0.0;
+		bool m_bReadOnly = false;                                   /// A read-only root still has a writable /tmp tmpfs.
+		NContainer::TCMap<NStr::CStr, NStr::CStr> m_Mounts;         /// Maps host paths or runtime volume names to container paths.
+		NContainer::TCMap<NStr::CStr, NStr::CStr> m_ReadOnlyMounts; /// Maps host paths to read-only container paths.
+		bool m_bAppleContainer = false;                             /// Selects the Apple runtime's read-only bind-mount syntax.
+		NContainer::TCVector<NStr::CStr> m_ExtraArguments;
+		NContainer::TCMap<NStr::CStr, NStr::CStr> m_AddHosts;       /// Maps host names to addresses, including runtime aliases such as host-gateway.
+		NContainer::TCVector<NStr::CStr> m_PassEnvironment;         /// NAME forwards a client environment variable. NAME=value sets it explicitly.
+		NStr::CStr m_WorkingDirectory;
+		NStr::CStr m_Executable;                                    /// Path in the container's filesystem.
+		NContainer::TCVector<NStr::CStr> m_Parameters;
+	};
+
+	NContainer::TCVector<NStr::CStr> fg_AppManager_BuildContainerRunArguments(CAppManagerContainerLaunch const &_Launch);
+	bool fg_AppManager_ContainerErrorReportsMissing(NStr::CStr const &_RuntimeExecutable, NStr::CStr const &_ErrorOutput);
+	bool fg_AppManager_ContainerVolumeErrorReportsMissing(NStr::CStr const &_RuntimeExecutable, NStr::CStr const &_ErrorOutput);
+
+	/// Host environment listen path as seen by a Docker or VM agent.
 	struct CAppManagerEnvironmentSocketDirectory
 	{
 		NStr::CStr m_SharedDirectory; /// Directory containing the per-environment directories. Empty for the temporary directory fallback.
-		NStr::CStr m_SocketDirectory;
+		NStr::CStr m_EnvironmentDirectory;
+		NStr::CStr m_SocketDirectory; /// A container can mount a dedicated subdirectory. Other users of the socket use the environment directory.
 		NStr::CStr m_SocketPath;
 	};
 
-	auto fg_AppManager_EnvironmentSocketDirectory(NStr::CStr const &_RootDirectory, NStr::CStr const &_EnvironmentName, bool _bRunningAsRoot) -> CAppManagerEnvironmentSocketDirectory;
+	auto fg_AppManager_EnvironmentSocketDirectory(NStr::CStr const &_RootDirectory, NStr::CStr const &_EnvironmentName, bool _bContainer, bool _bRunningAsRoot)
+		-> CAppManagerEnvironmentSocketDirectory
+	;
 	void fg_AppManager_PrepareEnvironmentSocketDirectory(CAppManagerEnvironmentSocketDirectory const &_Directory);
 
 	struct CAppManagerOSIdentity

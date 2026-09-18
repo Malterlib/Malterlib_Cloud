@@ -835,7 +835,7 @@ namespace NMib::NCloud::NAppManager
 			else
 				_pEnvironment->m_LaunchID = fg_RandomID();
 
-			// The guest agent starts as a daemon without the standard stream handshake local agents use, so it connects with a ticket
+			// A VM agent starts as a daemon and has no standard-stream handshake, so it authenticates with a ticket.
 			_pEnvironment->m_AgentTicketSubscription.f_Clear();
 			{
 				auto Ticket = co_await mp_State.m_TrustManager

@@ -269,6 +269,11 @@ namespace NMib::NCloud::NAppManager
 						pApplication->m_bLaunched = false;
 						pApplication->m_bStopped = true;
 
+						// The stop that closes encryption also stops its environments. Waiting for that stop from one of those applications
+						// would deadlock.
+						if (pApplication->m_bPendingStop && pApplication->m_bClosingEncryption)
+							co_return 0;
+
 						while (pApplication->m_bPendingStop)
 							co_await pApplication->m_OnStops.f_Insert().f_Future();
 
