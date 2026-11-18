@@ -408,54 +408,85 @@ namespace NMib::NCloud::NAppManager
 	}
 
 	// Returns the low port executables whose capabilities couldn't be set, with their digests, for a launch to grant once it has installed the OS
-	// dependencies
+	// dependencies. _FilesVersionInfo is the version info of the files in _ApplicationDir, which names the low port executables. _bReassignFiles
+	// gives the regular files of _Files the account of _Settings, for files that an install or update brings, a changed account or a forced update
+	// of the permissions; otherwise the files keep the owners an administrator can have given them
 	auto CAppManagerActor::fsp_UpdateApplicationFilePermissions
 		(
 			CStr const &_ApplicationDir
 			, TCSharedPointer<CApplication> const &_pApplication
 			, CApplicationSettings const &_Settings
+			, CVersionManager::CVersionInformation const &_FilesVersionInfo
 			, TCVector<CStr> const &_Files
 			, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 			, TCFunction<void (CStr const &_Info)> const &_fLogInfo
+			, bool _bReassignFiles
 		)
 		-> TCMap<CStr, CStr>
 	{
 		TCMap<CStr, CStr> LowPortExecutablesToGrant;
 
-		auto User = _pUniqueUserGroup->f_GetUser(_Settings.m_RunAsUser);
-		auto Group = _pUniqueUserGroup->f_GetGroup(_Settings.m_RunAsGroup);
-		auto fSetOwners = [&](CStr &&_Directory)
-			{
-				while (_Directory.f_GetLen() >= _ApplicationDir.f_GetLen())
-				{
-					if (!User.f_IsEmpty())
-						CFile::fs_SetOwner(_Directory, User);
-					if (!Group.f_IsEmpty())
-						CFile::fs_SetGroup(_Directory, Group);
-					_Directory = CFile::fs_GetPath(_Directory);
-				}
-			}
-		;
-		for (auto &File : _Files)
+#ifdef DPlatformFamily_Windows
+		// Windows leaves ownership unchanged. All reparse points count as links there, including file-provider placeholders that do not redirect
+		// the path.
+		CFile::fs_CreateDirectory(_ApplicationDir + "/.home");
+		CFile::fs_CreateDirectory(_ApplicationDir + "/.tmp");
+#else
+		CStr LinkDirectory = _Settings.m_ParentApplication.f_IsEmpty() ? _ApplicationDir : CFile::fs_GetPath(_ApplicationDir);
+
+		// Replace links at application home and temporary directories. If a parent account linked the child application's directory, only create
+		// missing directories there.
+		bool bLinkedChild = LinkDirectory != _ApplicationDir && CFile::fs_FileExists(_ApplicationDir, EFileAttrib_Link);
+		for (auto pDirectory : {".home", ".tmp"})
 		{
-			CStr SourcePath = fg_Format("{}/{}", _ApplicationDir, File);
-			if (CFile::fs_FileExists(SourcePath, EFileAttrib_File | EFileAttrib_Link))
-				fSetOwners(CFile::fs_GetPath(SourcePath));
+			if (bLinkedChild)
+				CFile::fs_CreateDirectory(_ApplicationDir / pDirectory);
+			else
+				fg_AppManager_CreateApplicationDirectory(_ApplicationDir, pDirectory);
 		}
 
+		CStr User = _pUniqueUserGroup->f_GetUser(_Settings.m_RunAsUser);
+		CStr Group = _pUniqueUserGroup->f_GetGroup(_Settings.m_RunAsGroup);
+
+		TCSet<CStr> Directories;
+		Directories[".home"];
+		Directories[".tmp"];
+		for (auto &File : _Files)
+		{
+			// Give new empty package directories and retained files the new account as needed. Unpacking can create directories as root and
+			// retained files can still belong to the old account.
+			if (CFile::fs_FileExists(_ApplicationDir / File, EFileAttrib_Link))
+				Directories[CFile::fs_GetPath(File)];
+			else if (CFile::fs_FileExists(_ApplicationDir / File, EFileAttrib_File))
+			{
+				Directories[CFile::fs_GetPath(File)];
+				if (_bReassignFiles && fg_AppManager_ApplicationFileNeedsOwners(_ApplicationDir / File, User, Group))
+					Directories[File];
+			}
+			else if (CFile::fs_FileExists(_ApplicationDir / File, EFileAttrib_Directory))
+				Directories[File];
+		}
+
+		fg_AppManager_SetApplicationDirectoryOwners(LinkDirectory, _ApplicationDir, Directories, User, Group);
+#endif
+
 #ifdef DPlatformFamily_Linux
-		if (auto pLowPortExetutables = _pApplication->m_LastTriedInstalledVersionInfo.m_ExtraInfo.f_GetMember("LowPortExecutables", EJsonType_Array))
+		if (auto pLowPortExetutables = _FilesVersionInfo.m_ExtraInfo.f_GetMember("LowPortExecutables", EJsonType_Array))
 		{
 			for (auto &Executable : pLowPortExetutables->f_Array())
 			{
 				if (!Executable.f_IsString())
 					continue;
 
+				// Look up the executable path inside the protected operation because filesystem lookup can fail as setcap can.
 				CStr ExecutablePath = _ApplicationDir / Executable.f_String();
 				try
 				{
-					if (CFile::fs_FileExists(ExecutablePath))
-						CProcessLaunch::fs_LaunchTool("setcap", {"cap_net_bind_service=ep", ExecutablePath});
+					ExecutablePath = fg_AppManager_LowPortExecutablePath(_ApplicationDir, Executable.f_String());
+					if (ExecutablePath.f_IsEmpty())
+						continue;
+
+					CProcessLaunch::fs_LaunchTool("setcap", {"cap_net_bind_service=ep", ExecutablePath});
 					_fLogInfo("Setup low port executable support: setcap cap_net_bind_service=ep {}"_f << ExecutablePath);
 				}
 				catch (CException const &_Exception)
@@ -477,11 +508,6 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 #endif
-
-		CFile::fs_CreateDirectory(_ApplicationDir + "/.home");
-		CFile::fs_CreateDirectory(_ApplicationDir + "/.tmp");
-		fSetOwners(_ApplicationDir + "/.home");
-		fSetOwners(_ApplicationDir + "/.tmp");
 
 		CFile::fs_SetAttributes(_ApplicationDir, gc_RootAttributes);
 
@@ -712,8 +738,8 @@ namespace NMib::NCloud
 	// the executable nor a parent below _Directory is linked, and its digest matches _InstalledDigest. Otherwise returns an empty path.
 	NStr::CStr fg_AppManager_InstalledLowPortExecutablePath(NStr::CStr const &_Directory, NStr::CStr const &_Executable, NStr::CStr const &_InstalledDigest)
 	{
-		NStr::CStr Path = _Directory / _Executable;
-		if (!NFile::CFile::fs_FileExists(Path, NFile::EFileAttrib_File))
+		NStr::CStr Path = fg_AppManager_LowPortExecutablePath(_Directory, _Executable);
+		if (Path.f_IsEmpty())
 			return {};
 
 		// A FIFO read would block without a writer.

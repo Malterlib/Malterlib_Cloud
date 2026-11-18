@@ -332,8 +332,8 @@ namespace NMib::NCloud::NAppManager
 			if (!NewSettings.f_Validate(Error))
 				co_return DMibErrorInstance(fg_Format("Updating settings resulted in invalid settings: {}", Error));
 
-			// A configuration check, not a boundary: application accounts are trusted like the application's package, and a Local environment
-			// runs on the host. A Local environment added while the update runs is therefore not checked again before the files change owner
+			// Validate configured accounts here. Ownership changes can proceed without rechecking a Local environment added during the update.
+			// Its next agent start rejects conflicting account settings.
 			if (CStr AccountError = fp_CheckLocalEnvironmentApplicationAccount(Application.m_Name, NewSettings); !AccountError.f_IsEmpty())
 				co_return DMibErrorInstance(fg_Format("Updating settings resulted in invalid settings: {}", AccountError));
 
@@ -771,11 +771,12 @@ namespace NMib::NCloud::NAppManager
 						, Files = State.m_Files
 						, pApplication = State.m_pApplication
 						, Settings = State.m_pNewSettings ? *State.m_pNewSettings : State.m_pApplication->m_Settings
+						, VersionInfo = State.m_pApplication->m_LastTriedInstalledVersionInfo
 						, pUniqueUserGroup = mp_pUniqueUserGroup
 						, fOnInfo = State.m_fOnInfo
 					]
 					{
-						return fsp_UpdateApplicationFilePermissions(OutputDirectory, pApplication, Settings, Files, pUniqueUserGroup, fOnInfo);
+						return fsp_UpdateApplicationFilePermissions(OutputDirectory, pApplication, Settings, VersionInfo, Files, pUniqueUserGroup, fOnInfo, true);
 					}
 				)
 			;
