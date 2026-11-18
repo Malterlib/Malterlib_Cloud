@@ -203,6 +203,11 @@ namespace NMib::NCloud::NAppManager
 	{
 		auto &Application = *_pState->m_pApplication;
 
+		// Snapshot the installed version before notifying subscribers. A manual update can replace it while notification is suspended, in which
+		// case this completion must leave the replacement's state alone.
+		auto InstalledVersion = Application.m_LastInstalledVersion;
+		auto InstalledVersionInfo = Application.m_LastInstalledVersionInfo;
+
 		CAppManagerInterface::CUpdateNotification Notification;
 		Notification.m_Application = Application.m_Name;
 		Notification.m_Message = _Message;
@@ -287,12 +292,29 @@ namespace NMib::NCloud::NAppManager
 		Notification.m_bCoordinateWait = false;
 		co_await fp_SendUpdateNotifications(Notification);
 
+		if (_Stage == EUpdateStage::EUpdateStage_Finished && (Application.m_LastInstalledVersion != InstalledVersion || Application.m_LastInstalledVersionInfo != InstalledVersionInfo))
+		{
+			DMibLogWithCategory
+				(
+					Malterlib/Cloud/AppManager
+					, Info
+					, "Not recording version {} of application '{}' as finished, since another update replaced it"
+					, InstalledVersion
+					, Application.m_Name
+				)
+			;
+
+			co_return {};
+		}
+
 		if (_Stage != Application.m_UpdateStage)
 		{
 			if (_Stage == EUpdateStage::EUpdateStage_Finished)
 			{
 				Application.m_LastInstalledVersionFinished = Application.m_LastInstalledVersion;
 				Application.m_LastInstalledVersionInfoFinished = Application.m_LastInstalledVersionInfo;
+				Application.m_LastMigratedVersion = Application.m_LastInstalledVersion;
+				Application.m_LastMigratedVersionInfo = Application.m_LastInstalledVersionInfo;
 				bUpdatedAppInfo = true;
 
 				fp_SendAppChange_AddedOrChanged(*_pState->m_pApplication);
@@ -300,6 +322,7 @@ namespace NMib::NCloud::NAppManager
 			else if (_Stage == EUpdateStage::EUpdateStage_Failed)
 			{
 				bUpdatedAppInfo = true;
+				_pState->m_bFailureRecorded = true;
 				if (Application.m_LastFailedInstalledVersionFailureStage != Application.m_UpdateStage)
 					Application.m_LastFailedInstalledVersionFailureStage = Application.m_UpdateStage;
 				if (Application.m_UpdateStage > EUpdateStage::EUpdateStage_DownloadVersion)

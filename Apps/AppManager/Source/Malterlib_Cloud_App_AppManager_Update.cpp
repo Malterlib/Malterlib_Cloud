@@ -283,8 +283,10 @@ namespace NMib::NCloud::NAppManager
 		pState->m_pRemoteStorageEnvironment = fp_ApplicationRemoteStorageEnvironment(*pApplication);
 		pState->m_fOnInfo = fg_Move(_fOnInfo);
 		pState->m_UniqueUpdateID = fg_RandomID();
-		pState->m_LastInstalledVersion = pApplication->m_LastInstalledVersion;
-		pState->m_LastInstalledVersionInfo = pApplication->m_LastInstalledVersionInfo;
+		// Scripts use m_LastMigratedVersion as the previous version so a retry after file replacement still migrates from the last completed
+		// migration.
+		pState->m_LastInstalledVersion = pApplication->m_LastMigratedVersion;
+		pState->m_LastInstalledVersionInfo = pApplication->m_LastMigratedVersionInfo;
 		pState->m_VersionID = VersionID;
 		pState->m_VersionTime = VersionInfo.m_Time;
 		pState->m_VersionRetrySequence = VersionInfo.m_RetrySequence;
@@ -300,11 +302,16 @@ namespace NMib::NCloud::NAppManager
 
 		mp_RunningUpdates[pState];
 
-		auto RunningUpdatesScope = g_ActorSubscription / [this, pStateWeak = pState.f_Weak()]() mutable -> TCFuture<void>
+		auto RunningUpdatesScope = g_ActorSubscription / [this, pStateWeak = pState.f_Weak(), pApplication]() mutable -> TCFuture<void>
 			{
 				mp_RunningUpdates.f_Remove(pStateWeak);
 				if (mp_RunningUpdates.f_IsEmpty() && !mp_CancelRunningUpdatesOnStopAppManagerPromise.f_IsSet())
 					mp_CancelRunningUpdatesOnStopAppManagerPromise.f_SetResult();
+
+				// Once the attempt leaves mp_RunningUpdates, its last tried version can appear in the failed-version field even without a
+				// failure event.
+				if (!pApplication->m_bDeleted)
+					fp_SendAppChange_AddedOrChanged(*pApplication);
 
 				co_return {};
 			}
