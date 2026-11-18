@@ -607,6 +607,43 @@ namespace NMib::NCloud::NAppManager
 				else
 					Application.m_LastFailedInstalledVersionFailureStage = EUpdateStage::EUpdateStage_Failed;
 
+				// When persisted state lacks the migrated version, use the installed version for a different attempt, a matching pending
+				// self-update, or a failure stage before state save or from startup through completion. Otherwise use the last finished version,
+				// including when a matching attempt has no recorded failure stage. A retry that failed before saving its files leaves the
+				// earlier attempt counted as migrated. Persisted state records only the last failure stage, so a post-update script that
+				// finishes after cancellation still counts as unfinished.
+				bool bFailureOfInstalledVersion
+					= Application.m_LastTriedInstalledVersion == Application.m_LastInstalledVersion
+					&& Application.m_LastTriedInstalledVersionInfo.m_Time == Application.m_LastInstalledVersionInfo.m_Time
+					&& Application.m_LastTriedInstalledVersionInfo.m_RetrySequence == Application.m_LastInstalledVersionInfo.m_RetrySequence
+				;
+				// The self-update's post-update script runs before the restart that completes the update.
+				bool bPendingSelfUpdateOfInstalledVersion
+					= PendingSelfUpdate.m_Name == Name
+					&& PendingSelfUpdate.m_VersionID == Application.m_LastInstalledVersion
+					&& PendingSelfUpdate.m_VersionTime == Application.m_LastInstalledVersionInfo.m_Time
+				;
+				bool bInstalledVersionMigrated
+					= !bFailureOfInstalledVersion
+					|| bPendingSelfUpdateOfInstalledVersion
+					|| Application.m_LastFailedInstalledVersionFailureStage < EUpdateStage::EUpdateStage_SaveApplicationState
+					||
+					(
+						Application.m_LastFailedInstalledVersionFailureStage >= EUpdateStage::EUpdateStage_StartNewApp
+						&& Application.m_LastFailedInstalledVersionFailureStage <= EUpdateStage::EUpdateStage_Finished
+					)
+				;
+
+				if (auto pValue = ApplicationJson.f_GetMember("LastMigratedVersion", EJsonType_Object))
+					Application.m_LastMigratedVersion = CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pValue);
+				else
+					Application.m_LastMigratedVersion = bInstalledVersionMigrated ? Application.m_LastInstalledVersion : Application.m_LastInstalledVersionFinished;
+
+				if (auto pValue = ApplicationJson.f_GetMember("LastMigratedVersionInfo", EJsonType_Object))
+					Application.m_LastMigratedVersionInfo = CVersionManager::CVersionInformation::fs_FromJson(*pValue);
+				else
+					Application.m_LastMigratedVersionInfo = bInstalledVersionMigrated ? Application.m_LastInstalledVersionInfo : Application.m_LastInstalledVersionInfoFinished;
+
 				if
 				(
 					Application.m_LastTriedInstalledVersion != Application.m_LastInstalledVersionFinished

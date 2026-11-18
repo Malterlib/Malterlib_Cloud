@@ -176,10 +176,14 @@ namespace NMib::NCloud::NAppManager
 		if (_Flags & EFindVersionFlag_ForAdd)
 			return VersionID;
 
+		// Update selection uses the installed version recorded when application state is saved after file replacement. A candidate with the same
+		// version and timestamp is rejected as already installed once the update finishes.
+		bool bCurrentFinished = _pApplication->m_LastInstalledVersionFinished == CurrentVersionID && _pApplication->m_LastInstalledVersionInfoFinished.m_Time == CurrentVersionInfo.m_Time;
+
 		if
 		(
 			VersionID.m_VersionID.m_Branch == CurrentVersionID.m_VersionID.m_Branch
-			&& (VersionID < CurrentVersionID || (VersionID == CurrentVersionID && o_VersionInfo.m_Time == CurrentVersionInfo.m_Time))
+			&& (VersionID < CurrentVersionID || (VersionID == CurrentVersionID && o_VersionInfo.m_Time == CurrentVersionInfo.m_Time && bCurrentFinished))
 		)
 		{
 			if (_RequiredTags.f_IsEmpty())

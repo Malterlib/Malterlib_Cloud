@@ -985,7 +985,16 @@ namespace NMib::NCloud::NAppManager
 								_fOnInfo(Output.f_TrimRight());
 						}
 
-						auto LowPortExecutablesToGrant = fsp_UpdateApplicationFilePermissions(Directory, pApplication, pApplication->m_Files, pUniqueUserGroup, _fOnInfo);
+						auto LowPortExecutablesToGrant = fsp_UpdateApplicationFilePermissions
+							(
+								Directory
+								, pApplication
+								, pApplication->m_Settings
+								, pApplication->m_Files
+								, pUniqueUserGroup
+								, _fOnInfo
+							)
+						;
 
 						return {fg_Move(Files), fg_Move(LowPortExecutablesToGrant)};
 					}
@@ -1018,10 +1027,12 @@ namespace NMib::NCloud::NAppManager
 		auto InProgressScope = pApplication->f_SetInProgress("Add Application");
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
-		fp_OnApplicationAdded(pApplication);
-
 		pApplication->m_LastInstalledVersionFinished = pApplication->m_LastInstalledVersion;
 		pApplication->m_LastInstalledVersionInfoFinished = pApplication->m_LastInstalledVersionInfo;
+		pApplication->m_LastMigratedVersion = pApplication->m_LastInstalledVersion;
+		pApplication->m_LastMigratedVersionInfo = pApplication->m_LastInstalledVersionInfo;
+
+		fp_OnApplicationAdded(pApplication);
 
 		// Subscriptions can omit this agent distribution's platform, and a resubscription can finish before the application is published. List
 		// its platform explicitly after publication so automatic updates see its versions.

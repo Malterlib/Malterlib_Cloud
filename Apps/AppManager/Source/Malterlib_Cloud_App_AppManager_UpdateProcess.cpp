@@ -42,24 +42,37 @@ namespace NMib::NCloud::NAppManager
 		pUpdateState->m_VersionID = _Pending.m_VersionID;
 		pUpdateState->m_VersionTime = _Pending.m_VersionTime;
 		pUpdateState->m_VersionRetrySequence = _Pending.m_VersionRetrySequence;
+		pUpdateState->m_bSetLastTried = true;
 		pUpdateState->m_fOnInfo = [Name = (*pApplication)->m_Name](CStr const &_Info)
 			{
 				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Pending self update '{}': {}", Name, _Info);
 			}
 		;
 
-		fg_Move(mp_InitialStartupResultFuture) > [this, pUpdateState, CleanupAutoUpdate](TCAsyncResult<void> &&_Result)
+		// The startup callback holds the update state until the update-event coroutine takes ownership.
+		mp_pPendingSelfUpdate = pUpdateState.f_Weak();
+
+		// Keep automatic updates blocked until the attempt to record the result returns because file replacement alone does not finish
+		// installation.
+		auto fOnRecorded = [CleanupAutoUpdate](TCAsyncResult<void> &&_Result)
+			{
+				if (!_Result)
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to record the result of the pending self update: {}", _Result.f_GetExceptionStr());
+			}
+		;
+
+		fg_Move(mp_InitialStartupResultFuture) > [this, pUpdateState, fOnRecorded](TCAsyncResult<void> &&_Result)
 			{
 				if (!_Result)
 				{
 					CStr Error = fg_Format("Pending self update failed: {}", fsp_LimitErrorLogSize(_Result.f_GetExceptionStr(), 128));
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "{}", Error);
-					fp_OnUpdateEvent(pUpdateState, EUpdateStage::EUpdateStage_Failed, Error).f_DiscardResult();
+					fp_OnUpdateEvent(pUpdateState, EUpdateStage::EUpdateStage_Failed, Error) > fg_TempCopy(fOnRecorded);
 					return;
 				}
 
 				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Pending self update finished");
-				fp_OnUpdateEvent(pUpdateState, EUpdateStage::EUpdateStage_Finished, {}).f_DiscardResult();
+				fp_OnUpdateEvent(pUpdateState, EUpdateStage::EUpdateStage_Finished, {}) > fg_TempCopy(fOnRecorded);
 			}
 		;
 	}
@@ -115,6 +128,13 @@ namespace NMib::NCloud::NAppManager
 		co_await (fp_UpdateApplication_UpdateApplicationFiles(_pState) % "Failed to update application files");
 		co_await (fp_UpdateApplication_SaveApplicationState(_pState) % "Failed to save application state");
 		co_await (fp_UpdateApplication_PostUpdate(_pState) % "Failed post update");
+
+		{
+			auto &Application = *_pState->m_pApplication;
+			Application.m_LastMigratedVersion = Application.m_LastInstalledVersion;
+			Application.m_LastMigratedVersionInfo = Application.m_LastInstalledVersionInfo;
+			co_await (fp_UpdateApplicationJson(_pState->m_pApplication) % "Failed to save application state");
+		}
 
 		auto pCanDestroy = mp_pCanDestroy;
 		if (!pCanDestroy)
@@ -750,11 +770,12 @@ namespace NMib::NCloud::NAppManager
 						OutputDirectory = State.m_pApplication->f_GetDirectory()
 						, Files = State.m_Files
 						, pApplication = State.m_pApplication
+						, Settings = State.m_pNewSettings ? *State.m_pNewSettings : State.m_pApplication->m_Settings
 						, pUniqueUserGroup = mp_pUniqueUserGroup
 						, fOnInfo = State.m_fOnInfo
 					]
 					{
-						return fsp_UpdateApplicationFilePermissions(OutputDirectory, pApplication, Files, pUniqueUserGroup, fOnInfo);
+						return fsp_UpdateApplicationFilePermissions(OutputDirectory, pApplication, Settings, Files, pUniqueUserGroup, fOnInfo);
 					}
 				)
 			;
@@ -774,15 +795,30 @@ namespace NMib::NCloud::NAppManager
 	{
 		auto &State = *_pState;
 
-		if (auto pException = State.f_CheckAbort())
-			co_return pException;
+		// The replacement files already have their new owners. Persist matching settings and version even if cancellation or notification fails.
+		// Save outside the cancellation scope so deletion during the save cannot replace the notification result.
+		TCAsyncResult<void> EventResult;
+		{
+			auto OnResume = co_await fg_OnResume
+				(
+					[&]() -> CExceptionPointer
+					{
+						if (State.m_pApplication->m_bDeleted)
+							return DMibErrorInstance("Application has been deleted, aborting");
 
-		State.m_fOnInfo("Saving application state");
+						return {};
+					}
+				)
+			;
 
-		co_await fp_OnUpdateEvent(_pState, EUpdateStage::EUpdateStage_SaveApplicationState, {});
+			State.m_fOnInfo("Saving application state");
 
-		if (auto pException = State.f_CheckAbort())
-			co_return pException;
+			// On cancellation, skip awaiting notification subscribers because shutdown is waiting for the update.
+			if (auto pException = State.f_CheckAbort())
+				EventResult.f_SetException(fg_Move(pException));
+			else
+				EventResult = co_await fp_OnUpdateEvent(_pState, EUpdateStage::EUpdateStage_SaveApplicationState, {}).f_Wrap();
+		}
 
 		bool bSettingsChange = false;
 		if (State.m_pNewSettings)
@@ -804,9 +840,16 @@ namespace NMib::NCloud::NAppManager
 		if (bSettingsChange)
 			fp_SendAppChange_AddedOrChanged(*State.m_pApplication);
 
-		State.m_pApplication->m_bPreventLaunch_Update = false;
+		// A failed save-stage notification or cancellation already set at this check keeps launch blocked across AppManager restarts, as when an
+		// update stops before replacing its files. Later cancellation can still skip the post-update script.
+		if (EventResult && !State.f_CheckAbort())
+			State.m_pApplication->m_bPreventLaunch_Update = false;
 
 		co_await fp_UpdateApplicationJson(State.m_pApplication);
+
+		if (!EventResult)
+			co_return EventResult.f_GetException();
+
 		co_return {};
 	}
 

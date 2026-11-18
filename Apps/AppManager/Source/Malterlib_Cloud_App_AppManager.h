@@ -389,6 +389,9 @@ namespace NMib::NCloud::NAppManager
 			CVersionManager::CVersionIDAndPlatform m_LastInstalledVersionFinished;
 			CVersionManager::CVersionInformation m_LastInstalledVersionInfoFinished;
 
+			CVersionManager::CVersionIDAndPlatform m_LastMigratedVersion; /// The add or most recent update to pass its post-update script supplies the previous version for the next update.
+			CVersionManager::CVersionInformation m_LastMigratedVersionInfo;
+
 			CVersionManager::CVersionIDAndPlatform m_LastTriedInstalledVersion;
 			CVersionManager::CVersionInformation m_LastTriedInstalledVersionInfo;
 			CStr m_LastTriedInstalledVersionError;
@@ -740,6 +743,7 @@ namespace NMib::NCloud::NAppManager
 			bool m_bCancelOnAppManagerStop = false;
 			bool m_bSetLastTried = false;
 			bool m_bBypassCoordination = false;
+			bool m_bFailureRecorded = false;                           /// The failure is visible in application info while the error script still runs.
 		};
 
 		struct COnAppUpdateInfoChange
@@ -887,6 +891,7 @@ namespace NMib::NCloud::NAppManager
 			(
 				CStr const &_ApplicationDir
 				, TCSharedPointer<CApplication> const &_pApplication
+				, CApplicationSettings const &_Settings
 				, TCVector<CStr> const &_Files
 				, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 				, TCFunction<void (CStr const &_Info)> const &_fLogInfo
@@ -1459,6 +1464,7 @@ namespace NMib::NCloud::NAppManager
 		uint64 mp_AppStageChangeSequence = 0;
 
 		TCSet<TCWeakPointer<CUpdateApplicationState>> mp_RunningUpdates;
+		TCWeakPointer<CUpdateApplicationState> mp_pPendingSelfUpdate; /// Non-owning reference so application info can report a self-update that startup is finishing.
 
 		TCPromise<void> mp_CancelRunningUpdatesOnStopAppManagerPromise;
 

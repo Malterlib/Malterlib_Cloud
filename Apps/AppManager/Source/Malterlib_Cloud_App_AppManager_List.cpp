@@ -27,14 +27,36 @@ namespace NMib::NCloud::NAppManager
 		OutApplication.m_Version = _Application.m_LastInstalledVersion;
 		OutApplication.m_VersionInfo = _Application.m_LastInstalledVersionInfo;
 
+		// Compare the last tried version with the last finished version because replacing files alone does not complete an update. Suppress the
+		// failed-version field while an attempt that recorded the last tried version is still running without a recorded failure. This also
+		// applies while startup finishes a self-update. Until an active attempt records the version it tries, the field can still describe an
+		// earlier attempt.
+		auto fUpdateRunning = [&](TCWeakPointer<CUpdateApplicationState> const &_pUpdateWeak)
+			{
+				auto pUpdate = _pUpdateWeak.f_Lock();
+				return pUpdate && pUpdate->m_pApplication.f_Get() == &_Application && pUpdate->m_bSetLastTried && !pUpdate->m_bFailureRecorded;
+			}
+		;
+
+		bool bUpdateRunning = fUpdateRunning(mp_pPendingSelfUpdate);
+		for (auto &pUpdateWeak : mp_RunningUpdates)
+		{
+			if (fUpdateRunning(pUpdateWeak))
+			{
+				bUpdateRunning = true;
+				break;
+			}
+		}
+
 		if
 		(
-			fp_VersionIsNewer
+			!bUpdateRunning
+			&& fp_VersionIsNewer
 			(
 				_Application.m_LastTriedInstalledVersion
 				, _Application.m_LastTriedInstalledVersionInfo
-				, OutApplication.m_Version
-				, OutApplication.m_VersionInfo
+				, _Application.m_LastInstalledVersionFinished
+				, _Application.m_LastInstalledVersionInfoFinished
 				, _Application.m_Settings.m_UpdateTags
 				, _Application.m_Settings.m_UpdateBranches
 			)
