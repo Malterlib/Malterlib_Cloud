@@ -3142,8 +3142,8 @@ namespace NMib::NCloud::NAppManager
 	// A Local agent runs with AppManager privileges. Its executable, source and state must live outside directories writable by configured
 	// application accounts, including when a child application is under such a directory. The host-platform alias can resolve to the self-update
 	// source, which cannot run as its own user.
-	// This checks the configuration, not the files: application accounts are trusted like the packages and scripts of their applications,
-	// and a Local environment isn't a boundary, so files that a former run as user still owns aren't verified
+	// This checks configured accounts at settings changes and at agent start. It does not check files still owned by an account removed from
+	// settings.
 	CStr CAppManagerActor::fp_CheckLocalEnvironmentAccounts(CEnvironmentSettings const &_Settings)
 	{
 		if (_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Local)
