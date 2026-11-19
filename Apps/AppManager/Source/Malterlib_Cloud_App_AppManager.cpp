@@ -1100,6 +1100,16 @@ namespace NMib::NCloud::NAppManager
 
 		mp_bStoppingApp = true;
 
+		// Before a host reboot, arm a timer to initiate force-stop of container and VM guests if shutdown is still in progress at expiry.
+		CActorSubscription GuestLimitTimer;
+		TCFuture<void> GuestLimitForceStop;
+		if (mp_bRebooting)
+		{
+			auto TimeoutAbortable = co_await fg_TimeoutAbortable(CAppManagerGuestDeferral::mc_LimitSeconds);
+			GuestLimitTimer = fg_Move(TimeoutAbortable.m_Subscription);
+			GuestLimitForceStop = fp_ForceStopGuestEnvironmentsAfter(fg_Move(TimeoutAbortable.m_Future));
+		}
+
 		if (mp_RebootScheduleTimerSubscrption)
 			co_await fg_Exchange(mp_RebootScheduleTimerSubscrption, nullptr)->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy reboot timer subscription");
 
@@ -1111,21 +1121,44 @@ namespace NMib::NCloud::NAppManager
 
 		co_await fp_CancelAllApplicationUpdatesOnStopAppManager();
 
-		// Stopping a container during an OS package installation breaks its packages, and closing the encryption of a parent application below stops
-		// the environments in its storage. The shutdown refuses new updates, and those of a container or VM defer it only within the guest deferral limit
+		// Initial installs cannot be cancelled like updates. Stopping their environment interrupts staging or file application.
 		while (true)
 		{
-			bool bAgentUpdates = false;
+			bool bPendingInstalls = false;
 			for (auto &pEnvironment : mp_Environments)
 			{
-				if (pEnvironment->f_AgentUpdateDefers())
+				if (pEnvironment->m_nPendingInstalls)
 				{
-					bAgentUpdates = true;
+					bPendingInstalls = true;
 					break;
 				}
 			}
 
-			if (!bAgentUpdates)
+			if (!bPendingInstalls)
+				break;
+
+			co_await fg_Timeout(1.0);
+		}
+
+		// Stopping an environment interrupts scripts, including error scripts that outlive their update, and can leave an interrupted package
+		// installation broken. Closing a parent's encrypted storage also stops its environments. During shutdown, reject new updates. This wait
+		// uses individual deferrals for container and VM package updates and its own deadline for scripts in every environment, including Local
+		// environments.
+		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+		while (true)
+		{
+			bool bGuestDeferralsEnded = CAppManagerGuestDeferral::fs_Now() >= GuestDeferralsEnd;
+			bool bAgentWork = false;
+			for (auto &pEnvironment : mp_Environments)
+			{
+				if (pEnvironment->f_AgentUpdateDefers() || (pEnvironment->m_nRunningScripts && !bGuestDeferralsEnded))
+				{
+					bAgentWork = true;
+					break;
+				}
+			}
+
+			if (!bAgentWork)
 				break;
 
 			co_await fg_Timeout(1.0);
@@ -1152,6 +1185,12 @@ namespace NMib::NCloud::NAppManager
 				fp_StopEnvironmentInternal(pEnvironment) > EnvironmentStops;
 
 			co_await fg_AllDone(EnvironmentStops).f_Wrap() > LogError.f_Warning("Failed to stop environments");
+		}
+
+		if (GuestLimitTimer)
+		{
+			co_await GuestLimitTimer->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy the guest deferral limit timer");
+			co_await fg_Move(GuestLimitForceStop).f_Wrap() > LogError.f_Warning("Failed to force-stop environments");
 		}
 
 		{
