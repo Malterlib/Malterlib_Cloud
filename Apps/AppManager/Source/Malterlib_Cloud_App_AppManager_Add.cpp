@@ -1110,31 +1110,53 @@ namespace NMib::NCloud::NAppManager
 	// Directory read errors fail the future.
 	auto CAppManagerActor::fp_ReadPackageVersionInfo(CStr _Package, TCFunction<void (CStr const &_Info)> _fOnInfo) -> TCFuture<TCOptional<CPackageVersionInfo>>
 	{
+		// Use the file type so metadata lookup agrees with unpacking, including when a directory has an archive suffix.
+		bool bArchive = false;
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
 
-			_Package = co_await
+			auto [Package, bPackageIsArchive] = co_await
 				(
-					g_Dispatch(BlockingActorCheckout) / [_Package]() -> CStr
+					g_Dispatch(BlockingActorCheckout) / [_Package]()
 					{
 						if (!CFile::fs_FileExists(_Package, EFileAttrib_Directory))
-							return _Package;
+							return fg_Tuple(_Package, CFile::fs_FileExists(_Package, EFileAttrib_File));
 
 						auto Files = CFile::fs_FindFiles(_Package / "*");
 						if (Files.f_GetLen() == 1 && (Files[0].f_EndsWith(".tar.gz") || Files[0].f_EndsWith(".tar.zst") || Files[0].f_EndsWith(".tar")))
-							return Files[0];
+							return fg_Tuple(Files[0], CFile::fs_FileExists(Files[0], EFileAttrib_File));
 
-						return _Package;
+						return fg_Tuple(_Package, false);
 					}
 				)
 			;
+
+			_Package = fg_Move(Package);
+			bArchive = bPackageIsArchive;
 		}
 
 		CStr VersionInfoContents;
 		CTime VersionTime;
 
-		if (_Package.f_EndsWith(".tar.gz") || _Package.f_EndsWith(".tar.zst") || _Package.f_EndsWith(".tar"))
+		if (bArchive)
 		{
+			TCActor<CProcessLaunchActor> LaunchListActor(fg_Construct());
+			auto AutoDestroyLaunchList = co_await fg_AsyncDestroy(LaunchListActor);
+
+			CProcessLaunchActor::CSimpleLaunch LaunchList
+				{
+					mp_State.m_RootDirectory / "bin/bsdtar"
+					,
+					{
+						"-tvvf"
+						, _Package
+					}
+					, CFile::fs_GetPath(_Package)
+					, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
+				}
+			;
+
+			// Use the first match so lookup agrees with version uploads.
 			TCActor<CProcessLaunchActor> LaunchActor(fg_Construct());
 			auto AutoDestroyLaunch = co_await fg_AsyncDestroy(LaunchActor);
 
@@ -1146,22 +1168,6 @@ namespace NMib::NCloud::NAppManager
 						"-xqOf"
 						, _Package
 						, "*VersionInfo.json"
-					}
-					, CFile::fs_GetPath(_Package)
-					, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
-				}
-			;
-
-			TCActor<CProcessLaunchActor> LaunchListActor(fg_Construct());
-			auto AutoDestroyLaunchList = co_await fg_AsyncDestroy(LaunchListActor);
-
-			CProcessLaunchActor::CSimpleLaunch LaunchList
-				{
-					mp_State.m_RootDirectory / "bin/bsdtar"
-					,
-					{
-						"-tvvf"
-						, _Package
 					}
 					, CFile::fs_GetPath(_Package)
 					, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
@@ -1218,10 +1224,14 @@ namespace NMib::NCloud::NAppManager
 						Newest = FileTime;
 				}
 
+				// Use the newest member time so metadata lookup agrees with upload.
 				VersionTime = CTimeConvert::fs_FromUnixMilliseconds(CTimeConvert(Newest).f_UnixMilliseconds());
 			}
 
+			// Accept the UTF-8 byte order mark emitted by fs_WriteStringToFile.
 			VersionInfoContents = LaunchResult->f_GetStdOut();
+			if (VersionInfoContents.f_StartsWith("\xEF\xBB\xBF"))
+				VersionInfoContents = VersionInfoContents.f_Extract(3);
 		}
 		else
 		{
