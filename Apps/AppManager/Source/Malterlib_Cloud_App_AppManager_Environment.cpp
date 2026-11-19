@@ -372,6 +372,25 @@ namespace NMib::NCloud::NAppManager
 		return m_AgentUpdateDeferral.f_Defers(CAppManagerGuestDeferral::fs_Now());
 	}
 
+	// Guests can leave configuration requests unanswered and trigger more requests by registering again. Bound their effect on environment stops
+	// with CAppManagerGuestDeferral.
+	bool CAppManagerActor::CEnvironment::f_AgentConfigurationDefers() const
+	{
+		if (!m_nPendingAgentConfigurations)
+			return false;
+
+		if (m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Local)
+			return true;
+
+		return m_AgentConfigurationDeferral.f_Defers(CAppManagerGuestDeferral::fs_Now());
+	}
+
+	// Once a stop finishes waiting for file applies, refuse new ones because the stop would interrupt them.
+	bool CAppManagerActor::CEnvironment::f_RefusesFileApplies() const
+	{
+		return m_bStopping || m_bStartAbortRequested || m_nUpdateAdmissionClosed;
+	}
+
 	// An empty update description ends its deferral.
 	void CAppManagerActor::CEnvironment::f_SetAgentUpdateInProgress(CStr &&_Description)
 	{
@@ -2426,49 +2445,64 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	TCFuture<void> CAppManagerActor::fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment)
+	// _GuestDeferralsEnd uses the monotonic clock of CAppManagerGuestDeferral::fs_Now so callers can share a deadline across waits. In container
+	// and VM environments, count work waiting only for the guest until the earlier of that deadline and the limit measured from this wait's
+	// start. The cutoff applies even to work that starts during this wait, including standalone scripts, and leaves the underlying deferrals
+	// intact. Active file applies retain their own timeouts.
+	TCFuture<void> CAppManagerActor::fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd)
 	{
 		auto CheckDestroy = co_await f_CheckDestroyedOnResume();
 
+		fp64 WaitStart = CAppManagerGuestDeferral::fs_Now();
+		fp64 GuestDeferralsEnd = fg_Min(_GuestDeferralsEnd, WaitStart + CAppManagerGuestDeferral::mc_LimitSeconds);
+		bool bGuest = _pEnvironment->m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Local;
+
 		// An interrupted application update can leave incomplete files.
-		CStopwatch Stopwatch{true};
 		while (true)
 		{
 			if (_pEnvironment->m_bDeleted)
 				co_return {};
 
+			fp64 Now = CAppManagerGuestDeferral::fs_Now();
+			bool bGuestDeferralsEnded = bGuest && Now >= GuestDeferralsEnd;
+
 			bool bInProgress = false;
 			for (auto &pApplication : mp_Applications)
 			{
-				if (pApplication->m_Settings.m_LaunchEnvironment != _pEnvironment->m_Name)
+				if (pApplication->m_Settings.m_LaunchEnvironment != _pEnvironment->m_Name || !pApplication->f_IsInProgress())
 					continue;
 
-				if (pApplication->f_IsInProgress())
+				if (!bGuest || !pApplication->f_InProgressWaitsOnlyForGuest() || !bGuestDeferralsEnded)
 				{
 					bInProgress = true;
 					break;
 				}
 			}
 
-			// The agent configuration installs the OS dependencies of the environment
-			if (_pEnvironment->m_nPendingAgentConfigurations)
+			if (_pEnvironment->m_nPendingInstalls > _pEnvironment->m_nPendingInstallGuestWaits || (_pEnvironment->m_nPendingInstalls && !bGuestDeferralsEnded))
 				bInProgress = true;
 
-			if (_pEnvironment->m_nPendingInstalls)
+			// Configuration can install OS packages. Stopping a container during installation can leave its packages broken.
+			if (_pEnvironment->f_AgentConfigurationDefers() && !bGuestDeferralsEnded)
 				bInProgress = true;
 
-			// Stopping a container in the middle of an OS package installation leaves the packages broken
-			if (_pEnvironment->f_AgentUpdateDefers())
+			if (_pEnvironment->f_AgentUpdateDefers() && !bGuestDeferralsEnded)
 				bInProgress = true;
 
 			// An error script can keep running after its application operation ends.
-			if (_pEnvironment->m_nRunningScripts)
+			if (_pEnvironment->m_nRunningScripts && !bGuestDeferralsEnded)
+				bInProgress = true;
+
+			// A file apply interrupted by a stop leaves incomplete files. Host-initiated applies are bounded by their own timeout and can
+			// outlast the guest deferral deadline.
+			bool bFileApplies = _pEnvironment->m_nFileApplies != 0;
+			if (bFileApplies)
 				bInProgress = true;
 
 			if (!bInProgress)
 				co_return {};
 
-			if (Stopwatch.f_GetTime() > 1_hours)
+			if (Now - WaitStart > 1_hours && !bFileApplies)
 				co_return DMibErrorInstance("Operations kept the applications of environment '{}' busy for an hour"_f << _pEnvironment->m_Name);
 
 			co_await fg_Timeout(10.0);
@@ -2484,7 +2518,7 @@ namespace NMib::NCloud::NAppManager
 			if (pApplication->m_Settings.m_LaunchEnvironment != _Environment.m_Name)
 				continue;
 
-			if (fg_IsSet(pApplication->m_PreventRebootSensorFlags, CDistributedAppSensorReporter::ESensorInfoFlag::mc_AllPreventRebootFlags))
+			if (fp_ApplicationPreventsReboot(*pApplication, CAppManagerGuestDeferral::fs_Now()))
 				return pApplication->m_Name;
 		}
 
@@ -2519,14 +2553,21 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		// An application can prevent the restart while the operations of the others finish, so both are checked together
+		CStopwatch Stopwatch{true};
+
+		// An application can request reboot prevention while the other operations finish, so check both together. Container and VM agent
+		// activity and application requests share one guest deferral deadline. At expiry, continue the restart checks without those deferrals.
+		bool bGuest = _pEnvironment->m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Local;
+		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
 		auto fRestartPrevented = [&]
 			{
+				if (bGuest && CAppManagerGuestDeferral::fs_Now() >= GuestDeferralsEnd)
+					return false;
+
 				return !fp_FindApplicationPreventingEnvironmentRestart(*_pEnvironment).f_IsEmpty();
 			}
 		;
 
-		CStopwatch Stopwatch{true};
 		while (true)
 		{
 			if (fSuperseded())
@@ -2534,7 +2575,7 @@ namespace NMib::NCloud::NAppManager
 
 			if (!fRestartPrevented())
 			{
-				co_await (fp_WaitForEnvironmentIdle(_pEnvironment) % CStr("Aborted the restart of environment '{}'"_f << _pEnvironment->m_Name));
+				co_await (fp_WaitForEnvironmentIdle(_pEnvironment, GuestDeferralsEnd) % CStr("Aborted the restart of environment '{}'"_f << _pEnvironment->m_Name));
 
 				if (fSuperseded())
 					co_return {};
@@ -2543,7 +2584,7 @@ namespace NMib::NCloud::NAppManager
 					break;
 			}
 
-			if (Stopwatch.f_GetTime() > 1_hours)
+			if (!bGuest && Stopwatch.f_GetTime() > 1_hours)
 				co_return DMibErrorInstance("Aborted the restart of environment '{}': its applications prevented the restart for an hour"_f << _pEnvironment->m_Name);
 
 			co_await fg_Timeout(10.0);
@@ -2565,7 +2606,7 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		{
-			// The stop suspends before it starts, and an update admitted meanwhile would be cut off
+			// Close update admission before suspending. The guest deadline applies to the idle wait. Stop calls have their own timeouts.
 			++_pEnvironment->m_nUpdateAdmissionClosed;
 			auto ReopenUpdateAdmission = g_OnScopeExit / [_pEnvironment]
 				{
@@ -3533,6 +3574,13 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
+		++_pApplication->m_nGuestWaits;
+		auto EndGuestWait = g_OnScopeExit / [_pApplication]
+			{
+				--_pApplication->m_nGuestWaits;
+			}
+		;
+
 		auto StartResult = co_await fp_EnsureEnvironmentStarted(pEnvironment, EEnvironmentStart::mc_EvenIfStoppedManually).f_Wrap();
 
 		TCAsyncResult<void> Result;
@@ -3568,12 +3616,9 @@ namespace NMib::NCloud::NAppManager
 		if (fLastRemovalInStoppedEnvironment())
 		{
 			// The agent may still be installing packages from its startup configuration.
-			if (pEnvironment->m_nPendingAgentConfigurations)
-			{
-				co_await pEnvironment->m_OnAgentConfigured.f_Insert().f_Future().f_Wrap()
-					> fg_LogError("Malterlib/Cloud/AppManager", "The environment agent configuration failed before the stop after removing the application storage")
-				;
-			}
+			co_await fp_WaitForPendingAgentConfigurations(pEnvironment).f_Wrap()
+				> fg_LogError("Malterlib/Cloud/AppManager", "The environment agent configuration failed before the stop after removing the application storage")
+			;
 
 			// Check whether this is still the last removal because another can start while configuration is suspended.
 			if (fLastRemovalInStoppedEnvironment())
@@ -4723,6 +4768,9 @@ namespace NMib::NCloud::NAppManager
 		TCSharedPointer<CEnvironment> pEnvironment = *pFindEnvironment;
 
 		// Configuration can take time to install packages, but unanswered guest calls must not indefinitely block launches or stops.
+		pEnvironment->m_LastAgentConfigurationStart = CAppManagerGuestDeferral::fs_Now();
+		if (!pEnvironment->m_nPendingAgentConfigurations)
+			pEnvironment->m_AgentConfigurationDeferral.f_Update(true, pEnvironment->m_LastAgentConfigurationStart);
 		++pEnvironment->m_nPendingAgentConfigurations;
 		umint Sequence = ++pEnvironment->m_AgentConfigurationSequence;
 		pEnvironment->m_AgentInterface.f_CallActor(&CAppManagerEnvironmentInterface::f_ConfigureAgent)
@@ -4742,6 +4790,8 @@ namespace NMib::NCloud::NAppManager
 				if (--pEnvironment->m_nPendingAgentConfigurations)
 					return;
 
+				pEnvironment->m_AgentConfigurationDeferral.f_Update(false, CAppManagerGuestDeferral::fs_Now());
+
 				auto OnConfigured = fg_Move(pEnvironment->m_OnAgentConfigured);
 				for (auto &Promise : OnConfigured)
 				{
@@ -4760,15 +4810,41 @@ namespace NMib::NCloud::NAppManager
 		if (!_pEnvironment->m_AgentConfigurationError.f_IsEmpty() && !_pEnvironment->m_nPendingAgentConfigurations)
 			fp_SendEnvironmentAgentConfig(*_pEnvironment);
 
-		if (_pEnvironment->m_nPendingAgentConfigurations)
+		co_await fp_WaitForPendingAgentConfigurations(_pEnvironment);
+
+		co_return {};
+	}
+
+	// For container and VM guests, wait for replies at most until the later of the current deferral deadline and the deferral limit after the
+	// newest request was sent.
+	TCFuture<void> CAppManagerActor::fp_WaitForPendingAgentConfigurations(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		if (!_pEnvironment->m_nPendingAgentConfigurations)
+			co_return {};
+
+		if (_pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Local)
+		{
 			co_await _pEnvironment->m_OnAgentConfigured.f_Insert().f_Future();
+			co_return {};
+		}
+
+		// Closely spaced configurations continue the same deferral.
+		CStr TimeoutError = "The agent of environment '{}' did not finish its configuration within the limit of guest deferrals"_f << _pEnvironment->m_Name;
+		fp64 End = fg_Max(_pEnvironment->m_AgentConfigurationDeferral.f_End(), _pEnvironment->m_LastAgentConfigurationStart + CAppManagerGuestDeferral::mc_LimitSeconds);
+		fp64 Remaining = End - CAppManagerGuestDeferral::fs_Now();
+
+		// f_Timeout has millisecond resolution.
+		if (Remaining < 0.001)
+			co_return DMibErrorInstance(TimeoutError);
+
+		co_await _pEnvironment->m_OnAgentConfigured.f_Insert().f_Future().f_Timeout(Remaining, TimeoutError);
 
 		co_return {};
 	}
 
 	TCFuture<void> CAppManagerActor::fp_OnEnvironmentAgentConnected(TCSharedPointer<CEnvironment> _pEnvironment, TCDistributedActorInterface<CAppManagerEnvironmentInterface> _Interface)
 	{
-		if (_pEnvironment->m_bDeleted || _pEnvironment->m_bStopping)
+		if (_pEnvironment->m_bDeleted || _pEnvironment->m_bStopping || _pEnvironment->m_bForceStopped)
 			co_return {};
 
 		_pEnvironment->m_AgentInterface = fg_Move(_Interface);
@@ -5114,6 +5190,119 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+	// Force-stops container and VM environments when _Timeout expires unless shutdown for a host reboot cancels the timer first.
+	TCFuture<void> CAppManagerActor::fp_ForceStopGuestEnvironmentsAfter(TCFuture<void> _Timeout)
+	{
+		if (!co_await fg_Move(_Timeout).f_Wrap())
+			co_return {};
+
+		DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "The shutdown before the host reboot reached the guest deferral limit, force-stopping the container and VM environments");
+
+		TCFutureVector<void> Stops;
+		for (auto &pEnvironment : mp_Environments)
+		{
+			if (pEnvironment->m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Local)
+				fp_ForceStopGuestEnvironment(pEnvironment) > Stops;
+		}
+
+		co_await fg_AllDone(Stops).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to force-stop environments");
+
+		co_return {};
+	}
+
+	// Fails pending agent connection, configuration and application startup waits, then disconnects their hosts. Attempts to kill the container
+	// or force-stop a VM that AppManager owns through a machine actor. A VM owned by an --environment-window client keeps running. The agent
+	// interface cannot reattach.
+	TCFuture<void> CAppManagerActor::fp_ForceStopGuestEnvironment(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		if (_pEnvironment->m_bForceStopped)
+			co_return {};
+
+		_pEnvironment->m_bForceStopped = true;
+
+		_pEnvironment->m_bForceStopping = true;
+		auto ForceStopFinished = g_OnScopeExit / [_pEnvironment]
+			{
+				_pEnvironment->m_bForceStopping = false;
+
+				auto OnForceStopFinished = fg_Move(_pEnvironment->m_OnForceStopFinished);
+				for (auto &Promise : OnForceStopFinished)
+					Promise.f_SetResult();
+			}
+		;
+
+		CStr Error = "Environment '{}' was force-stopped by the shutdown before a host reboot"_f << _pEnvironment->m_Name;
+
+		if (_pEnvironment->m_bStarting)
+			_pEnvironment->m_bStartAbortRequested = true;
+
+		auto OnAgentConnected = fg_Move(_pEnvironment->m_OnAgentConnected);
+		for (auto &Promise : OnAgentConnected)
+			Promise.f_SetException(DMibErrorInstance(Error));
+
+		auto OnAgentConfigured = fg_Move(_pEnvironment->m_OnAgentConfigured);
+		for (auto &Promise : OnAgentConfigured)
+			Promise.f_SetException(DMibErrorInstance(Error));
+
+		TCSet<CStr> HostIDs;
+		if (!_pEnvironment->m_AgentHostID.f_IsEmpty())
+			HostIDs[_pEnvironment->m_AgentHostID];
+
+		for (auto &pApplication : mp_Applications)
+		{
+			bool bInEnvironment
+				= pApplication->m_Settings.m_LaunchEnvironment == _pEnvironment->m_Name
+				|| pApplication->m_pLaunchedEnvironment == _pEnvironment
+				|| pApplication->m_pStoppingEnvironment == _pEnvironment
+			;
+
+			if (!bInEnvironment)
+				continue;
+
+			fp_AbortPendingDistributedAppWaits(*pApplication, Error);
+
+			if (!pApplication->m_AssociatedHostID.f_IsEmpty())
+				HostIDs[pApplication->m_AssociatedHostID];
+		}
+
+		_pEnvironment->m_bStarted = false;
+
+		{
+			TCFutureVector<void> Disconnects;
+
+			if (_pEnvironment->m_AgentInterface)
+			{
+				_pEnvironment->m_AgentInterface.f_Destroy() > Disconnects;
+				_pEnvironment->m_AgentInterface.f_Clear();
+			}
+
+			if (_pEnvironment->m_AgentAppInterface)
+			{
+				_pEnvironment->m_AgentAppInterface.f_Destroy() > Disconnects;
+				_pEnvironment->m_AgentAppInterface.f_Clear();
+			}
+
+			for (auto &HostID : HostIDs)
+				mp_State.m_DistributionManager(&CActorDistributionManager::f_KickHost, HostID) > Disconnects;
+
+			co_await fg_AllDone(Disconnects).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to disconnect the guest of an environment");
+		}
+
+		// The later unmount is unforced. If the container survives and still holds storage busy, closing encryption fails and leaves the mount
+		// available for outstanding writes.
+		if (_pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container)
+			co_await fp_KillEnvironmentContainer(_pEnvironment).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to kill environment container");
+
+		if (_pEnvironment->m_VMActor)
+		{
+			co_await fg_TempCopy(_pEnvironment->m_VMActor)(&NVirtualization::CVirtualMachineActor::f_ForceStop).f_Wrap()
+				> fg_LogError("Malterlib/Cloud/AppManager", "Failed to force-stop environment virtual machine")
+			;
+		}
+
+		co_return {};
+	}
+
 	void CAppManagerActor::fp_AbortPendingDistributedAppWaits(CApplication &_Application, CStr const &_Error)
 	{
 		auto OnRegister = fg_Move(_Application.m_OnRegisterDistributedApp);
@@ -5247,6 +5436,18 @@ namespace NMib::NCloud::NAppManager
 
 		if (auto pException = fStoppedManuallyError())
 			co_return pException;
+
+		// Treat the rest of the launch as a guest wait for containers and VMs, through application registration and startup. A Local launch
+		// counts as host work.
+		bool bGuestWait = _pEnvironment->m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Local;
+		if (bGuestWait)
+			++_pApplication->m_nGuestWaits;
+		auto EndGuestWait = g_OnScopeExit / [_pApplication, bGuestWait]
+			{
+				if (bGuestWait)
+					--_pApplication->m_nGuestWaits;
+			}
+		;
 
 		TCVector<CStr> LowPortExecutables;
 		TCAsyncResult<NWeb::NHTTP::CURL> InterfaceAddress;

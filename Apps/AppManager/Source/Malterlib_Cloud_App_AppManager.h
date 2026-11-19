@@ -234,6 +234,8 @@ namespace NMib::NCloud::NAppManager
 			void f_SetStatus(CStr const &_Status, CAppManagerInterface::EStatusSeverity _Severity);
 			bool f_IsStarted() const;
 			bool f_AgentUpdateDefers() const;
+			bool f_AgentConfigurationDefers() const;
+			bool f_RefusesFileApplies() const;
 			void f_SetAgentUpdateInProgress(CStr &&_Description);
 
 			CIntrusiveRefCount m_RefCount;
@@ -277,7 +279,9 @@ namespace NMib::NCloud::NAppManager
 			umint m_nStorageRemovals = 0;                /// The last agent-mediated removal may stop a manually stopped environment still running or starting, with no window or teardown.
 			bool m_bWindowOpen = false;                  /// Reserves the image while a window session is being prepared or running.
 			umint m_nPendingInstalls = 0;                /// Counts application adds from unpacking onward.
-			umint m_nRunningScripts = 0;                 /// Update script calls to the agent awaiting a reply or timeout; stops and restarts wait for them
+			umint m_nPendingInstallGuestWaits = 0;       /// Counts initial installs waiting for guest staging or file application.
+			umint m_nRunningScripts = 0;                 /// Counts update-script calls through reply or timeout. The guest deferral limit bounds their effect on container and VM idle waits.
+			umint m_nFileApplies = 0;                    /// Counts guest file applies, which idle waits honor even after the guest deferral deadline.
 			TCDistributedActorInterface<CDistributedAppInterfaceClient> m_AgentAppInterface;
 			TCDistributedActorInterface<CAppManagerEnvironmentInterface> m_AgentInterface;
 			umint m_AgentAppInterfaceAssignSequence = 0; /// Prevents a lost registration from clearing a newer m_AgentAppInterface.
@@ -287,6 +291,8 @@ namespace NMib::NCloud::NAppManager
 			umint m_nPendingAgentConfigurations = 0;
 			umint m_AgentConfigurationSequence = 0;      /// Only the configuration with this sequence can set m_AgentConfigurationError.
 			TCVector<TCPromise<void>> m_OnAgentConfigured;
+			CAppManagerGuestDeferral m_AgentConfigurationDeferral;
+			fp64 m_LastAgentConfigurationStart = 0.0;    /// Time from CAppManagerGuestDeferral::fs_Now when the newest configuration request was sent.
 			CStr m_AgentConfigurationError;              /// A launch retries the most recent failed configuration.
 			CStr m_AgentUpdateInProgress;                /// OS update or dependency install report. The host clears it when the agent reports completion, disconnects or stops.
 			CAppManagerGuestDeferral m_AgentUpdateDeferral;
@@ -296,6 +302,9 @@ namespace NMib::NCloud::NAppManager
 			bool m_bStartEnsuredContainerSystem = false; /// A Colima restart waits for starts that have acquired the shared container system.
 			bool m_bStarted = false;
 			bool m_bStopping = false;
+			bool m_bForceStopped = false;                /// The guest reached the force-stop deadline during shutdown for a host reboot. Its agent interface is detached.
+			bool m_bForceStopping = false;               /// The container or VM may still use the storage until the force-stop finishes.
+			TCVector<TCPromise<void>> m_OnForceStopFinished;
 			bool m_bRemoving = false;
 			bool m_bReplacingContainerAfterPull = false; /// New starts fail and automatic launches wait until container replacement finishes.
 			umint m_nStops = 0;                          /// Lets a waiting restart detect another stop before proceeding.
@@ -360,6 +369,7 @@ namespace NMib::NCloud::NAppManager
 			TCFuture<void> f_InProgressWait();
 			bool f_DependenciesSatisfied(CStr &o_State, CAppManagerInterface::EStatusSeverity &o_Severity, bool &o_bNeedsEncryption) const;
 			bool f_IsLaunched() const;
+			bool f_InProgressWaitsOnlyForGuest() const;
 
 			TCVector<TCSharedPointer<CApplication>> f_GetDependents() const;
 
@@ -428,6 +438,8 @@ namespace NMib::NCloud::NAppManager
 			bool m_bPendingStop = false;
 
 			CDistributedAppSensorReporter::ESensorInfoFlag m_PreventRebootSensorFlags = CDistributedAppSensorReporter::ESensorInfoFlag::mc_None;
+			CAppManagerGuestDeferral m_PreventRebootDeferral; /// Bounds reboot prevention requested by sensors in container and VM guests.
+			umint m_nGuestWaits = 0;                          /// Counts only steps waiting for a container or VM guest.
 
 			CStr m_OperationInProgressDescription;
 			CStopwatch m_OperationInProgressStopwatch;
@@ -796,12 +808,29 @@ namespace NMib::NCloud::NAppManager
 			CDistributedAppSensorReporter::CSensorInfo m_SensorInfo;
 			CActorSubscription m_SensorSubscription;
 			TCOptional<CDistributedAppSensorReader_SensorKeyAndReading> m_LastReading;
+			/// Derived from the last reading, its age and the sensor settings.
+			CDistributedAppSensorReporter::ESensorInfoFlag m_PreventedFlags = CDistributedAppSensorReporter::ESensorInfoFlag::mc_None;
+		};
+
+		struct CSensorRebootPreventionCounts
+		{
+			umint m_nPreventRebootOnWarning = 0;
+			umint m_nPreventRebootOnError = 0;
+			umint m_nPreventRebootOnOutdated = 0;
 		};
 
 		struct CCheckAndLogPreventedRebootParams
 		{
 			bool m_bErrorOnPreventReboot = false;
 			bool m_bCriticalLog = false;
+			bool m_bIgnoreGuestDeferrals = false;
+		};
+
+		enum class EPreventedReboot : uint32
+		{
+			mc_None
+			, mc_GuestDeferrals /// Only bounded deferrals from container and VM guests remain.
+			, mc_Host
 		};
 
 		enum class ERebootResult : uint32
@@ -922,13 +951,14 @@ namespace NMib::NCloud::NAppManager
 				, CVersionManager::CVersionIDAndPlatform _PreviousVersionID
 				, CVersionManager::CVersionInformation _PreviousVersionInformation
 				, fp64 _TimeSinceUpdateStart
+				, bool _bOperationWaits
 			)
 			-> TCFuture<void>
 		;
 		TCFuture<void> fp_RunBashScript(CAppManagerEnvironmentInterface::CEnvironmentScript _Script, NStr::CStrSecure _RunAsUserPassword = {});
 		TCFuture<bool> fp_SelfUpdate(TCSharedPointer<CApplication> _pApplication);
 		TCFuture<ERebootResult> fp_Reboot(bool _bErrorOnPreventReboot);
-		TCFuture<bool> fp_CheckAndLogPreventedReboot(CCheckAndLogPreventedRebootParams _Params);
+		TCFuture<EPreventedReboot> fp_CheckAndLogPreventedReboot(CCheckAndLogPreventedRebootParams _Params);
 
 		TCFuture<uint32> fp_CommandLine_EnumApplications(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_AddApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
@@ -1014,16 +1044,19 @@ namespace NMib::NCloud::NAppManager
 		;
 		TCFuture<CStr> fp_FetchVMAgentGuestLog(TCSharedPointer<CEnvironment> _pEnvironment, NVirtualization::CMacOSGuestProvisioning _Provisioning);
 		void fp_RestartEnvironmentsForAgentApplication(CStr const &_ApplicationName);
-		TCFuture<void> fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd = fp64::fs_Inf());
 		CStr fp_FindApplicationPreventingEnvironmentRestart(CEnvironment const &_Environment);
 		TCFuture<void> fp_RestartEnvironmentWhenIdle(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_SetEnvironmentSensorStatus(TCSharedPointer<CEnvironment> _pEnvironment, CStr _Status, CAppManagerInterface::EStatusSeverity _Severity);
 		TCFuture<void> fp_StopEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment);
 		void fp_StopEnvironmentAfterFailedStart(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_Failure);
+		TCFuture<void> fp_ForceStopGuestEnvironmentsAfter(TCFuture<void> _Timeout);
+		TCFuture<void> fp_ForceStopGuestEnvironment(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_SetEnvironmentStoppedManually(TCSharedPointer<CEnvironment> _pEnvironment, bool _bStoppedManually);
 		TCFuture<void> fp_PullEnvironment(CStr _Name, CCallingHostInfo _CallingHostInfo);
 		TCFuture<void> fp_StopEnvironmentContainer(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_KillEnvironmentContainer(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<bool> fp_EnvironmentContainerExists(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<bool> fp_OwnContainerSystemStopped(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_PullEnvironmentContainerImage(TCSharedPointer<CEnvironment> _pEnvironment);
@@ -1033,6 +1066,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_ConfirmEnvironmentAppStart(TCSharedPointer<CApplication> _pApplication);
 		void fp_SendEnvironmentAgentConfig(CEnvironment &_Environment);
 		TCFuture<void> fp_WaitForEnvironmentAgentConfiguration(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_WaitForPendingAgentConfigurations(TCSharedPointer<CEnvironment> _pEnvironment);
 		void fp_OnEnvironmentApplicationStateChange(TCSharedPointer<CEnvironment> const &_pEnvironment, CAppManagerEnvironmentInterface::CApplicationStateChange const &_Change);
 		TCFuture<CStr> fp_GetEnvironmentAgentExecutable(TCSharedPointer<CEnvironment> _pEnvironment, TCSharedPointer<CStr> _pError);
 		CStr fp_GetContainerRuntimeExecutable(TCSharedPointer<CEnvironment> const &_pEnvironment);
@@ -1346,11 +1380,25 @@ namespace NMib::NCloud::NAppManager
 
 		static CStr fsp_LimitErrorLogSize(CStr const &_String, umint _ExtraSize);
 
-		TCFuture<void> fp_RebootPrevention_WatchSensor(CStr _Application, CDistributedAppSensorReporter::CSensorInfo _SensorInfo);
+		TCFuture<void> fp_RebootPrevention_WatchSensor(TCSharedPointer<CApplication> _pApplication, CDistributedAppSensorReporter::CSensorInfo _SensorInfo);
 		TCFuture<void> fp_RebootPrevention_RemoveApplication(CStr _Application);
 		TCFuture<void> fp_RebootPrevention_WatchInitialSensors();
 		TCFuture<void> fp_RebootPrevention_UpdateApplications();
-		void fp_RebootPrevention_UpdateApplicationFlags(CSensorRebootWatch const &_Watch, NTime::CTime const &_Now);
+		void fp_RebootPrevention_UpdateWatchFlags(CDistributedAppSensorReporter::CSensorInfoKey const &_Key, CSensorRebootWatch &_Watch, NTime::CTime const &_Now);
+		void fp_RebootPrevention_SetWatchFlags
+			(
+				CDistributedAppSensorReporter::CSensorInfoKey const &_Key
+				, CSensorRebootWatch &_Watch
+				, CDistributedAppSensorReporter::ESensorInfoFlag _Prevented
+			)
+		;
+		void fp_RebootPrevention_UpdateApplicationFlags(CStr const &_Application);
+		void fp_RebootPrevention_RemoveWatch(CDistributedAppSensorReporter::CSensorInfoKey const &_Key);
+		void fp_RebootPrevention_SetApplicationFlags(CApplication &_Application, CDistributedAppSensorReporter::ESensorInfoFlag _Prevented);
+		bool fp_ApplicationPreventsReboot(CApplication const &_Application, fp64 _Now);
+		bool fp_ApplicationRunsInGuest(CApplication const &_Application);
+		bool fp_StopWaitsOnlyForGuests(CApplication const &_Application);
+		bool fp_StopWaitsOnlyForGuests(CApplication const &_Application, TCSet<CApplication const *> &o_Visited);
 
 		static constexpr uint32 mcp_CurrentAppMangerVersion = 0x101;
 
@@ -1503,6 +1551,10 @@ namespace NMib::NCloud::NAppManager
 
 		CStr mp_LastPreventRebootDescription;
 		TCMap<CDistributedAppSensorReporter::CSensorInfoKey, CSensorRebootWatch> mp_SensorRebootPreventionWatch;
+		/// Indexes the watches in mp_SensorRebootPreventionWatch by application.
+		TCMap<CStr, TCSet<CDistributedAppSensorReporter::CSensorInfoKey>> mp_SensorRebootPreventionWatchByApplication;
+		TCMap<CStr, TCMap<CStr, CSensorRebootPreventionCounts>> mp_SensorRebootPreventionCounts; /// Counts watches per flag, application and reporting host ID.
+		CSequencer mp_SensorRebootPreventionWatchSequencer{"AppManagerActor SensorRebootPreventionWatchSequencer"};
 		CActorSubscription mp_SensorRebootPreventionTimerSubscription;
 	};
 

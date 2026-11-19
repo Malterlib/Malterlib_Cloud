@@ -187,6 +187,7 @@ namespace NMib::NCloud::NAppManager
 			, CVersionManager::CVersionIDAndPlatform _PreviousVersionID
 			, CVersionManager::CVersionInformation _PreviousVersionInformation
 			, fp64 _TimeSinceUpdateStart
+			, bool _bOperationWaits
 		)
 		-> TCFuture<void>
 	{
@@ -289,6 +290,18 @@ namespace NMib::NCloud::NAppManager
 
 			if (pEnvironment->m_bStoppedManually)
 				co_return DMibErrorInstance("Cannot run update script: environment '{}' was stopped. Start it with --environment-start."_f << pEnvironment->m_Name);
+
+			// An application operation waiting on a script in a container or VM waits on the guest. m_nRunningScripts counts scripts separately
+			// so they can defer idle waits even after their application operation ends.
+			bool bGuestWait = _bOperationWaits && pEnvironment->m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Local;
+			if (bGuestWait)
+				++_pApplication->m_nGuestWaits;
+			auto EndGuestWait = g_OnScopeExit / [_pApplication, bGuestWait]
+				{
+					if (bGuestWait)
+						--_pApplication->m_nGuestWaits;
+				}
+			;
 
 			co_await fp_EnsureEnvironmentStarted(pEnvironment);
 

@@ -495,6 +495,13 @@ namespace NMib::NCloud::NAppManager
 	{
 		auto &State = *_pState;
 
+		++State.m_pApplication->m_nGuestWaits;
+		auto EndGuestWait = g_OnScopeExit / [pApplication = State.m_pApplication]
+			{
+				--pApplication->m_nGuestWaits;
+			}
+		;
+
 		// Leave transfer outside the cancellation scope so a failure can destroy the sender and finish functor.
 		{
 			auto OnResume = co_await fg_OnResume
@@ -684,6 +691,7 @@ namespace NMib::NCloud::NAppManager
 				, State.m_LastInstalledVersion
 				, State.m_LastInstalledVersionInfo
 				, State.m_pStopwatch->f_GetTime()
+				, true
 			)
 		;
 		co_return {};
@@ -707,6 +715,13 @@ namespace NMib::NCloud::NAppManager
 		{
 			auto pEnvironment = State.m_pRemoteStorageEnvironment;
 
+			++State.m_pApplication->m_nGuestWaits;
+			auto EndGuestWait = g_OnScopeExit / [pApplication = State.m_pApplication]
+				{
+					--pApplication->m_nGuestWaits;
+				}
+			;
+
 			co_await fp_EnsureEnvironmentStarted(pEnvironment);
 
 			if (auto pException = State.f_CheckAbort())
@@ -714,6 +729,9 @@ namespace NMib::NCloud::NAppManager
 
 			if (!pEnvironment->m_AgentInterface)
 				co_return DMibErrorInstance("The environment agent is not connected");
+
+			if (pEnvironment->f_RefusesFileApplies())
+				co_return DMibErrorInstance("Environment '{}' is stopping"_f << pEnvironment->m_Name);
 
 			auto &Settings = State.m_pNewSettings ? *State.m_pNewSettings : State.m_pApplication->m_Settings;
 
@@ -732,6 +750,14 @@ namespace NMib::NCloud::NAppManager
 				auto CaptureScope = co_await (g_CaptureExceptions % "Failed to encode the extra info of the version");
 				Apply.m_VersionExtraInfo = State.m_pVersionInfo->m_ExtraInfo.f_ToString(nullptr);
 			}
+
+			// Apply removes old files before moving new files in. A stop in that interval leaves incomplete files.
+			++pEnvironment->m_nFileApplies;
+			auto EndFileApply = g_OnScopeExit / [pEnvironment]
+				{
+					--pEnvironment->m_nFileApplies;
+				}
+			;
 
 			co_await pEnvironment->m_AgentInterface.f_CallActor(&CAppManagerEnvironmentInterface::f_ApplyApplicationFiles)
 				(fg_Move(Apply))
@@ -876,6 +902,7 @@ namespace NMib::NCloud::NAppManager
 				, State.m_LastInstalledVersion
 				, State.m_LastInstalledVersionInfo
 				, State.m_pStopwatch->f_GetTime()
+				, true
 			)
 		;
 		co_return {};
@@ -929,6 +956,7 @@ namespace NMib::NCloud::NAppManager
 					, State.m_LastInstalledVersion
 					, State.m_LastInstalledVersionInfo
 					, State.m_pStopwatch->f_GetTime()
+					, false
 				)
 				> fg_LogError("Malterlib/Cloud/AppManager", "Error script failed")
 			;
@@ -966,6 +994,7 @@ namespace NMib::NCloud::NAppManager
 				, State.m_LastInstalledVersion
 				, State.m_LastInstalledVersionInfo
 				, State.m_pStopwatch->f_GetTime()
+				, true
 			)
 			.f_Wrap()
 		;
