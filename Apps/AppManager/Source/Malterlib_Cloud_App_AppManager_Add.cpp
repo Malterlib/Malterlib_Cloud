@@ -903,6 +903,15 @@ namespace NMib::NCloud::NAppManager
 				pStageState->m_TempraryPath = UnpackDirectory;
 				pStageState->m_Files = Files;
 
+				// Staging waits for the guest and defers stops within the guest deferral limit. An apply also waits for the guest and has its
+				// own timeout.
+				++pPendingInstallEnvironment->m_nPendingInstallGuestWaits;
+				auto EndGuestWait = g_OnScopeExit / [pPendingInstallEnvironment]
+					{
+						--pPendingInstallEnvironment->m_nPendingInstallGuestWaits;
+					}
+				;
+
 				co_await (fp_StageApplicationInEnvironment(pStageState, pRemoteStorageEnvironment) % "Failed to stage the application in the environment" % Auditor);
 
 				CAppManagerEnvironmentInterface::CApplicationApply Apply;
@@ -925,6 +934,18 @@ namespace NMib::NCloud::NAppManager
 				if (!pRemoteStorageEnvironment->m_AgentInterface)
 					co_return Auditor.f_Exception(fg_Format("The agent of environment '{}' disconnected before the application files were applied", pRemoteStorageEnvironment->m_Name));
 
+				if (pRemoteStorageEnvironment->f_RefusesFileApplies())
+					co_return Auditor.f_Exception(fg_Format("Environment '{}' stopped before the application files were applied", pRemoteStorageEnvironment->m_Name));
+
+				// Interrupting apply can leave files that require --force-install to replace. Let the apply finish or reach its own timeout,
+				// even after the guest deferral expires.
+				++pRemoteStorageEnvironment->m_nFileApplies;
+				auto EndFileApply = g_OnScopeExit / [pRemoteStorageEnvironment]
+					{
+						--pRemoteStorageEnvironment->m_nFileApplies;
+					}
+				;
+
 				co_await
 					(
 						pRemoteStorageEnvironment->m_AgentInterface.f_CallActor(&CAppManagerEnvironmentInterface::f_ApplyApplicationFiles)
@@ -936,6 +957,10 @@ namespace NMib::NCloud::NAppManager
 				;
 
 				pStageState->m_AgentStageCleanup.f_Clear();
+				EndFileApply.f_Clear();
+				--pRemoteStorageEnvironment->m_nFileApplies;
+				EndGuestWait.f_Clear();
+				--pPendingInstallEnvironment->m_nPendingInstallGuestWaits;
 
 				co_await CleanupUnpack->f_Destroy();
 			}
@@ -1027,6 +1052,14 @@ namespace NMib::NCloud::NAppManager
 		Cleanup->f_Clear();
 
 		auto InProgressScope = pApplication->f_SetInProgress("Add Application");
+
+		// The tracked application operation blocks environment removal and counts toward its idle waits.
+		if (pPendingInstallEnvironment)
+		{
+			PendingInstall.f_Clear();
+			--pPendingInstallEnvironment->m_nPendingInstalls;
+		}
+
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
 		pApplication->m_LastInstalledVersionFinished = pApplication->m_LastInstalledVersion;

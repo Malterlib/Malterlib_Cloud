@@ -77,6 +77,23 @@ namespace NMib::NCloud::NAppManager
 		{
 			pEncryptionApplication->m_bClosingEncryption = true;
 
+			// A forced stop marks the environment stopped and detaches the guest before attempting to terminate its container or an
+			// AppManager-owned VM. The guest can still hold the storage while force-stop is in progress.
+			{
+				TCVector<TCSharedPointer<CEnvironment>> ForceStoppingEnvironments;
+				for (auto &pEnvironment : mp_Environments)
+				{
+					if (pEnvironment->m_bForceStopping)
+						ForceStoppingEnvironments.f_Insert(fg_TempCopy(pEnvironment));
+				}
+
+				for (auto &pEnvironment : ForceStoppingEnvironments)
+				{
+					if (pEnvironment->m_bForceStopping)
+						co_await pEnvironment->m_OnForceStopFinished.f_Insert().f_Future();
+				}
+			}
+
 			// Stop environments that store data under this application or any of its children so they release the storage before unmounting.
 			{
 				TCVector<TCSharedPointer<CEnvironment>> ConfinedEnvironments;

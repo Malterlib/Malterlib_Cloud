@@ -169,6 +169,9 @@ namespace NMib::NCloud::NAppManager
 			Application.m_AssociatedHostID = HostID;
 			bApplicationJsonChanged = true;
 			bHostIDChanged = true;
+
+			// Recompute reboot prevention on reassociation so sensors from the previous host stop counting without waiting for a new reading.
+			pThis->fp_RebootPrevention_UpdateApplicationFlags(Application.m_Name);
 		}
 
 		if (!Application.m_RegisterInfo.f_IsSameIgnoringLaunchID(_RegisterInfo))
