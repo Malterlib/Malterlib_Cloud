@@ -573,6 +573,54 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpect(OtherApplicationResult.m_ExitCode, !=, 0u);
 			DMibExpectTrue(OtherApplicationResult.f_GetCombinedOut().f_Find("The package is for application 'OtherApplication'") >= 0);
 
+			CStr OtherApplicationArchive = AppManagerTestHelper.f_RootDirectory() / "OtherApplicationAgent.tar";
+
+			// Run the blocking archive tool off the test actor so the test timeout can end the wait.
+			auto BlockingActorCheckout = fg_BlockingActor();
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [OtherApplicationDirectory, OtherApplicationArchive, BsdTar = AppManagerInfo.m_RootDirectory / "bin/bsdtar"]()
+					{
+						CProcessLaunch::fs_LaunchTool(BsdTar, {"-cf", OtherApplicationArchive, "-C", OtherApplicationDirectory, "."});
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating archive package")
+			;
+
+			auto ArchiveResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-update-from-file", "--name", "SelfUpdate.Linux-riscv64", OtherApplicationArchive}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out updating agent application")
+			;
+			DMibExpect(ArchiveResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(ArchiveResult.f_GetCombinedOut().f_Find("The package is for application 'OtherApplication'") >= 0);
+
+			CStr NoVersionInfoDirectory = AppManagerTestHelper.f_RootDirectory() / "NoVersionInfoAgentUpdate";
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [NoVersionInfoDirectory]
+					{
+						CFile::fs_CreateDirectory(NoVersionInfoDirectory);
+						CFile::fs_WriteStringToFile(NoVersionInfoDirectory / "AppManager", "Not an agent");
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating package")
+			;
+
+			auto NoVersionInfoResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-update-from-file", "--name", "SelfUpdate.Linux-riscv64", NoVersionInfoDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out updating agent application")
+			;
+			DMibExpect(NoVersionInfoResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(NoVersionInfoResult.f_GetCombinedOut().f_Find("has no readable version info") >= 0);
+
 			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
 			auto pAgent = Installed.f_FindEqual("SelfUpdate.Linux-riscv64");
 			DMibAssertTrue(pAgent != nullptr);
