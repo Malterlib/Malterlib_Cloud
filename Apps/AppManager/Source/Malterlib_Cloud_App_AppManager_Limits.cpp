@@ -36,6 +36,14 @@ namespace NMib::NCloud::NAppManager
 		{
 			auto &Application = *pApplication;
 
+			// Exclude requests reported by container and VM guests from host-wide limits. Host configuration and requests from applications on
+			// the host or in Local environments still contribute.
+			if (auto *pEnvironment = mp_Environments.f_FindEqual(Application.m_Settings.m_LaunchEnvironment))
+			{
+				if ((*pEnvironment)->m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Local)
+					continue;
+			}
+
 			if (Application.m_RegisterInfo.m_Resources_Threads)
 				nThreads += *Application.m_RegisterInfo.m_Resources_Threads;
 

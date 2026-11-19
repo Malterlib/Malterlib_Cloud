@@ -11,6 +11,10 @@ namespace NMib::NCloud::NAppManager
 {
 	auto CAppManagerActor::fp_ApplicationFromHostID(CStr const &_HostID) -> TCSharedPointer<CApplication>
 	{
+		// An empty host ID would match applications that have never connected.
+		if (_HostID.f_IsEmpty())
+			return nullptr;
+
 		for (auto &pApplication : mp_Applications)
 		{
 			auto &Application = *pApplication;
@@ -23,6 +27,10 @@ namespace NMib::NCloud::NAppManager
 
 	auto CAppManagerActor::fp_ApplicationFromLaunchID(CStr const &_LaunchID) -> TCSharedPointer<CApplication>
 	{
+		// An empty launch ID would match applications that have never launched.
+		if (_LaunchID.f_IsEmpty())
+			return nullptr;
+
 		for (auto &pApplication : mp_Applications)
 		{
 			auto &Application = *pApplication;
@@ -68,7 +76,31 @@ namespace NMib::NCloud::NAppManager
 		TCSharedPointer<CApplication> pApplication;
 
 		if (_RegisterInfo.m_LaunchID)
+		{
 			pApplication = pThis->fp_ApplicationFromLaunchID(*_RegisterInfo.m_LaunchID);
+
+			// Guests know current and ended launch IDs. Once an environment launch has an associated host, only that host can register with its
+			// launch ID. Redeeming the launch ticket normally establishes the association. An application re-added with retained guest files can
+			// still register through its existing connection. While the launch is unassociated, its current launch ID can bind a host that is
+			// neither an agent nor assigned to another application. Only its environment knows that launch ID, and root there already controls
+			// the files.
+			bool bBindsUnassociated = pApplication && pApplication->m_AssociatedHostID.f_IsEmpty() && !pThis->fp_ApplicationFromHostID(HostID) && !pThis->fp_EnvironmentFromHostID(HostID);
+
+			if (pApplication && !pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty() && pApplication->m_AssociatedHostID != HostID && !bBindsUnassociated)
+			{
+				DMibLogWithCategory
+					(
+						Malterlib/Cloud/AppManager
+						, Error
+						, "Host '{}' registered with the launch ID of application '{}' in environment '{}' without its connection ticket"
+						, CallingHostInfo.f_GetHostInfo().f_GetDesc()
+						, pApplication->m_Name
+						, pApplication->m_Settings.m_LaunchEnvironment
+					)
+				;
+				co_return DErrorInstance("Application not associated with your host");
+			}
+		}
 
 		if (!pApplication)
 			pApplication = pThis->fp_ApplicationFromHostID(HostID);

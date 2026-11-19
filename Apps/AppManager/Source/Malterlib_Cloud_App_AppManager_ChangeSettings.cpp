@@ -390,6 +390,11 @@ namespace NMib::NCloud::NAppManager
 			if (ChangedSettings & (EApplicationSetting_VersionManagerApplication | EApplicationSetting_UpdateGroup | EApplicationSetting_AutoUpdate))
 				fp_OnAppUpdateInfoChange(pApplication);
 
+			// Recalculate host limits after any launch-environment change because container and VM requests are excluded. The application
+			// registers its requests again in the new environment.
+			if (ChangedSettings & EApplicationSetting_LaunchEnvironment)
+				fp_UpdateLimits();
+
 			fp_SendAppChange_AddedOrChanged(*pApplication);
 
 			_fOnInfo("Saving application state and update application files");
