@@ -235,6 +235,7 @@ namespace NMib::NCloud::NAppManager
 			bool f_IsStarted() const;
 			bool f_AgentUpdateDefers() const;
 			bool f_AgentConfigurationDefers() const;
+			bool f_AgentUpdateDefersStop(fp64 _GuestDeferralsEnd) const;
 			bool f_RefusesFileApplies() const;
 			void f_SetAgentUpdateInProgress(CStr &&_Description);
 
@@ -300,7 +301,7 @@ namespace NMib::NCloud::NAppManager
 			CStr m_AgentConfigurationError;              /// A launch retries the most recent failed configuration.
 			CStr m_AgentUpdateInProgress;                /// OS update or dependency install report. The host clears it when the agent reports completion, disconnects or stops.
 			CAppManagerGuestDeferral m_AgentUpdateDeferral;
-			umint m_nUpdateAdmissionClosed = 0;          /// Keeps admission closed between waiting for agent updates and stopping the environment.
+			umint m_nUpdateAdmissionClosed = 0;          /// Keeps admission of new agent updates closed until the environment stops.
 			bool m_bStarting = false;
 			bool m_bStartAbortRequested = false;         /// A stop waits for startup to abort its retries and agent connection wait.
 			bool m_bStarted = false;
@@ -897,7 +898,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_InitSensor();
 		TCFuture<void> fp_InitLog();
 		TCFuture<void> fp_InitHostMonitor(NEncoding::CEJsonSorted _AutoUpdateConfig);
-		TCFuture<void> fp_ConfigureHostMonitorFromHost(CStr _AutoUpdateConfig);
+		TCFuture<void> fp_ConfigureHostMonitorFromHost(CStr _AutoUpdateConfig, uint64 _iRequest);
 		void fp_ApplyPendingHostMonitorConfig();
 		static CStr fsp_GetOSDependenciesFingerprint(TCMap<CStr, TCVector<CStr>> const &_Dependencies);
 		TCFuture<void> fp_InstallOSDependencies(TCMap<CStr, TCVector<CStr>> _Dependencies);
@@ -1079,7 +1080,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_ConfirmEnvironmentAppStart(TCSharedPointer<CApplication> _pApplication);
 		void fp_SendEnvironmentAgentConfig(CEnvironment &_Environment);
 		TCFuture<void> fp_WaitForEnvironmentAgentConfiguration(TCSharedPointer<CEnvironment> _pEnvironment);
-		TCFuture<void> fp_WaitForPendingAgentConfigurations(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_WaitForPendingAgentConfigurations(TCSharedPointer<CEnvironment> _pEnvironment, TCOptional<fp64> _GuestDeferralsEnd = {});
 		void fp_OnEnvironmentApplicationStateChange(TCSharedPointer<CEnvironment> const &_pEnvironment, CAppManagerEnvironmentInterface::CApplicationStateChange const &_Change);
 		TCFuture<CStr> fp_GetEnvironmentAgentExecutable(TCSharedPointer<CEnvironment> _pEnvironment, TCSharedPointer<CStr> _pError);
 		CStr fp_GetContainerRuntimeExecutable(TCSharedPointer<CEnvironment> const &_pEnvironment);
@@ -1128,6 +1129,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_RemoveEnvironmentDataVolume(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_StageApplicationInEnvironment(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_RemoveApplicationEnvironmentStorage(TCSharedPointer<CApplication> _pApplication);
+		TCFuture<void> fp_StopEnvironmentAfterStorageRemoval(TCSharedPointer<CEnvironment> _pEnvironment);
 
 		TCFuture<void> fp_EnsureEnvironmentDataRoot();
 		TCFuture<void> fp_WaitForApplicationFilesApply(CStr _Name);
@@ -1506,9 +1508,11 @@ namespace NMib::NCloud::NAppManager
 		bool mp_bEnvironmentAgent = false;
 		bool mp_bStoppingApp = false;                                       /// In-progress starts must abandon long retries because shutdown waits for them.
 		bool mp_bEnvironmentContainer = false;                              /// A container uses the kernel of its host or outer VM.
+		bool mp_bEnvironmentLocal = false;                                  /// A Local agent shares the OS of the host, which the host AppManager maintains.
 		CStr mp_EnvironmentHostID;                                          /// The deployment settings supply the launching AppManager's host ID.
 		CStr mp_EnvironmentDataRoot;                                        /// The deployment settings supply the root of environment-managed application storage.
 		bool mp_bEnvironmentPatching = false;                               /// The agent reports an in-progress patch installation again when the host reconnects.
+		umint mp_AgentConfigurationSequence = 0;                            /// Counts the configurations the agent received from its host.
 		umint mp_nEnvironmentOSDependencyInstalls = 0;                      /// The agent reports dependency installations like OS updates to prevent reboots during them.
 		bool mp_bEnvironmentDataRootReady = false;
 		bool mp_bEnvironmentDataRootPreparing = false;
@@ -1557,8 +1561,11 @@ namespace NMib::NCloud::NAppManager
 		fp64 mp_HostMonitorMemoryInterval = CHostMonitor::mc_DefaultHostMonitorMemoryInterval;
 
 		TCActor<CHostMonitor> mp_HostMonitor;
-		CStr mp_AppliedHostMonitorConfig;                                                             /// Configuration used by the last successful agent host monitor initialization.
+		CStr mp_AppliedHostMonitorConfig;                                                             /// Configuration of the agent host monitor, set when its initialization starts.
 		TCOptional<CStr> mp_PendingHostMonitorConfig;                                                 /// A replacement configuration waits until patching ends.
+		uint64 mp_iPendingHostMonitorConfigRequest = 0;                                               /// The request of mp_PendingHostMonitorConfig.
+		uint64 mp_iHostMonitorConfigRequest = 0;                                                      /// The newest configuration request from the host; older ones are dropped.
+		uint64 mp_iHostMonitorConfigRequestOfMonitor = 0;                                             /// The request whose configuration the monitor applies; patching waits for newer ones.
 		CSequencer mp_HostMonitorConfigureSequencer{"AppManagerActor HostMonitorConfigureSequencer"}; /// Serializes agent host monitor replacements.
 		CSequencer mp_OSDependenciesSequencer{"AppManagerActor OSDependencies"};                      /// Package managers hold exclusive locks. Serialize dependency installs with patching.
 		CActorSubscription mp_PatchingOSDependenciesSequence;                                         /// Holds the package-manager turn for the duration of automatic patching.

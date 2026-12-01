@@ -168,10 +168,13 @@ namespace NMib::NCloud
 			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> m_fOnRebootNeeded;
 			/// Called with true before automatic installation and false after the attempt. An error from the first call skips installation and the second call.
 			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> (bool _bPatching)> m_fOnPatchingChanged;
+			/// Called after the dpkg probe that follows the first call of m_fOnPatchingChanged, and before the upgrade. An error skips installation.
+			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> m_fCheckPatchingAdmitted;
 			EAutomaticUpdatesFlag m_AutomaticUpdateFlags = EAutomaticUpdatesFlag::mc_None;
 			bool m_bKernelManagedExternally = false; ///< An external kernel limits needrestart to library checks.
 			bool m_bRefreshPackageIndexes = false;   ///< Refresh on patch checks when no other service does.
 			bool m_bPatchCheckRequired = false;      ///< Missing apt-check makes pending patches unknown.
+			bool m_bRepairPackageManager = true;     ///< Repair an interrupted dpkg, also without automatic updates. Off where another monitor maintains the OS.
 			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<NConcurrency::CActorSubscription> ()> m_fPackageManagerTurn; /// Returns a turn subscription to hold through index refresh.
 		};
 
@@ -195,6 +198,7 @@ namespace NMib::NCloud
 		NConcurrency::TCFuture<NConcurrency::CActorSubscription> f_MonitorPath(CMonitorPathOptions _Options);
 		NConcurrency::TCFuture<NConcurrency::CActorSubscription> f_MonitorConfigs(NConcurrency::CDistributedAppInterfaceServer::CConfigFiles _ConfigFiles);
 		NConcurrency::TCFuture<void> f_SetExpectedOsVersions(CCloudManager::CExpectedVersions _ExpectedOsVersions);
+		NConcurrency::TCFuture<void> f_EndPatching();
 
 		NConcurrency::TCFuture<NContainer::TCSet<NStr::CStr>> f_EnumConfigFiles();
 		NConcurrency::TCFuture<NContainer::TCMap<NHostMonitor::CConfigFileVersionKey, NHostMonitor::CConfigFileProperties>> f_EnumConfigFileVersions(NStr::CStr _File);

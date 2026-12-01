@@ -89,6 +89,7 @@ namespace NMib::NCloud::NAppManager
 		{
 			bool m_bEnvironmentAgent = false;
 			bool m_bEnvironmentContainer = false;
+			bool m_bEnvironmentLocal = false;
 			CStr m_EnvironmentHostID;
 			TCOptional<CStr> m_UserGroupNameTransform;
 			CStr m_EnvironmentDataRoot;
@@ -112,6 +113,7 @@ namespace NMib::NCloud::NAppManager
 
 							Settings.m_bEnvironmentAgent = Json.f_GetMemberValue("EnvironmentAgent", false).f_Boolean();
 							Settings.m_bEnvironmentContainer = Json.f_GetMemberValue("EnvironmentContainer", false).f_Boolean();
+							Settings.m_bEnvironmentLocal = Json.f_GetMemberValue("EnvironmentLocal", false).f_Boolean();
 							if (auto *pValue = Json.f_GetMember("EnvironmentHostID", EJsonType_String))
 								Settings.m_EnvironmentHostID = pValue->f_String();
 							if (auto *pValue = Json.f_GetMember("UserGroupNameTransform", EJsonType_String))
@@ -280,6 +282,7 @@ namespace NMib::NCloud::NAppManager
 		auto &Deployment = fg_GetAgentDeploymentSettings();
 		mp_bEnvironmentAgent = Deployment.m_bEnvironmentAgent;
 		mp_bEnvironmentContainer = Deployment.m_bEnvironmentContainer;
+		mp_bEnvironmentLocal = Deployment.m_bEnvironmentLocal;
 		mp_EnvironmentHostID = Deployment.m_EnvironmentHostID;
 		// The agent uses the same application account names as the host, but resolves their numeric IDs inside the environment.
 		if (Deployment.m_UserGroupNameTransform)
@@ -338,6 +341,11 @@ namespace NMib::NCloud::NAppManager
 
 		if (mp_RebootScheduleTimerSubscrption)
 			co_await fg_Exchange(mp_RebootScheduleTimerSubscrption, nullptr)->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy reboot timer subscription");
+
+		// The host monitor is destroyed only with this actor, and a destroy can come without a shutdown, so the package manager runs of its
+		// patching end here instead of holding the package manager until then.
+		if (mp_HostMonitor)
+			mp_HostMonitor(&CHostMonitor::f_EndPatching) > LogError.f_Warning("Failed to end the host patching");
 
 		co_await fg_Move(mp_ChangeNotificationsPermissionsChangedSequencer).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy sequencer");
 		co_await fg_Move(mp_HostMonitorConfigureSequencer).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy host monitor configure sequencer");
@@ -1155,6 +1163,12 @@ namespace NMib::NCloud::NAppManager
 
 			co_await fg_Timeout(1.0);
 		}
+
+		// Only application updates and installs can need a guest installation during shutdown, so close update admission once they are done.
+		// The wait for agent work below then covers only updates admitted before the close, and the environment stops cannot interrupt a newly
+		// admitted update.
+		for (auto &pEnvironment : mp_Environments)
+			++pEnvironment->m_nUpdateAdmissionClosed;
 
 		// Stopping an environment interrupts scripts, including error scripts that outlive their update, and can leave an interrupted package
 		// installation broken. Closing a parent's encrypted storage also stops its environments. During shutdown, reject new updates. This wait
