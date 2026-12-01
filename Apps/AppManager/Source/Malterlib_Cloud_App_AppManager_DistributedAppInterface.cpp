@@ -93,7 +93,9 @@ namespace NMib::NCloud::NAppManager
 			// launch ID. Redeeming the launch ticket normally establishes the association. An application re-added with retained guest files can
 			// still register through its existing connection. While the launch is unassociated, its current launch ID can bind a host that is
 			// neither an agent nor assigned to another application. Only its environment knows that launch ID, and root there already controls
-			// the files.
+			// the files. The trust database of an application in a container or VM is in the data storage of its environment, so its host ID
+			// stays the same when the image of the environment changes. An application that returns to an older trust database after another
+			// host ID registered for it, as when its executable moves back to an earlier directory, is added again.
 			bool bBindsUnassociated = pApplication && pApplication->m_AssociatedHostID.f_IsEmpty() && !pThis->fp_ApplicationFromHostID(HostID) && !pThis->fp_EnvironmentFromHostID(HostID);
 
 			if (pApplication && !pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty() && pApplication->m_AssociatedHostID != HostID && !bBindsUnassociated)
@@ -191,7 +193,10 @@ namespace NMib::NCloud::NAppManager
 			if (bUpdateTypeChanged)
 				pThis->fp_OnAppUpdateInfoChange(pApplication);
 			bApplicationJsonChanged = true;
-			pThis->fp_UpdateLimits();
+
+			// Guest requests don't count toward host limits, so their registrations must not run the host limits script.
+			if (pThis->fp_ApplicationCountsTowardHostLimits(Application))
+				pThis->fp_UpdateLimits();
 		}
 
 		if (bHostIDChanged)
