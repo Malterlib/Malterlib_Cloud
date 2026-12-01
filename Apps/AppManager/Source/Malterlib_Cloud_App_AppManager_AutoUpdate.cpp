@@ -53,7 +53,10 @@ namespace NMib::NCloud::NAppManager
 			return false;
 		}
 
-		if (_RightVersionInfo.m_Time.f_IsValid() && _LeftVersionInfo.m_Time < _RightVersionInfo.m_Time)
+		// Match the version ordering in fp_FindVersion so the reported failure is relevant to the available update.
+		bool bHigherOnSameBranch = _LeftVersion.m_VersionID.m_Branch == _RightVersion.m_VersionID.m_Branch && _LeftVersion.m_VersionID > _RightVersion.m_VersionID;
+
+		if (!bHigherOnSameBranch && _RightVersionInfo.m_Time.f_IsValid() && _LeftVersionInfo.m_Time < _RightVersionInfo.m_Time)
 			return false;
 
 		return true;
@@ -200,7 +203,11 @@ namespace NMib::NCloud::NAppManager
 			return {};
 		}
 
-		if (CurrentVersionInfo.m_Time.f_IsValid() && o_VersionInfo.m_Time < CurrentVersionInfo.m_Time)
+		// A local package can get the timestamp of a copy that discarded its file times. Compare higher IDs on the same branch without using
+		// that time. Use the timestamp for the same ID and for different branches.
+		bool bHigherOnSameBranch = VersionID.m_VersionID.m_Branch == CurrentVersionID.m_VersionID.m_Branch && VersionID.m_VersionID > CurrentVersionID.m_VersionID;
+
+		if (!bHigherOnSameBranch && CurrentVersionInfo.m_Time.f_IsValid() && o_VersionInfo.m_Time < CurrentVersionInfo.m_Time)
 		{
 			o_Error = fg_Format("The selected version {} was older than the currently installed version", VersionID);
 			return {};
