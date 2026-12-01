@@ -36,13 +36,8 @@ namespace NMib::NCloud::NAppManager
 		{
 			auto &Application = *pApplication;
 
-			// Exclude requests reported by container and VM guests from host-wide limits. Host configuration and requests from applications on
-			// the host or in Local environments still contribute.
-			if (auto *pEnvironment = mp_Environments.f_FindEqual(Application.m_Settings.m_LaunchEnvironment))
-			{
-				if ((*pEnvironment)->m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Local)
-					continue;
-			}
+			if (!fp_ApplicationCountsTowardHostLimits(Application))
+				continue;
 
 			if (Application.m_RegisterInfo.m_Resources_Threads)
 				nThreads += *Application.m_RegisterInfo.m_Resources_Threads;
@@ -74,12 +69,38 @@ namespace NMib::NCloud::NAppManager
 #endif
 	}
 
+	// Exclude requests reported by container and VM guests from host-wide limits. Host configuration and requests from applications on the host
+	// or in Local environments still contribute.
+	bool CAppManagerActor::fp_ApplicationCountsTowardHostLimits(CApplication const &_Application)
+	{
+		if (auto *pEnvironment = mp_Environments.f_FindEqual(_Application.m_Settings.m_LaunchEnvironment))
+		{
+			if ((*pEnvironment)->m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Local)
+				return false;
+		}
+
+		return true;
+	}
+
+	// Runs one limits script at a time, and runs it again when the totals changed meanwhile, so that the latest totals are written last.
 	void CAppManagerActor::fp_UpdateLimits()
 	{
-		fp_SetupLimits() > [](TCAsyncResult<void> &&_Result)
+		if (mp_bUpdatingLimits)
+		{
+			mp_bUpdateLimitsAgain = true;
+			return;
+		}
+
+		mp_bUpdatingLimits = true;
+		fp_SetupLimits() > [this](TCAsyncResult<void> &&_Result)
 			{
+				mp_bUpdatingLimits = false;
+
 				if (!_Result)
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to update limits: {}", _Result.f_GetExceptionStr());
+
+				if (fg_Exchange(mp_bUpdateLimitsAgain, false))
+					fp_UpdateLimits();
 			}
 		;
 	}

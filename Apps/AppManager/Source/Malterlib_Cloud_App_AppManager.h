@@ -1372,6 +1372,7 @@ namespace NMib::NCloud::NAppManager
 
 		TCFuture<void> fp_SetupLimits();
 		void fp_UpdateLimits();
+		bool fp_ApplicationCountsTowardHostLimits(CApplication const &_Application);
 
 		bool fp_AutoStartApp(TCSharedPointer<CApplication> const &_pApplication, bool &o_bNeedEncryption);
 		void fp_UpdateApplicationDependencies();
@@ -1459,6 +1460,8 @@ namespace NMib::NCloud::NAppManager
 		umint mp_nAutoUpdateDelays = 0;
 
 		bool mp_bPendingAutoUpdate = false;
+		bool mp_bUpdatingLimits = false;
+		bool mp_bUpdateLimitsAgain = false;  /// Totals changed while the limits script ran.
 		bool mp_bLogLaunchesToStdErr = false;
 		bool mp_bPendingSelfUpdateInProgress = false;
 		bool mp_bEnableApplicationStatusSensors = true;
