@@ -147,6 +147,7 @@ namespace NMib::NCloud::NAppManager
 			, CCallingHostInfo _CallingHostInfo
 			, bool _bCheckPermissions
 			, CStrSecure _RunAsUserPassword
+			, bool _bAutomatic
 		)
 		-> TCFuture<void>
 	{
@@ -304,6 +305,7 @@ namespace NMib::NCloud::NAppManager
 		pState->m_RequiredTags = RequiredTags;
 		pState->m_bDryRun = bDryRun;
 		pState->m_bBypassCoordination = _Update.m_bBypassCoordination;
+		pState->m_bAutomatic = _bAutomatic;
 		pState->m_Auditor = Auditor;
 		pState->m_bUpdateSettings = bUpdateSettings;
 		pState->m_RunAsUserPassword = fg_Move(_RunAsUserPassword);
@@ -334,6 +336,15 @@ namespace NMib::NCloud::NAppManager
 
 		auto Result = co_await fp_UpdateApplicationRunProcess(pState).f_Wrap();
 
+		// The download and unpack directories that the cleanups delete are shared by the updates of the application, so the cleanups of an
+		// update that ends early, as a deferred one, end before its in-progress scope lets the next update, like its retry, start.
+		if (pState->m_TemporaryDirectoryCleanup)
+			co_await pState->m_TemporaryDirectoryCleanup->f_Destroy().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to clean up the update unpack directory");
+		if (pState->m_DownloadDirectoryCleanup)
+			co_await pState->m_DownloadDirectoryCleanup->f_Destroy().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to clean up the update download directory");
+		pState->m_DownloadDirectoryCleanup.f_Clear();
+		pState->m_TemporaryDirectoryCleanup.f_Clear();
+
 		if (Result)
 		{
 			Auditor.f_Info(fg_Format("Application '{}' updated successfully", pState->m_pApplication->m_Name));
@@ -352,9 +363,11 @@ namespace NMib::NCloud::NAppManager
 			(
 				(
 					fp_OnUpdateEvent(pState, EUpdateStage::EUpdateStage_Failed, Error)
-					+ self / [=, this, bUnencrypted = pState->m_bUnencrypted]() -> TCFuture<void>
+					+ self / [=, this, bUnencrypted = pState->m_bUnencrypted, bDeferred = pState->m_bRefusedBeforeStop]() -> TCFuture<void>
 					{
-						if (!pApplication->m_bDeleted && bUnencrypted)
+						// A deferred update changed nothing for the application to handle, and the error script would start the environment that
+						// refused the update, also during the delay after a failed start that holds automatic starts
+						if (!pApplication->m_bDeleted && bUnencrypted && !bDeferred)
 						{
 							auto ScriptResult = co_await fp_RunUpdateScript
 								(
@@ -374,7 +387,18 @@ namespace NMib::NCloud::NAppManager
 								DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Error script failed: {}", ScriptResult.f_GetExceptionStr());
 						}
 						else
-							DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Skipped error script: bDeleted {}   bUnencrypted {}", pApplication->m_bDeleted, bUnencrypted);
+						{
+							DMibLogWithCategory
+								(
+									Malterlib/Cloud/AppManager
+									, Info
+									, "Skipped error script: bDeleted {}   bUnencrypted {}   bDeferred {}"
+									, pApplication->m_bDeleted
+									, bUnencrypted
+									, bDeferred
+								)
+							;
+						}
 
 						co_return {};
 					}

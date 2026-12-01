@@ -293,11 +293,27 @@ namespace NMib::NCloud::NAppManager
 			if (auto pException = State.f_CheckAbort())
 				co_return pException;
 
-			// Guest-managed applications have no host application directory. Stage their downloads under the host's environment storage.
+			// Guest-managed applications have no host application directory. Stage their downloads under the host's environment storage. The
+			// close of encrypted storage waits for the download, whose writes resolve their paths by name.
+			TCSharedPointer<CEnvironment> pDownloadStagingEnvironment;
+			auto EndDownloadStaging = g_OnScopeExit / [&pDownloadStagingEnvironment]
+				{
+					if (pDownloadStagingEnvironment)
+						fg_Exchange(pDownloadStagingEnvironment, nullptr)->f_EndHostStaging();
+				}
+			;
+
 			if (State.m_pRemoteStorageEnvironment)
 			{
+				// Storage that is closed or closing changed nothing, so it defers the update, which the open of the storage retries
 				if (CStr Error = fp_CheckEnvironmentStagingStorage(*State.m_pRemoteStorageEnvironment); !Error.f_IsEmpty())
+				{
+					State.m_bRefusedBeforeStop = true;
 					co_return DMibErrorInstance(Error);
+				}
+
+				pDownloadStagingEnvironment = State.m_pRemoteStorageEnvironment;
+				++pDownloadStagingEnvironment->m_nHostStagings;
 			}
 
 			CStr DownloadDirectoryRoot;
@@ -324,7 +340,16 @@ namespace NMib::NCloud::NAppManager
 				}
 			;
 
-			VersionInfo = co_await fp_DownloadApplication(State.m_pApplication->m_Settings.m_VersionManagerApplication, State.m_VersionID, DownloadDirectory);
+			auto DownloadResult = co_await fp_DownloadApplication(State.m_pApplication->m_Settings.m_VersionManagerApplication, State.m_VersionID, DownloadDirectory).f_Wrap();
+
+			// Shutdown ends running downloads, so the update reports the shutdown rather than the ended transfer.
+			if (auto pException = State.f_CheckAbort())
+				co_return pException;
+
+			if (!DownloadResult)
+				co_return DownloadResult.f_GetException();
+
+			VersionInfo = fg_Move(*DownloadResult);
 
 			State.m_fOnInfo(fg_Format("Application downloaded, unpacking"));
 		}
@@ -430,6 +455,17 @@ namespace NMib::NCloud::NAppManager
 
 		// As on master, recording the attempt sends no application change, so change subscribers see it with the next one, at the latest when the
 		// attempt saves its state or fails.
+		// A deferral of a retry of the failed build keeps the hold of that failure, and with it the error of the failure.
+		if
+		(
+			Application.m_LastTriedInstalledVersion == Application.m_LastFailedInstalledVersion
+			&& Application.m_LastTriedInstalledVersionInfo.m_Time == Application.m_LastFailedInstalledVersionTime
+			&& Application.m_LastTriedInstalledVersionInfo.m_RetrySequence == Application.m_LastFailedInstalledVersionRetrySequence
+		)
+		{
+			State.m_FailureHoldError = Application.m_LastTriedInstalledVersionError;
+		}
+
 		State.m_bSetLastTried = true;
 		Application.m_LastTriedInstalledVersion = State.m_VersionID;
 		Application.m_LastTriedInstalledVersionInfo = VersionInfo;
@@ -448,6 +484,30 @@ namespace NMib::NCloud::NAppManager
 
 		co_await fp_UpdateApplicationJson(State.m_pApplication);
 		co_return {};
+	}
+
+	// Whether the environment of an update in environment-managed storage refuses the update for a while, which defers an update that fails
+	// before the old application stops: it changed nothing, and its failure counts as one before the download, so automatic updates don't hold
+	// the version and retry it at the dependency pass that ends the refusal.
+	//
+	// An environment that refuses file applies, as at the guest deadline of a restart, also refuses the guest work that staging waits for, like
+	// the OS dependency installs of the agent configuration, until the pass that ends the restart or stop. The start that staging needs is refused
+	// the same way while a pull replaces the container or the environment is stopped manually, until the replacement or an --environment-start
+	// runs that pass, while a settings batch of the shared Colima VM runs, until the pass that ends the batch, and while the encrypted storage of
+	// its parent is closed, until its open. A stop of the environment since _nStops, also one that ended while the failure destroyed the transfer,
+	// as the teardown after its agent disconnected, defers the update the same way.
+	bool CAppManagerActor::fp_EnvironmentRefusesUpdate(TCSharedPointer<CEnvironment> const &_pEnvironment, umint _nStops)
+	{
+		CStr StorageError;
+		CAppManagerInterface::EStatusSeverity StorageSeverity;
+
+		return _pEnvironment->f_RefusesFileApplies()
+			|| _pEnvironment->m_nStops != _nStops
+			|| _pEnvironment->m_bReplacingContainerAfterPull
+			|| _pEnvironment->m_bStoppedManually
+			|| fp_EnvironmentWaitsForSettingsRestart(_pEnvironment)
+			|| !fp_EnvironmentStorageReady(*_pEnvironment, StorageError, StorageSeverity)
+		;
 	}
 
 	TCFuture<void> CAppManagerActor::fp_UpdateApplication_Unpack(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState)
@@ -477,10 +537,27 @@ namespace NMib::NCloud::NAppManager
 
 		bool bRemoteStorage = (bool)State.m_pRemoteStorageEnvironment;
 
+		// The close of encrypted storage waits for the writes into the environment storage below, which resolve their paths by name and would
+		// otherwise land on the unencrypted mount point. The cleanup of the unpack directory only deletes, so it runs without the pin.
+		TCSharedPointer<CEnvironment> pHostStagingEnvironment;
+		auto EndHostStaging = g_OnScopeExit / [&pHostStagingEnvironment]
+			{
+				if (pHostStagingEnvironment)
+					fg_Exchange(pHostStagingEnvironment, nullptr)->f_EndHostStaging();
+			}
+		;
+
 		if (bRemoteStorage)
 		{
+			// Storage that closed after the download ended changed nothing, so it defers the update, which the open of the storage retries
 			if (CStr Error = fp_CheckEnvironmentStagingStorage(*State.m_pRemoteStorageEnvironment); !Error.f_IsEmpty())
+			{
+				State.m_bRefusedBeforeStop = true;
 				co_return DMibErrorInstance(Error);
+			}
+
+			pHostStagingEnvironment = State.m_pRemoteStorageEnvironment;
+			++pHostStagingEnvironment->m_nHostStagings;
 		}
 
 		CStr TemporaryDirectoryRoot;
@@ -578,11 +655,31 @@ namespace NMib::NCloud::NAppManager
 			;
 		}
 
+		if (pHostStagingEnvironment)
+			fg_Exchange(pHostStagingEnvironment, nullptr)->f_EndHostStaging();
+
 		// Staging starts and prepares the guest. Keep it out of a dry run.
 		if (!bRemoteStorage || State.m_bDryRun)
 			co_return {};
 
-		co_return co_await fp_StageApplicationInEnvironment(_pState, State.m_pRemoteStorageEnvironment);
+		// Staging replaces the count with the one when it sends the stage to an agent, so a failure after that is compared with the stops since
+		// that agent took the stage, and a failure before it with the stops since staging began, which includes a stop that staging waited for.
+		State.m_nStageEnvironmentStops = State.m_pRemoteStorageEnvironment->m_nStops;
+		auto StageResult = co_await fp_StageApplicationInEnvironment(_pState, State.m_pRemoteStorageEnvironment).f_Wrap();
+
+		// The old application is still intact, so a staging failure that the environment caused defers the update. Staging itself marks the
+		// refusals of its start that can end before this check, as the one while a window session owns the VM.
+		auto &RemoteStorageEnvironment = *State.m_pRemoteStorageEnvironment;
+		bool bRefusesFileApplies = RemoteStorageEnvironment.f_RefusesFileApplies();
+		if (!StageResult && !State.f_CheckAbort() && fp_EnvironmentRefusesUpdate(State.m_pRemoteStorageEnvironment, State.m_nStageEnvironmentStops))
+		{
+			State.m_bRefusedBeforeStop = true;
+
+			if (bRefusesFileApplies)
+				co_return DMibErrorInstance("Environment '{}' is stopping: {}"_f << RemoteStorageEnvironment.m_Name << StageResult.f_GetExceptionStr());
+		}
+
+		co_return fg_Move(StageResult);
 	}
 
 	TCFuture<void> CAppManagerActor::fp_StageApplicationInEnvironment(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CEnvironment> _pEnvironment)
@@ -619,12 +716,29 @@ namespace NMib::NCloud::NAppManager
 			{
 				bool bStopping = _pEnvironment->m_bStopping || _pEnvironment->m_nStopsWaitingForStart;
 				bool bStartsEnvironment = !_pEnvironment->m_bStarting && (!_pEnvironment->f_IsStarted() || bStopping);
+
+				// A window session owns the VM, so the start is refused until its agent connects, which runs the deferred update, or the session
+				// ends. A window session whose agent is connected stages like a started environment, and its failures are not deferred.
+				if (bStartsEnvironment && _pEnvironment->m_bWindowOpen)
+				{
+					State.m_bRefusedBeforeStop = true;
+					co_return DMibErrorInstance("Environment '{}' is open in a window"_f << _pEnvironment->m_Name);
+				}
+
 				if (bStartsEnvironment && fp_EnvironmentWaitsForSettingsRestart(_pEnvironment))
 				{
 					// The batch can end before the update handles the refusal, so the refusal defers the update here
 					State.m_bRefusedBeforeStop = true;
-					mp_bPendingAutoUpdate = true;
 					co_return DMibErrorInstance("Environment '{}' waits for the restart of its settings change"_f << _pEnvironment->m_Name);
+				}
+
+				// After a failed start or a lost agent, the start that automatic staging needs waits for the delay that holds automatic starts,
+				// which also ends a failed start of this update. The update is deferred, and the dependency pass that ends the delay retries it. An
+				// add or an explicit update starts the environment at once, as --environment-start does, since no pass retries it.
+				if (bStartsEnvironment && _pEnvironment->m_nAutoStartDelays && State.m_bAutomatic)
+				{
+					State.m_bRefusedBeforeStop = true;
+					co_return DMibErrorInstance("Environment '{}' waits for the delay after a failed start"_f << _pEnvironment->m_Name);
 				}
 
 				if (_pEnvironment->m_bStarting || !bStopping)
@@ -681,6 +795,10 @@ namespace NMib::NCloud::NAppManager
 		TCAsyncResult<CAppManagerEnvironmentInterface::CApplicationStageResult> StageResult;
 		if (_pEnvironment->m_AgentInterface)
 		{
+			// Counted in the actor turn that sends the request to the agent that takes the stage, after the waits above for a stop of the
+			// environment, so neither a stop that staging waited for nor one that an agent connected after counts as a later stop.
+			State.m_nStageEnvironmentStops = _pEnvironment->m_nStops;
+
 			StageResult = co_await _pEnvironment->m_AgentInterface.f_CallActor(&CAppManagerEnvironmentInterface::f_StageApplicationFiles)
 				(fg_Move(Stage))
 				.f_Timeout(600.0, "Timed out starting to stage the application files in the environment (10 minutes)")
@@ -781,6 +899,25 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
+		// An environment that refuses the update, as at the guest deadline of a restart or while the encrypted storage of its parent is closed,
+		// would refuse the apply after the stop, which persists that the application is blocked from launching. Admission that closes during the
+		// stop does that too, as any update that fails after the stop, until the next update. A refusal here changed nothing, so it defers the
+		// update as fp_EnvironmentRefusesUpdate describes. A stop of the environment since its agent took the stage, as the teardown after the
+		// agent disconnected, is a refusal too: the apply would start the environment during the delay that holds automatic starts after it.
+		if (State.m_pRemoteStorageEnvironment && fp_EnvironmentRefusesUpdate(State.m_pRemoteStorageEnvironment, State.m_nStageEnvironmentStops))
+		{
+			auto &Environment = *State.m_pRemoteStorageEnvironment;
+			State.m_bRefusedBeforeStop = true;
+
+			if (Environment.f_RefusesFileApplies())
+				co_return DMibErrorInstance("Environment '{}' is stopping"_f << Environment.m_Name);
+
+			if (CStr Error = fp_CheckEnvironmentStagingStorage(Environment); !Error.f_IsEmpty())
+				co_return DMibErrorInstance(Error);
+
+			co_return DMibErrorInstance("Environment '{}' is stopped or being restarted"_f << Environment.m_Name);
+		}
+
 		TCAsyncResult<uint32> ExitStatus = co_await State.m_pApplication->f_Stop(EStopFlag_PreventLaunchUpdate).f_Wrap();
 
 		NStr::CStr Error = fp_GetApplicationStopErrors(ExitStatus, State.m_pApplication->m_Name);
@@ -880,7 +1017,9 @@ namespace NMib::NCloud::NAppManager
 				Apply.m_VersionExtraInfo = State.m_pVersionInfo->m_ExtraInfo.f_ToString(nullptr);
 			}
 
-			// Apply removes old files before moving new files in. A stop in that interval leaves incomplete files.
+			// Apply removes old files before moving new files in. A stop in that interval, like a shutdown that ends the environment, leaves
+			// incomplete files, as a crash does during a replacement on the host. Launch stays blocked from the stop of the old application until
+			// an update saves its state, and the next update replaces the files again.
 			++pEnvironment->m_nFileApplies;
 			auto EndFileApply = g_OnScopeExit / [pEnvironment]
 				{

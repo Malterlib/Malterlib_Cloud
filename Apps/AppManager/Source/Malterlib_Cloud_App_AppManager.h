@@ -227,17 +227,24 @@ namespace NMib::NCloud::NAppManager
 			TCVector<CStr> m_OSDependencies; /// Supplements the agent application's OS dependencies.
 		};
 
+		struct CFileApplyClosure;
+
 		struct CEnvironment
 		{
 			CEnvironment(CStr const &_Name, CAppManagerActor *_pThis);
 
 			void f_SetStatus(CStr const &_Status, CAppManagerInterface::EStatusSeverity _Severity);
+			void f_EndHostStaging();
 			bool f_IsStarted() const;
 			bool f_AgentUpdateDefers() const;
-			bool f_AgentConfigurationDefers() const;
 			bool f_AgentUpdateDefersStop(fp64 _GuestDeferralsEnd) const;
 			bool f_RefusesFileApplies() const;
+			bool f_GuestWorkClosed() const;
 			void f_SetAgentUpdateInProgress(CStr &&_Description);
+			umint f_CountExplicitStart();
+			bool f_BeginStartKeepingStopMark();
+			void f_CountManualStopRequest();
+			bool f_ManualStopPending() const;
 
 			CIntrusiveRefCount m_RefCount;
 
@@ -301,19 +308,30 @@ namespace NMib::NCloud::NAppManager
 			CStr m_AgentConfigurationError;              /// A launch retries the most recent failed configuration.
 			CStr m_AgentUpdateInProgress;                /// OS update or dependency install report. The host clears it when the agent reports completion, disconnects or stops.
 			CAppManagerGuestDeferral m_AgentUpdateDeferral;
-			umint m_nUpdateAdmissionClosed = 0;          /// Keeps admission of new agent updates closed until the environment stops.
+			umint m_nUpdateAdmissionClosed = 0;          /// Refuses agent updates that no operation in progress needs, until the environment stops.
+			umint m_nGuestWorkClosed = 0;                /// Refuses file applies and new agent updates, also those of operations in progress.
+			umint m_nStoppedGuestWorkClosed = 0;         /// As m_nGuestWorkClosed, while m_bStoppedManually is set, which an explicit start clears.
+			/// The closures that hold the environment, whose deadlines refuse guest work as m_nGuestWorkClosed does.
+			TCSet<CFileApplyClosure *> m_FileApplyClosures;
 			bool m_bStarting = false;
 			bool m_bStartAbortRequested = false;         /// A stop waits for startup to abort its retries and agent connection wait.
 			bool m_bStarted = false;
 			bool m_bStopping = false;
 			umint m_nStopsWaitingForStart = 0;           /// Stops that wait for the start in progress to end, which new starts wait for as for a stop in progress.
-			bool m_bForceStopped = false;                /// The guest reached the force-stop deadline during shutdown for a host reboot. Its agent interface is detached.
+			bool m_bForceStopped = false;                /// The guest reached the force-stop deadline during the AppManager shutdown. Its agent interface is detached.
 			bool m_bForceStopping = false;               /// The container or VM may still use the storage until the force-stop finishes.
 			TCVector<TCPromise<void>> m_OnForceStopFinished;
+			umint m_nHostStagings = 0;                   /// Adds and updates that write the files of an application into the storage on the host.
+			TCVector<TCPromise<void>> m_OnHostStagingsEnded;
 			bool m_bRemoving = false;
 			umint m_nAutoStartDelays = 0;                /// Automatic starts skip the environment while the delay after a failed start runs.
 			bool m_bReplacingContainerAfterPull = false; /// New starts fail and automatic launches wait until container replacement finishes.
 			umint m_nStops = 0;                          /// Lets a waiting restart detect another stop before proceeding.
+			umint m_nManualStopRequests = 0;             /// Counts the --environment-stop commands from their start, so a waiting restart gives way to a later one.
+			umint m_nExplicitStarts = 0;                 /// Lets a waiting --environment-stop detect an --environment-start or --environment-restart meanwhile.
+			umint m_nStartsKeepingStopMark = 0;          /// Explicit starts in progress that cleared the manual-stop mark or overlap one that did.
+			umint m_nSucceededExplicitStarts = 0;        /// An explicit start that shutdown ends keeps the manual-stop mark only while none succeeded since it began.
+			umint m_nSucceededStartsAtStopMarkClear = 0; /// m_nSucceededExplicitStarts when an explicit start last cleared the manual-stop mark.
 			bool m_bRestartWhenIdlePending = false;      /// Requests join this restart while it waits for the environment to become idle.
 
 			CAppManagerActor *m_pThis;
@@ -346,6 +364,28 @@ namespace NMib::NCloud::NAppManager
 			TCFuture<void> f_RequestEnvironmentRestart(CStr _Reason) override;
 
 			DMibDelegatedActorImplementation(CAppManagerActor);
+		};
+
+		// Keeps refusing the file applies of its environments, which fp_WaitForEnvironmentIdle begins for all of them once the guest deadline
+		// passed, or m_Deadline when the caller sets it, until the caller that stops the environments drops it
+		struct CFileApplyClosure
+		{
+			~CFileApplyClosure();
+
+			void f_AddEnvironment(TCSharedPointer<CEnvironment> const &_pEnvironment);
+			void f_RemoveEnvironment(TCSharedPointer<CEnvironment> const &_pEnvironment);
+			void f_Close();
+			void f_CloseUpdateAdmission();
+			void f_End();
+
+			TCVector<TCSharedPointer<CEnvironment>> m_Environments;
+			fp64 m_Deadline = fp64::fs_Inf();      /// Closes at this time of CAppManagerGuestDeferral::fs_Now also while no wait checks it, as during a stop.
+			bool m_bClosed = false;
+			bool m_bEndsWithExplicitStart = false; /// Ends at an --environment-start or --environment-restart, which supersedes the --environment-stop that holds it.
+			bool m_bEndsWithManualStop = false;    /// Ends at an --environment-stop, which supersedes the restart that holds it.
+			bool m_bEndsWithStop = false;          /// Ends when a stop of its environment begins, which supersedes the guest-requested restart that holds it.
+			bool m_bEnded = false;                 /// Refuses no file applies any more, and the idle waits that use it end.
+			bool m_bUpdateAdmissionClosed = false; /// Holds m_nUpdateAdmissionClosed of its environments until it ends.
 		};
 
 		struct CApplication
@@ -552,6 +592,7 @@ namespace NMib::NCloud::NAppManager
 		{
 			TCActor<CFileTransferReceive> m_DownloadVersionReceive;
 			CActorSubscription m_Subscription;
+			TCOptional<TCFuture<void>> m_ReceiveDestroy; ///< The destroy of the receive actor that shutdown started, which the download waits for
 		};
 
 		struct CCloudManagerState
@@ -744,6 +785,7 @@ namespace NMib::NCloud::NAppManager
 
 			TCSharedPointer<CEnvironment> m_pRemoteStorageEnvironment; /// Null when the host manages the application files.
 			CStr m_AgentStageID;
+			umint m_nStageEnvironmentStops = 0;                        /// The stops of the environment when staging began, and when its agent took the stage once staging sent it.
 			TCActor<CFileTransferSend> m_StageSend;                    /// Transfers staged files into the environment. Destroy it to abort an in-flight transfer.
 			TCActorFunctorWithID<TCFuture<void> ()> m_fStageFinish;    /// Dropping the functor uncalled aborts an in-flight receive.
 			TCSharedPointer<CApplicationSettings> m_pNewSettings;
@@ -757,6 +799,7 @@ namespace NMib::NCloud::NAppManager
 			TCSharedPointer<NTime::CStopwatch> m_pStopwatch;
 			CTime m_StartUpdateTime;
 			CStr m_UniqueUpdateID;
+			CStr m_FailureHoldError;                                   /// The error of the failed build this attempt retries, which stays when a deferral keeps the hold of that failure.
 			TCVector<CStr> m_Files;
 			CDistributedAppAuditor m_Auditor;
 			bool m_bDryRun = false;
@@ -769,6 +812,8 @@ namespace NMib::NCloud::NAppManager
 			bool m_bSuperseded = false;                                /// Another update recorded its attempt while startup finishes this self-update.
 			bool m_bBypassCoordination = false;
 			bool m_bFailureRecorded = false;                           /// The failure is visible in application info while the error script still runs.
+			bool m_bRefusedBeforeStop = false;                         /// The environment refused the update before the old application stopped, which defers it.
+			bool m_bAutomatic = false;                                 /// Started by the automatic updates, which a dependency pass retries when deferred.
 		};
 
 		struct COnAppUpdateInfoChange
@@ -789,6 +834,13 @@ namespace NMib::NCloud::NAppManager
 		{
 			CStr m_StartupError;
 			bool m_bQuitManager = false;
+		};
+
+		struct CPreventLaunchFlags
+		{
+			bool m_bUser = false;
+			bool m_bUpdate = false;
+			bool m_bDelayAfterFailure = false;
 		};
 
 		struct CDistributedAppSensorReporterImplementation : public CDistributedAppSensorReporter
@@ -908,6 +960,7 @@ namespace NMib::NCloud::NAppManager
 		NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> fp_HostMonitorRebootNeededFunctor(NEncoding::CEJsonSorted const &_AutoUpdateConfig);
 
 		TCFuture<void> fp_StartApp(NEncoding::CEJsonSorted const _Params) override;
+		TCFuture<void> fp_StopEnvironmentsAtShutdown(fp64 _ForceStopAfter);
 		TCFuture<void> fp_StopApp() override;
 		TCFuture<void> fp_Destroy() override;
 		TCFuture<void> fp_PauseReporting();
@@ -1060,12 +1113,20 @@ namespace NMib::NCloud::NAppManager
 		;
 		TCFuture<CStr> fp_FetchVMAgentGuestLog(TCSharedPointer<CEnvironment> _pEnvironment, NVirtualization::CMacOSGuestProvisioning _Provisioning);
 		void fp_RestartEnvironmentsForAgentApplication(CStr const &_ApplicationName);
-		TCFuture<void> fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd = fp64::fs_Inf(), bool _bOnlyWhileStarted = false);
+		auto fp_WaitForEnvironmentIdle
+			(
+				TCSharedPointer<CEnvironment> _pEnvironment
+				, fp64 _GuestDeferralsEnd = fp64::fs_Inf()
+				, bool _bOnlyWhileStarted = false
+				, TCSharedPointer<CFileApplyClosure> _pFileApplyClosure = nullptr
+			)
+			-> TCFuture<void>
+		;
 		CStr fp_FindApplicationPreventingEnvironmentRestart(CEnvironment const &_Environment);
 		TCFuture<void> fp_RestartEnvironmentWhenIdle(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_SetEnvironmentSensorStatus(TCSharedPointer<CEnvironment> _pEnvironment, CStr _Status, CAppManagerInterface::EStatusSeverity _Severity);
 		TCFuture<void> fp_StopEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment);
-		TCFuture<void> fp_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd);
 		void fp_StopEnvironmentAfterFailedStart(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_Failure);
 		TCFuture<void> fp_ForceStopGuestEnvironmentsAfter(TCFuture<void> _Timeout);
 		TCFuture<void> fp_ForceStopGuestEnvironment(TCSharedPointer<CEnvironment> _pEnvironment);
@@ -1099,6 +1160,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_EnsureAppleContainerSystem(TCSharedPointer<CEnvironment> _pEnvironment);
 		bool fp_UseOwnColimaSystem(TCSharedPointer<CEnvironment> const &_pEnvironment);
 		bool fp_EnvironmentWaitsForSettingsRestart(TCSharedPointer<CEnvironment> const &_pEnvironment);
+		bool fp_EnvironmentRefusesUpdate(TCSharedPointer<CEnvironment> const &_pEnvironment, umint _nStops);
 		static bool fsp_SettingsUseOwnColimaSystem(CEnvironmentSettings const &_Settings);
 		TCVector<CStr> fp_RunningColimaEnvironmentNames(CStr const &_ExcludeName);
 		bool fp_EnvironmentUsesHostDataDirectory(CEnvironment const &_Environment);
@@ -1131,7 +1193,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_RemoveEnvironmentDataVolume(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_StageApplicationInEnvironment(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_RemoveApplicationEnvironmentStorage(TCSharedPointer<CApplication> _pApplication);
-		TCFuture<void> fp_StopEnvironmentAfterStorageRemoval(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_StopEnvironmentAfterStorageRemoval(TCSharedPointer<CEnvironment> _pEnvironment, umint _nExplicitStarts);
 
 		TCFuture<void> fp_EnsureEnvironmentDataRoot();
 		TCFuture<void> fp_WaitForApplicationFilesApply(CStr _Name);
@@ -1211,6 +1273,7 @@ namespace NMib::NCloud::NAppManager
 				, CCallingHostInfo _CallingHostInfo
 				, bool _bCheckPermissions = true
 				, CStrSecure _RunAsUserPassword = {}
+				, bool _bAutomatic = false
 			)
 			-> TCFuture<void>
 		;
@@ -1379,6 +1442,9 @@ namespace NMib::NCloud::NAppManager
 		void fp_InitialStartupFailed(CExceptionPointer const &_pException);
 		void fp_LaunchWhenDependenciesSatisfied(TCSharedPointer<CApplication> const &_pApplication);
 		TCFuture<void> fp_ClearPreventLaunch(TCSharedPointer<CApplication> _pApplication);
+		TCFuture<CPreventLaunchFlags> fp_ClearPreventLaunchUnlessStopping(TCSharedPointer<CApplication> _pApplication);
+		TCFuture<void> fp_RestorePreventLaunch(TCSharedPointer<CApplication> _pApplication, CPreventLaunchFlags _Previous);
+		TCFuture<void> fp_RestorePreventLaunchAfterShutdownEndedLaunch(TCSharedPointer<CApplication> _pApplication, CPreventLaunchFlags _Previous, CDistributedAppAuditor _Auditor);
 
 		void fp_ApplicationStartBackup(TCSharedPointer<CApplication> const &_pApplication);
 		TCFuture<void> fp_RestartApplicationBackup(TCSharedPointer<CApplication> _pApplication);

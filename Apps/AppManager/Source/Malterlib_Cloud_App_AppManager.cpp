@@ -1117,9 +1117,51 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+	namespace
+	{
+		// The graceful stops of container and VM environments need the agent connections, which the distribution manager ends when the
+		// kill-hosts timeout of the shutdown expires, so environments still running this long before that are force-stopped.
+		constexpr fp64 gc_ShutdownGuestForceStopMarginSeconds = 15.0;
+		constexpr fp64 gc_ShutdownPauseReportingSeconds = 10.0;
+	}
+
+	// Stops the environments, and force-stops the container and VM environments that still run after _ForceStopAfter seconds. The force-stop
+	// detaches their agents, which ends the guest calls the stops wait for.
+	TCFuture<void> CAppManagerActor::fp_StopEnvironmentsAtShutdown(fp64 _ForceStopAfter)
+	{
+		CLogError LogError("Malterlib/Cloud/AppManager");
+
+		CActorSubscription ForceStopTimer;
+		TCFuture<void> ForceStop;
+		{
+			// Timers need at least a millisecond
+			auto TimeoutAbortable = co_await fg_TimeoutAbortable(fg_Max(_ForceStopAfter, 0.001));
+			ForceStopTimer = fg_Move(TimeoutAbortable.m_Subscription);
+			ForceStop = fp_ForceStopGuestEnvironmentsAfter(fg_Move(TimeoutAbortable.m_Future));
+		}
+
+		{
+			TCFutureVector<void> EnvironmentStops;
+			for (auto &pEnvironment : mp_Environments)
+				fp_StopEnvironmentInternal(pEnvironment) > EnvironmentStops;
+
+			co_await fg_AllDone(EnvironmentStops).f_Wrap() > LogError.f_Warning("Failed to stop environments");
+		}
+
+		co_await ForceStopTimer->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy the environment force-stop timer");
+		co_await fg_Move(ForceStop).f_Wrap() > LogError.f_Warning("Failed to force-stop environments");
+
+		co_return {};
+	}
+
+	// Shutdown ends within the kill-hosts timeout of the distributed app, 90 seconds, so that the service manager doesn't kill the AppManager,
+	// and with it the VMs it hosts. It aborts work in progress instead of waiting for it: guest deferrals bound host reboots and environment
+	// restarts, not the shutdown.
 	TCFuture<void> CAppManagerActor::fp_StopApp()
 	{
 		CLogError LogError("Malterlib/Cloud/AppManager");
+
+		NTime::CStopwatch ShutdownStopwatch(true);
 
 		mp_bStoppingApp = true;
 
@@ -1138,75 +1180,41 @@ namespace NMib::NCloud::NAppManager
 				Promise.f_SetException(DMibErrorInstance("The AppManager is shutting down"));
 		}
 
-		// Before a host reboot, arm a timer to initiate force-stop of container and VM guests if shutdown is still in progress at expiry.
-		CActorSubscription GuestLimitTimer;
-		TCFuture<void> GuestLimitForceStop;
-		if (mp_bRebooting)
+		// Refuse new agent updates and file applies, also those of operations in progress. The environment stops below end the guest work that
+		// runs. Encryption closes that wait for the host stagings of an environment wait again, until the graceful deadline.
+		for (auto &pEnvironment : mp_Environments)
 		{
-			auto TimeoutAbortable = co_await fg_TimeoutAbortable(CAppManagerGuestDeferral::mc_LimitSeconds);
-			GuestLimitTimer = fg_Move(TimeoutAbortable.m_Subscription);
-			GuestLimitForceStop = fp_ForceStopGuestEnvironmentsAfter(fg_Move(TimeoutAbortable.m_Future));
+			++pEnvironment->m_nGuestWorkClosed;
+
+			auto StagingWaits = fg_Move(pEnvironment->m_OnHostStagingsEnded);
+			for (auto &Promise : StagingWaits)
+				Promise.f_SetResult();
+		}
+
+		// Shutdown ends the version downloads instead of waiting for them, and downloads that start afterwards are refused. An update whose
+		// download ends this way fails at the download stage, which automatic updates retry.
+		for (auto &Download : mp_Downloads)
+		{
+			TCActor<CFileTransferReceive> Receive = Download.m_DownloadVersionReceive;
+			Download.m_ReceiveDestroy = fg_Move(Receive).f_Destroy();
 		}
 
 		if (mp_RebootScheduleTimerSubscrption)
 			co_await fg_Exchange(mp_RebootScheduleTimerSubscrption, nullptr)->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy reboot timer subscription");
 
-		co_await fp_PauseReporting().f_Wrap() > LogError.f_Warning("Failed to pause reporting at shutdown");
+		co_await fp_PauseReporting().f_Timeout(gc_ShutdownPauseReportingSeconds, "Timed out pausing reporting at shutdown").f_Wrap()
+			> LogError.f_Warning("Failed to pause reporting at shutdown")
+		;
+
+		// The environments stop while the waits for updates and the application stops below run, which can last until the host connections end.
+		// Their graceful stops need the agent connections, so they have to finish before that.
+		TCFuture<void> EnvironmentStops = fp_StopEnvironmentsAtShutdown(mp_Settings.m_KillHostsTimeoutOnShutdown - gc_ShutdownGuestForceStopMarginSeconds - ShutdownStopwatch.f_GetTime());
 
 		auto CanDestroyFuture = mp_pCanDestroy->f_Future();
 		mp_pCanDestroy.f_Clear();
 		co_await fg_Move(CanDestroyFuture);
 
 		co_await fp_CancelAllApplicationUpdatesOnStopAppManager();
-
-		// Initial installs cannot be cancelled like updates. Stopping their environment interrupts staging or file application.
-		while (true)
-		{
-			bool bPendingInstalls = false;
-			for (auto &pEnvironment : mp_Environments)
-			{
-				if (pEnvironment->m_nPendingInstalls)
-				{
-					bPendingInstalls = true;
-					break;
-				}
-			}
-
-			if (!bPendingInstalls)
-				break;
-
-			co_await fg_Timeout(1.0);
-		}
-
-		// Only application updates and installs can need a guest installation during shutdown, so close update admission once they are done.
-		// The wait for agent work below then covers only updates admitted before the close, and the environment stops cannot interrupt a newly
-		// admitted update.
-		for (auto &pEnvironment : mp_Environments)
-			++pEnvironment->m_nUpdateAdmissionClosed;
-
-		// Stopping an environment interrupts scripts, including error scripts that outlive their update, and can leave an interrupted package
-		// installation broken. Closing a parent's encrypted storage also stops its environments. During shutdown, reject new updates. This wait
-		// uses individual deferrals for container and VM package updates and its own deadline for scripts in every environment, including Local
-		// environments.
-		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
-		while (true)
-		{
-			bool bGuestDeferralsEnded = CAppManagerGuestDeferral::fs_Now() >= GuestDeferralsEnd;
-			bool bAgentWork = false;
-			for (auto &pEnvironment : mp_Environments)
-			{
-				if (pEnvironment->f_AgentUpdateDefers() || (pEnvironment->m_nRunningScripts && !bGuestDeferralsEnded))
-				{
-					bAgentWork = true;
-					break;
-				}
-			}
-
-			if (!bAgentWork)
-				break;
-
-			co_await fg_Timeout(1.0);
-		}
 
 		{
 			TCFutureVector<uint32> ApplicationStops;
@@ -1216,25 +1224,12 @@ namespace NMib::NCloud::NAppManager
 			co_await fg_AllDone(ApplicationStops).f_Wrap() > LogError.f_Warning("Failed to stop applications");
 		}
 
+		co_await fg_Move(EnvironmentStops).f_Wrap() > LogError.f_Warning("Failed to stop environments");
+
 		for (auto &pApplication : mp_Applications)
 		{
 			pApplication->f_AbortPendingLaunches();
 			pApplication->f_Clear();
-		}
-
-		// Stop directly during AppManager shutdown to bypass the normal environment idle wait, which can last an hour.
-		{
-			TCFutureVector<void> EnvironmentStops;
-			for (auto &pEnvironment : mp_Environments)
-				fp_StopEnvironmentInternal(pEnvironment) > EnvironmentStops;
-
-			co_await fg_AllDone(EnvironmentStops).f_Wrap() > LogError.f_Warning("Failed to stop environments");
-		}
-
-		if (GuestLimitTimer)
-		{
-			co_await GuestLimitTimer->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy the guest deferral limit timer");
-			co_await fg_Move(GuestLimitForceStop).f_Wrap() > LogError.f_Warning("Failed to force-stop environments");
 		}
 
 		{

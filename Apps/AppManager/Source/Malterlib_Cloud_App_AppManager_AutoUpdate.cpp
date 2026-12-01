@@ -368,6 +368,42 @@ namespace NMib::NCloud::NAppManager
 				}
 			}
 
+			if (auto pEnvironment = fp_ApplicationRemoteStorageEnvironment(*pApplication))
+			{
+				// Staging refuses an environment stopped manually, and the download and staging refuse closed encrypted storage of its parent.
+				// Both can last indefinitely, so they don't keep the check rescheduled, which would make each dependency pass retry the failed
+				// downloads of other applications. The --environment-start or --environment-restart that ends a manual stop and the open of
+				// the encryption or a close of it that fails schedule the check.
+				CStr StorageError;
+				CAppManagerInterface::EStatusSeverity StorageSeverity;
+				if (pEnvironment->m_bStoppedManually || !fp_EnvironmentStorageReady(*pEnvironment, StorageError, StorageSeverity))
+				{
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "Its environment is stopped or its storage is closed, skip '{}'", pApplication->m_Name);
+					continue;
+				}
+
+				// An environment that refuses file applies would refuse the update before it stops the application, and staging refuses an
+				// environment whose container a pull replaces or whose window session has no agent yet, which would hold the version. The
+				// restart or stop that refuses them and the replacement end with a dependency pass, and the agent of a window session runs the
+				// check when it connects, as does the end of a window session whose agent never connected.
+				if (pEnvironment->f_RefusesFileApplies() || pEnvironment->m_bReplacingContainerAfterPull || (pEnvironment->m_bWindowOpen && !pEnvironment->m_AgentInterface))
+				{
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "Its environment refuses file applies, reschedule '{}'", pApplication->m_Name);
+					bReschedule = true;
+					continue;
+				}
+
+				// Staging refuses the start it needs while the delay after a failed start or a lost agent holds automatic starts, but only after the
+				// download and unpack, which each pass would then repeat. The delay ends with a dependency pass, which runs the rescheduled check.
+				bool bStartsEnvironment = !pEnvironment->m_bStarting && (!pEnvironment->f_IsStarted() || pEnvironment->m_bStopping || pEnvironment->m_nStopsWaitingForStart);
+				if (bStartsEnvironment && pEnvironment->m_nAutoStartDelays)
+				{
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "Its environment waits for the delay after a failed start, reschedule '{}'", pApplication->m_Name);
+					bReschedule = true;
+					continue;
+				}
+			}
+
 			CAppManagerInterface::CApplicationUpdate Update;
 			Update.m_Version = VersionID.m_VersionID;
 			Update.m_Platform = pApplication->m_LastInstalledVersion.m_Platform;
@@ -386,6 +422,8 @@ namespace NMib::NCloud::NAppManager
 					}
 					, fg_GetCallingHostInfo()
 					, false
+					, {}
+					, true
 				)
 				> [](TCAsyncResult<> &&_Results) mutable
 				{

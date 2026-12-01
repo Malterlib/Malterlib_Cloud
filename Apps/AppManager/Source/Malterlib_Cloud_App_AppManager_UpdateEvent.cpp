@@ -497,19 +497,72 @@ namespace NMib::NCloud::NAppManager
 				if (_pState->m_VersionID.f_IsValid())
 				{
 					EUpdateStage FailureStage = _pState->m_bPendingSelfUpdate ? EUpdateStage::EUpdateStage_StartNewApp : Application.m_UpdateStage;
+					CTime VersionTime = _pState->m_VersionTime;
+					uint32 VersionRetrySequence = _pState->m_VersionRetrySequence;
+					CStr Error = _Message;
+
+					// An environment that refused the update before the old application stopped deferred it, which counts as a failure before the
+					// download, so automatic updates don't hold the version. A failure of the same build that holds automatic updates stays, as a
+					// deferred manual retry of it didn't reach the step that failed. The retry is scheduled with the record, before the in-progress
+					// scope of the update ends with a dependency pass, since a pass before the record finds the version failed and drops the retry.
+					//
+					// A retry of a version named by ID that is deferred before the download has no build time or retry sequence yet. It retries the
+					// failed build of that ID, so it records the attempt with the build of the failure, which keeps the hold.
+					if (_pState->m_bRefusedBeforeStop)
+					{
+						mp_bPendingAutoUpdate = true;
+
+						bool bSameBuild
+							= !VersionTime.f_IsValid()
+							|| (Application.m_LastFailedInstalledVersionTime == VersionTime && Application.m_LastFailedInstalledVersionRetrySequence == VersionRetrySequence)
+						;
+
+						bool bKeepsFailureHold
+							= Application.m_LastFailedInstalledVersionFailureStage > EUpdateStage::EUpdateStage_DownloadVersion
+							&& Application.m_LastFailedInstalledVersion == _pState->m_VersionID
+							&& bSameBuild
+						;
+
+						if (bKeepsFailureHold)
+						{
+							FailureStage = Application.m_LastFailedInstalledVersionFailureStage;
+							VersionTime = Application.m_LastFailedInstalledVersionTime;
+							VersionRetrySequence = Application.m_LastFailedInstalledVersionRetrySequence;
+
+							// Application info keeps the error of the failure that holds automatic updates. The Failed notification and the result of the
+							// retry report the deferral.
+							CStr FailureHoldError = _pState->m_FailureHoldError;
+							if
+							(
+								!_pState->m_bSetLastTried
+								&& Application.m_LastTriedInstalledVersion == Application.m_LastFailedInstalledVersion
+								&& Application.m_LastTriedInstalledVersionInfo.m_Time == VersionTime
+								&& Application.m_LastTriedInstalledVersionInfo.m_RetrySequence == VersionRetrySequence
+							)
+							{
+								FailureHoldError = Application.m_LastTriedInstalledVersionError;
+							}
+
+							if (!FailureHoldError.f_IsEmpty())
+								Error = FailureHoldError;
+						}
+						else
+							FailureStage = EUpdateStage::EUpdateStage_DownloadVersion;
+					}
+
 					if (Application.m_LastFailedInstalledVersionFailureStage != FailureStage)
 						Application.m_LastFailedInstalledVersionFailureStage = FailureStage;
 					if (FailureStage > EUpdateStage::EUpdateStage_DownloadVersion)
 					{
 						Application.m_LastFailedInstalledVersion = _pState->m_VersionID;
-						Application.m_LastFailedInstalledVersionTime = _pState->m_VersionTime;
-						Application.m_LastFailedInstalledVersionRetrySequence = _pState->m_VersionRetrySequence;
+						Application.m_LastFailedInstalledVersionTime = VersionTime;
+						Application.m_LastFailedInstalledVersionRetrySequence = VersionRetrySequence;
 					}
 					if (!_pState->m_bSetLastTried)
 					{
 						Application.m_LastTriedInstalledVersion = _pState->m_VersionID;
-						Application.m_LastTriedInstalledVersionInfo.m_Time = _pState->m_VersionTime;
-						Application.m_LastTriedInstalledVersionInfo.m_RetrySequence = _pState->m_VersionRetrySequence;
+						Application.m_LastTriedInstalledVersionInfo.m_Time = VersionTime;
+						Application.m_LastTriedInstalledVersionInfo.m_RetrySequence = VersionRetrySequence;
 
 						// As when an update records its attempt before it fails, the result of a self-update that startup finishes must not replace
 						// the result of this attempt.
@@ -517,7 +570,7 @@ namespace NMib::NCloud::NAppManager
 						if (pPending && pPending.f_Get() != _pState.f_Get() && pPending->m_pApplication.f_Get() == _pState->m_pApplication.f_Get())
 							pPending->m_bSuperseded = true;
 					}
-					Application.m_LastTriedInstalledVersionError = _Message;
+					Application.m_LastTriedInstalledVersionError = Error;
 				}
 
 				fp_SendAppChange_AddedOrChanged(*_pState->m_pApplication);

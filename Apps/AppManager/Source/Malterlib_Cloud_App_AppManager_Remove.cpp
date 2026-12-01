@@ -50,15 +50,17 @@ namespace NMib::NCloud::NAppManager
 		// it runs in the background of the AppManager once the removal ended, also when the removal fails, and the removal returns its result
 		// without waiting for it.
 		TCSharedPointer<CEnvironment> pStopEnvironmentAfterRemoval;
+		umint nExplicitStartsBeforeRemoval = 0;
 		auto StopEnvironmentAfterRemoval = co_await fg_AsyncDestroy
 			(
-				[pThis, &pStopEnvironmentAfterRemoval]() -> TCFuture<void>
+				[pThis, &pStopEnvironmentAfterRemoval, &nExplicitStartsBeforeRemoval]() -> TCFuture<void>
 				{
 					auto pEnvironment = fg_Move(pStopEnvironmentAfterRemoval);
+					umint nExplicitStarts = nExplicitStartsBeforeRemoval;
 
 					if (pEnvironment)
 					{
-						pThis->fp_StopEnvironmentAfterStorageRemoval(fg_Move(pEnvironment))
+						pThis->fp_StopEnvironmentAfterStorageRemoval(fg_Move(pEnvironment), nExplicitStarts)
 							> fg_LogError("Malterlib/Cloud/AppManager", "Failed to stop the environment after removing the application storage")
 						;
 					}
@@ -108,7 +110,12 @@ namespace NMib::NCloud::NAppManager
 		// --force-install if retained files other than staging and reserved directories are present.
 		if (_bDeleteApplicationData)
 		{
-			pStopEnvironmentAfterRemoval = pRemoteStorageEnvironment;
+			// An explicit start during the removal leaves the environment to the commands that start and stop it
+			if (pRemoteStorageEnvironment)
+			{
+				pStopEnvironmentAfterRemoval = pRemoteStorageEnvironment;
+				nExplicitStartsBeforeRemoval = pRemoteStorageEnvironment->m_nExplicitStarts;
+			}
 
 			auto RemoveStorageResult = co_await pThis->fp_RemoveApplicationEnvironmentStorage(pApplicationPtr).f_Wrap();
 			if (!RemoveStorageResult && !_bForce)

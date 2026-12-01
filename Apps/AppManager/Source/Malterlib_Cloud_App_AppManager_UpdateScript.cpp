@@ -329,6 +329,14 @@ namespace NMib::NCloud::NAppManager
 			if (!pEnvironment->m_AgentInterface)
 				co_return DMibErrorInstance("Cannot run update script: the agent of environment '{}' disconnected"_f << pEnvironment->m_Name);
 
+			// A stop that began while this call waited would interrupt the script, and the agent stays connected while applications stop. Closed
+			// admission alone doesn't refuse the script: the stops that close it wait for the application operation that runs the script. Closed
+			// guest work does: a stop closes it once it no longer waits for that operation, as after its guest deadline. A post-update script that
+			// a stop or restart refuses here fails like one that fails by itself and leaves launch allowed, as one that shutdown refuses: the
+			// application keeps its last migrated version, which the next update passes to the script as the previous version.
+			if (pEnvironment->m_bStopping || pEnvironment->m_bStartAbortRequested || pEnvironment->f_GuestWorkClosed())
+				co_return DMibErrorInstance("Cannot run update script: environment '{}' is stopping"_f << pEnvironment->m_Name);
+
 			++pEnvironment->m_nRunningScripts;
 			auto RunningScript = g_OnScopeExit / [pEnvironment]
 				{

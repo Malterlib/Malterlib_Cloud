@@ -35,6 +35,11 @@ namespace NMib::NCloud::NAppManager
 	void CAppManagerActor::fp_AppEncryptionStateChanged(TCSharedPointer<CApplication> const &_pApplication, bool _bEncrypted)
 	{
 		_pApplication->m_bEncryptionOpened = _bEncrypted;
+
+		// Automatic updates skip the applications of environments whose storage is closed or closing without rescheduling
+		if (_bEncrypted)
+			mp_bPendingAutoUpdate = true;
+
 		fp_UpdateApplicationDependencies();
 	}
 
@@ -75,7 +80,35 @@ namespace NMib::NCloud::NAppManager
 
 		if (_Operation == EEncryptOperation_Close)
 		{
+			// f_CloseEncryption clears the flag: it resumes in a later turn of the actor, and after a failed close only knows whether the storage
+			// is open once it has checked whether it is still mounted.
+			ClosingEncryption.f_Clear();
 			pEncryptionApplication->m_bClosingEncryption = true;
+
+			// The stops below share one guest deadline. From that deadline the closure refuses new agent updates and file applies in every
+			// environment the close can stop, so an environment that the stops reach after a slow stop of another can't admit an update that its
+			// own stop then interrupts at once.
+			fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+			TCSharedPointer<CFileApplyClosure> pFileApplyClosure = fg_Construct();
+			pFileApplyClosure->m_Deadline = GuestDeferralsEnd;
+
+			CStr Directory = pEncryptionApplication->f_GetDirectory();
+
+			// Bind mounts remain in the container's namespace and keep the encrypted device busy.
+			auto fMountsStorage = [&](CEnvironment const &_Environment)
+				{
+					if (_Environment.m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Container)
+						return false;
+
+					for (auto &Mount : _Environment.m_ContainerMounts)
+					{
+						if (fg_AppManager_PathsOverlap(Mount, Directory))
+							return true;
+					}
+
+					return false;
+				}
+			;
 
 			// A forced stop marks the environment stopped and detaches the guest before attempting to terminate its container or an
 			// AppManager-owned VM. The guest can still hold the storage while force-stop is in progress.
@@ -108,43 +141,61 @@ namespace NMib::NCloud::NAppManager
 					{
 						ConfinedEnvironments.f_Insert(fg_TempCopy(pEnvironment));
 					}
+
+					if (fMountsStorage(*pEnvironment))
+						pFileApplyClosure->f_AddEnvironment(pEnvironment);
 				}
 
-				// Closing encryption waits for agent OS updates, without waiting for application idle state.
+				for (auto &pEnvironment : ConfinedEnvironments)
+					pFileApplyClosure->f_AddEnvironment(pEnvironment);
+
+				// Closing encryption waits for agent OS updates and guest file applies, without waiting for application idle state.
 				for (auto &pEnvironment : ConfinedEnvironments)
 				{
 					if (pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_bStopping)
-						co_await (fp_StopEnvironmentAfterAgentUpdates(pEnvironment) % "Failed to stop environment before closing encryption");
+						co_await (fp_StopEnvironmentAfterAgentUpdates(pEnvironment, GuestDeferralsEnd) % "Failed to stop environment before closing encryption");
+				}
+
+				// An add or update that writes the files of an application into the storage on the host resolves the paths by name, so its writes
+				// would land on the unencrypted mount point once the storage is unmounted. Shutdown aborts those writes, and when one still runs at
+				// the graceful deadline the storage stays open. Shutdown wakes a wait that began before it, which then waits only until that deadline.
+				for (auto &pEnvironment : ConfinedEnvironments)
+				{
+					while (pEnvironment->m_nHostStagings)
+					{
+						auto StagingsEnded = pEnvironment->m_OnHostStagingsEnded.f_Insert().f_Future();
+						if (mp_bStoppingApp)
+						{
+							co_await
+								(
+									fg_Move(StagingsEnded).f_Timeout(fp_ShutdownGracefulTimeLeft(), "Timed out waiting for the staging of applications on the host")
+									% "Not closing encryption while applications are staged into its storage"
+								)
+							;
+						}
+						else
+							co_await fg_Move(StagingsEnded);
+					}
 				}
 			}
 
-			// Bind mounts remain in the container's namespace and keep the encrypted device busy. The container stays stopped until the storage
-			// opens again.
+			// Containers that mount the storage stay stopped until it opens again.
 			{
-				CStr Directory = pEncryptionApplication->f_GetDirectory();
-
 				TCVector<TCSharedPointer<CEnvironment>> MountingEnvironments;
 				for (auto &pEnvironment : mp_Environments)
 				{
-					if (pEnvironment->m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Container)
-						continue;
-
 					if (!pEnvironment->f_IsStarted() && !pEnvironment->m_bStarting && !pEnvironment->m_bStopping)
 						continue;
 
-					bool bMounts = false;
-					for (auto &Mount : pEnvironment->m_ContainerMounts)
+					if (fMountsStorage(*pEnvironment))
 					{
-						if (fg_AppManager_PathsOverlap(Mount, Directory))
-							bMounts = true;
-					}
-
-					if (bMounts)
+						pFileApplyClosure->f_AddEnvironment(pEnvironment);
 						MountingEnvironments.f_Insert(fg_TempCopy(pEnvironment));
+					}
 				}
 
 				for (auto &pEnvironment : MountingEnvironments)
-					co_await (fp_StopEnvironmentAfterAgentUpdates(pEnvironment) % "Failed to stop environment before closing encryption");
+					co_await (fp_StopEnvironmentAfterAgentUpdates(pEnvironment, GuestDeferralsEnd) % "Failed to stop environment before closing encryption");
 			}
 
 			if (pEncryptionApplication->m_DirectoryMonitorSubscription)

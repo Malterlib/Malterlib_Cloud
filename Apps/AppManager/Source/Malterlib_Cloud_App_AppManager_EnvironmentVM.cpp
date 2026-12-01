@@ -1730,6 +1730,11 @@ namespace NMib::NCloud::NAppManager
 			if (!_pEnvironment->f_IsStarted() && !_pEnvironment->m_bStarting)
 				_pEnvironment->f_SetStatus("Not started", CAppManagerInterface::EStatusSeverity_Warning);
 
+			// Automatic updates reschedule while the window has no agent, and no dependency pass ends a session that doesn't restart the
+			// environment
+			if (mp_bPendingAutoUpdate && !mp_bStoppingApp)
+				fp_AutoUpdate_Update();
+
 			co_return {};
 		}
 
@@ -1880,7 +1885,11 @@ namespace NMib::NCloud::NAppManager
 			// A client that disconnects here ends the session before the stop, so new VM settings apply at the next start, which the operator controls.
 			co_await _pCommandLine->f_StdOut("Stopping environment '{}'\n"_f << Name);
 
-			co_await fp_WaitForEnvironmentIdle(pEnvironment);
+			// Both idle waits share one guest deadline, which closes the file applies from that time also between the waits and during the stop.
+			fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+			TCSharedPointer<CFileApplyClosure> pFileApplyClosure = fg_Construct();
+			pFileApplyClosure->m_Deadline = GuestDeferralsEnd;
+			co_await fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure);
 
 			// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine through
 			// the actor queue, where an update can be admitted first, so wait again with admission closed. The window session admits updates.
@@ -1891,7 +1900,7 @@ namespace NMib::NCloud::NAppManager
 				}
 			;
 
-			co_await fp_WaitForEnvironmentIdle(pEnvironment);
+			co_await fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure);
 			auto StopResult = co_await fp_StopEnvironmentInternal(pEnvironment).f_Wrap();
 			if (!StopResult)
 				co_return _pCommandLine->f_AddAsyncResult(StopResult);

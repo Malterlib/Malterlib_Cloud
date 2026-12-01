@@ -3,6 +3,7 @@
 
 #include <Mib/Encoding/JsonShortcuts>
 #include <Mib/Concurrency/ActorSubscription>
+#include <Mib/Concurrency/AsyncDestroy>
 #include <Mib/Concurrency/LogError>
 #include "Malterlib_Cloud_App_AppManager.h"
 
@@ -418,12 +419,34 @@ namespace NMib::NCloud::NAppManager
 	{
 		using namespace NStr;
 
+		// Shutdown ends the downloads in mp_Downloads, so none may start after it.
+		if (mp_bStoppingApp)
+			co_return DMibErrorInstance("AppManager stopped");
+
 		auto const DownloadID = fg_RandomID(mp_Downloads);
 		auto &DownloadState = mp_Downloads[DownloadID];
-		auto Cleanup = g_OnScopeExitActor / [this, DownloadID]
-			{
-				mp_Downloads.f_Remove(DownloadID);
-			}
+
+		// The download ends once the receive actor is destroyed, which waits for the write that the transfer runs, so no write of the transfer
+		// reaches the destination after the download returned: the caller can release the storage it downloads into.
+		auto EndDownload = co_await fg_AsyncDestroyLogError
+			(
+				[this, DownloadID]() -> TCFuture<void>
+				{
+					auto *pDownload = mp_Downloads.f_FindEqual(DownloadID);
+					if (!pDownload)
+						return g_Void;
+
+					TCFuture<void> ReceiveDestroyed;
+					if (pDownload->m_ReceiveDestroy)
+						ReceiveDestroyed = fg_Move(*pDownload->m_ReceiveDestroy);
+					else
+						ReceiveDestroyed = fg_Move(pDownload->m_DownloadVersionReceive).f_Destroy();
+
+					mp_Downloads.f_Remove(DownloadID);
+
+					return ReceiveDestroyed;
+				}
+			)
 		;
 
 		DownloadState.m_DownloadVersionReceive = fg_ConstructActor<CFileTransferReceive>

@@ -406,7 +406,8 @@ namespace NMib::NCloud::NAppManager
 
 			bool bGuest = fp_ApplicationRunsInGuest(Application);
 
-			// Classify operations waiting only on container or VM guests as guest deferrals, even if the application runs on the host.
+			// Classify operations waiting only on container or VM guests as guest deferrals, even if the application runs on the host. A wait for
+			// the other instances of a coordinated update counts as host work, since they can run on other hosts, also when they wait for a guest.
 			if (Application.f_IsInProgress())
 			{
 				bool bGuestWait = Application.f_InProgressWaitsOnlyForGuest();

@@ -348,7 +348,8 @@ namespace NMib::NCloud::NAppManager
 						;
 
 						// Stop children and dependents before this application. Await host stops first so only the remaining wait counts as a
-						// guest deferral. A host stop counts as host work even while it waits on guests of its own.
+						// guest deferral. A host stop counts as host work even while it waits on guests of its own, and so does the stop of a guest
+						// application with host applications among its dependents, also after those have stopped.
 						TCFutureVector<uint32> HostChildrenCloses;
 						TCFutureVector<uint32> GuestChildrenCloses;
 						TCVector<CStr> HostChildrenEnvironments;
@@ -389,7 +390,7 @@ namespace NMib::NCloud::NAppManager
 							--pApplication->m_nGuestWaits;
 
 						// Force-stop marks the environment before attempting to terminate its guest processes. Application stop errors from that
-						// environment are logged without failing this host stop.
+						// environment are logged without failing this host stop, also when they came from a host application that depends on it.
 						auto fForceStopped = [&](CStr const &_Environment)
 							{
 								auto *pEnvironment = pApplication->m_pThis->mp_Environments.f_FindEqual(_Environment);
@@ -464,7 +465,9 @@ namespace NMib::NCloud::NAppManager
 									}
 								;
 
-								// Pre-stop goes through the host's distributed app interface. The environment agent supervises the process.
+								// Pre-stop goes through the host's distributed app interface. The environment agent supervises the process. During
+								// shutdown, the force-stop of a container or VM environment ends these guest calls, and the host connections end at
+								// the kill-hosts timeout of the shutdown.
 								if (pApplication->m_AppInterface && pApplication->m_AppInterface->f_InterfaceVersion() >= CDistributedAppInterfaceClient::EProtocolVersion_SupportPreStop)
 								{
 									DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Pre-stopping application '{}'", pApplication->m_Name);
@@ -636,7 +639,60 @@ namespace NMib::NCloud::NAppManager
 						if (m_Settings.m_EncryptionStorage.f_IsEmpty() || !m_bEncryptionOpened)
 							co_return _Status;
 
-						co_await m_pThis->fp_ChangeEncryption(pApplication, EEncryptOperation_Close, false);
+						auto CloseResult = co_await m_pThis->fp_ChangeEncryption(pApplication, EEncryptOperation_Close, false).f_Wrap();
+
+						// Automatic updates skip the applications of environments whose storage closes. A close that fails can have unmounted the file
+						// system before the close of its device failed, and updates would then write to the unencrypted mount point, so the storage
+						// counts as open again only while its directory is still mounted, and otherwise stays closed until it is opened again. The close
+						// leaves m_bClosingEncryption set for this function to clear, so starts and stagings stay refused until the storage state is known.
+						if (!CloseResult)
+						{
+							if (!m_bEncryptionOpened)
+							{
+								m_bClosingEncryption = false;
+								co_return CloseResult.f_GetException();
+							}
+
+							auto BlockingActorCheckout = fg_BlockingActor();
+							auto MountedResult = co_await
+								(
+									g_Dispatch(BlockingActorCheckout) / [Directory = f_GetDirectory()]() -> bool
+									{
+										for (auto &Mount : CFile::fs_GetMounts(EFileMountType_Block | EFileMountType_Special | EFileMountType_Local | EFileMountType_Remote))
+										{
+											if (Mount == Directory)
+												return true;
+										}
+
+										return false;
+									}
+								)
+								.f_Wrap()
+							;
+
+							if (!MountedResult)
+							{
+								DMibLogWithCategory
+									(
+										Malterlib/Cloud/AppManager
+										, Error
+										, "Failed to check whether the encrypted storage of '{}' is still mounted: {}"
+										, m_Name
+										, MountedResult.f_GetExceptionStr()
+									)
+								;
+							}
+
+							m_bClosingEncryption = false;
+							if (m_bEncryptionOpened)
+								m_pThis->fp_AppEncryptionStateChanged(pApplication, MountedResult && *MountedResult);
+							else
+								m_pThis->fp_UpdateApplicationDependencies();
+
+							co_return CloseResult.f_GetException();
+						}
+
+						m_bClosingEncryption = false;
 
 						co_return _Status;
 					}
