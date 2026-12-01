@@ -833,6 +833,8 @@ namespace NMib::NCloud::NAppManager
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
 
+			// A failed replacement leaves the entries it created untracked. They block only a later package that turns one of its directories
+			// into a file.
 			State.m_Files = co_await
 				(
 					g_Dispatch(BlockingActorCheckout)
