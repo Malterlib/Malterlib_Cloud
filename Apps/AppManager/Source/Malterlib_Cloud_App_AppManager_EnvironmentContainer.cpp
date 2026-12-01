@@ -943,9 +943,19 @@ namespace NMib::NCloud::NAppManager
 						RestartEnvironments.f_Insert(fg_TempCopy(pEnvironment));
 				}
 
+				// The idle waits of all the environments share one guest deadline, so guest work can't hold up the restart longer than the limit.
+				// The file applies of all of them stay closed from that deadline until the stops below have begun, so an install that finished
+				// staging can't start replacing files between the waits, between the last wait and the stop, or in an environment that the loop
+				// reaches after the deadline.
+				fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+				TCSharedPointer<CFileApplyClosure> pFileApplyClosure = fg_Construct();
+				pFileApplyClosure->m_Deadline = GuestDeferralsEnd;
+				for (auto &pEnvironment : RestartEnvironments)
+					pFileApplyClosure->f_AddEnvironment(pEnvironment);
+
 				for (auto &pEnvironment : RestartEnvironments)
 				{
-					co_await fp_WaitForEnvironmentIdle(pEnvironment, fp64::fs_Inf(), true);
+					co_await fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, true, pFileApplyClosure);
 
 					// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine
 					// through the actor queue, where an update can be admitted first, so wait again with admission closed.
@@ -956,7 +966,7 @@ namespace NMib::NCloud::NAppManager
 						}
 					;
 
-					co_await fp_WaitForEnvironmentIdle(pEnvironment, fp64::fs_Inf(), true);
+					co_await fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, true, pFileApplyClosure);
 
 					// A stop would wait for the start of an environment that stopped during the idle waits, which waits for this restart.
 					if (!pEnvironment->f_IsStarted())

@@ -1769,9 +1769,7 @@ namespace NMib::NCloud::NAppManager
 	}
 
 	// An admitted update defers host reboot until completion or disconnection. For container and VM agents, the guest deadline also ends the
-	// deferral. Refuse new updates once environment stop or host reboot has begun, or AppManager shutdown has finished waiting for application
-	// updates and installs. Until then, shutdown admits them because an update or install it waits for can launch in the guest and need an
-	// installation.
+	// deferral. Refuse new updates once environment stop, host reboot or AppManager shutdown has begun.
 	TCFuture<void> CAppManagerActor::CAppManagerEnvironmentHostInterfaceImplementation::f_ReportEnvironmentUpdateState(bool _bUpdating, CStr _Description)
 	{
 		auto pThis = m_pThis;
@@ -1781,15 +1779,32 @@ namespace NMib::NCloud::NAppManager
 			co_return DErrorInstance("Environment agent not associated with your host");
 
 		// A stop waiting for startup to abort may not yet have set m_bStopping or closed update admission. A guest that is already busy keeps
-		// admission for work queued behind its current work, within its guest deferral.
-		if
-		(
-			_bUpdating
-			&& pEnvironment->m_AgentUpdateInProgress.f_IsEmpty()
-			&& (pEnvironment->m_bStopping || pEnvironment->m_bStartAbortRequested || pEnvironment->m_nUpdateAdmissionClosed || pThis->mp_bRebooting)
-		)
+		// admission for work queued behind its current work, within its guest deferral. Closed update admission refuses only new work: the stops
+		// that close it wait for the application operations, installs and configurations in progress, whose launches can need an installation.
+		// The stop follows its last idle wait in the next turn of the actor, so an application operation that starts in between keeps admission
+		// open for a guest update that the stop then interrupts. That takes an operation and a new guest update both arriving within that one
+		// turn of an environment that was idle, which isn't a normal path, so the idle wait doesn't close admission itself.
+		if (_bUpdating && pEnvironment->m_AgentUpdateInProgress.f_IsEmpty())
 		{
-			co_return DErrorInstance("The environment is stopping");
+			bool bOperationsInProgress = pEnvironment->m_nPendingInstalls || pEnvironment->m_nPendingAgentConfigurations;
+			for (auto &pApplication : pThis->mp_Applications)
+			{
+				if (pApplication->m_Settings.m_LaunchEnvironment == pEnvironment->m_Name && pApplication->f_IsInProgress())
+					bOperationsInProgress = true;
+			}
+
+			if
+			(
+				pEnvironment->m_bStopping
+				|| pEnvironment->m_bStartAbortRequested
+				|| pEnvironment->f_GuestWorkClosed()
+				|| pThis->mp_bRebooting
+				|| pThis->mp_State.m_bStoppingApp
+				|| (pEnvironment->m_nUpdateAdmissionClosed && !bOperationsInProgress)
+			)
+			{
+				co_return DErrorInstance("The environment is stopping");
+			}
 		}
 
 		CStr Description = fg_AppManager_SanitizeGuestText(_Description, 256);

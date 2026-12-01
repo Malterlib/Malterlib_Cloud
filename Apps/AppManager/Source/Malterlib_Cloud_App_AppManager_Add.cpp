@@ -709,7 +709,30 @@ namespace NMib::NCloud::NAppManager
 				pApplication->m_Settings.m_VersionManagerApplication = PackageInfo.m_Application;
 		}
 
-		co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, _bForceOverwrite) % Auditor);
+		// The settings of a local package are final, so its add sets up the encryption after the checks of the final settings below. A download
+		// goes into the encrypted storage, so an add that downloads sets it up before the download.
+		if (_FromLocalFile.f_IsEmpty())
+		{
+			// The download goes into the storage of a container or VM environment and pins the environment until it ends, so access to the
+			// environment is checked before. The checks of the environment and its storage below come after this suspension. The final check
+			// below covers an environment that the package selects.
+			if (pRemoteStorageEnvironment)
+				co_await fp_CheckEnvironmentAccess(pRemoteStorageEnvironment->m_Name, _CallingHostInfo);
+
+			// Shutdown refuses version downloads and stops environments, so an add that downloads or launches in an environment is refused during
+			// shutdown before it sets up encryption that the refusal would leave mounted. Shutdown also closes only the encrypted storage of the
+			// applications it collected when it began, so an add that sets up encrypted storage is refused too.
+			if
+			(
+				(mp_bStoppingApp || mp_State.m_bStoppingApp)
+				&& (!bNullApplication || !pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty() || !pApplication->m_Settings.m_EncryptionStorage.f_IsEmpty())
+			)
+			{
+				co_return Auditor.f_Exception("The AppManager is shutting down");
+			}
+
+			co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, _bForceOverwrite) % Auditor);
+		}
 
 		TCSharedPointer<CStr> pDeletePath = fg_Construct();
 		CStr SourcePath;
@@ -755,6 +778,28 @@ namespace NMib::NCloud::NAppManager
 			else
 				DownloadDirectoryRoot = Directory / "TempVersionDownload";
 			CStr DownloadDirectory = DownloadDirectoryRoot / fg_FastRandomID();
+
+			// The close of encrypted storage waits for the download into the environment storage, whose writes resolve their paths by name.
+			TCSharedPointer<CEnvironment> pDownloadStagingEnvironment;
+			auto EndDownloadStaging = g_OnScopeExit / [&pDownloadStagingEnvironment]
+				{
+					if (pDownloadStagingEnvironment)
+						fg_Exchange(pDownloadStagingEnvironment, nullptr)->f_EndHostStaging();
+				}
+			;
+
+			if (pRemoteStorageEnvironment)
+			{
+				// The pin also keeps the environment from being removed until the download ends, since closing encryption only waits for the
+				// stagings of the environments that exist. The setup of the encryption above can suspend while a removal starts.
+				auto *pCurrentEnvironment = mp_Environments.f_FindEqual(pRemoteStorageEnvironment->m_Name);
+				if (!pCurrentEnvironment || *pCurrentEnvironment != pRemoteStorageEnvironment || pRemoteStorageEnvironment->m_bRemoving)
+					co_return Auditor.f_Exception(fg_Format("Launch environment '{}' is being removed", pRemoteStorageEnvironment->m_Name));
+
+				pDownloadStagingEnvironment = pRemoteStorageEnvironment;
+				++pDownloadStagingEnvironment->m_nHostStagings;
+			}
+
 			_fOnInfo(fg_Format("Downloading version '{}' from version managers", VersionID));
 			auto VersionInfo = co_await (fp_DownloadApplication(VersionManagerApplication, VersionID, DownloadDirectory) % "Failed to download application from version manager" % Auditor);
 			{
@@ -803,6 +848,33 @@ namespace NMib::NCloud::NAppManager
 		if (CStr Sharing = fp_FindApplicationSharingEnvironmentStorage(pApplication->m_Name, pApplication->m_Settings); !Sharing.f_IsEmpty())
 			co_return Auditor.f_Exception(fg_Format("Application '{}' would share the environment storage of application '{}'", pApplication->m_Name, Sharing));
 
+		// Include the pending install in idle waits and reject environment removal until the application is added. The reservation comes before
+		// the encryption setup suspends, so the environment that the checks above validated is the one the install goes into.
+		TCSharedPointer<CEnvironment> pPendingInstallEnvironment;
+		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
+		{
+			if (!fp_EnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment))
+				co_return Auditor.f_Exception(fg_Format("Launch environment '{}' is being removed", pApplication->m_Settings.m_LaunchEnvironment));
+
+			// Shutdown stops the environments without waiting for the installs in them. The distributed app marks the shutdown before the
+			// AppManager does, and a local package sets up its encryption below.
+			if (mp_bStoppingApp || mp_State.m_bStoppingApp)
+				co_return Auditor.f_Exception("The AppManager is shutting down");
+
+			pPendingInstallEnvironment = *mp_Environments.f_FindEqual(pApplication->m_Settings.m_LaunchEnvironment);
+			++pPendingInstallEnvironment->m_nPendingInstalls;
+		}
+
+		auto PendingInstall = g_OnScopeExit / [pPendingInstallEnvironment]
+			{
+				if (pPendingInstallEnvironment)
+					--pPendingInstallEnvironment->m_nPendingInstalls;
+			}
+		;
+
+		if (!_FromLocalFile.f_IsEmpty())
+			co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, _bForceOverwrite) % Auditor);
+
 		mp_AddingApplicationsInStorage[pApplication->m_Name] = pApplication;
 
 #ifdef DPlatformFamily_Windows
@@ -818,23 +890,6 @@ namespace NMib::NCloud::NAppManager
 		_fOnInfo("Unpacking application");
 
 		TCVector<CStr> Files;
-		// Include the pending install in idle waits and reject environment removal until the application is added.
-		TCSharedPointer<CEnvironment> pPendingInstallEnvironment;
-		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
-		{
-			if (!fp_EnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment))
-				co_return Auditor.f_Exception(fg_Format("Launch environment '{}' is being removed", pApplication->m_Settings.m_LaunchEnvironment));
-
-			pPendingInstallEnvironment = *mp_Environments.f_FindEqual(pApplication->m_Settings.m_LaunchEnvironment);
-			++pPendingInstallEnvironment->m_nPendingInstalls;
-		}
-
-		auto PendingInstall = g_OnScopeExit / [pPendingInstallEnvironment]
-			{
-				if (pPendingInstallEnvironment)
-					--pPendingInstallEnvironment->m_nPendingInstalls;
-			}
-		;
 
 		if (pRemoteStorageEnvironment)
 		{
@@ -843,6 +898,15 @@ namespace NMib::NCloud::NAppManager
 			{
 				if (CStr Error = fp_CheckEnvironmentStagingStorage(*pRemoteStorageEnvironment); !Error.f_IsEmpty())
 					co_return Auditor.f_Exception(Error);
+
+				// The close of encrypted storage waits for the writes below, which resolve their paths by name and would otherwise land on the
+				// unencrypted mount point. The cleanup of the unpack directory only deletes, so it runs without the pin.
+				++pRemoteStorageEnvironment->m_nHostStagings;
+				auto EndHostStaging = g_OnScopeExit / [pRemoteStorageEnvironment]
+					{
+						pRemoteStorageEnvironment->f_EndHostStaging();
+					}
+				;
 
 				CStr UnpackRoot = fp_GetEnvironmentStorageDirectory(*pRemoteStorageEnvironment) / ".AppStage" / pApplication->m_Name / "Unpack";
 				CStr UnpackDirectory = UnpackRoot / fg_FastRandomID();
@@ -905,6 +969,9 @@ namespace NMib::NCloud::NAppManager
 					;
 				}
 
+				EndHostStaging.f_Clear();
+				pRemoteStorageEnvironment->f_EndHostStaging();
+
 				TCSharedPointerSupportWeak<CUpdateApplicationState> pStageState = fg_Construct();
 				pStageState->m_pApplication = pApplication;
 				pStageState->m_pRemoteStorageEnvironment = pRemoteStorageEnvironment;
@@ -945,6 +1012,10 @@ namespace NMib::NCloud::NAppManager
 
 				if (pRemoteStorageEnvironment->f_RefusesFileApplies())
 					co_return Auditor.f_Exception(fg_Format("Environment '{}' stopped before the application files were applied", pRemoteStorageEnvironment->m_Name));
+
+				// The distributed app begins stopping before the stop of AppManager closes the guest work, and a shutdown would interrupt the apply
+				if (mp_State.m_bStoppingApp || mp_bStoppingApp)
+					co_return Auditor.f_Exception("The AppManager is shutting down");
 
 				// Interrupting apply can leave files that require --force-install to replace. Let the apply finish or reach its own timeout,
 				// even after the guest deferral expires.

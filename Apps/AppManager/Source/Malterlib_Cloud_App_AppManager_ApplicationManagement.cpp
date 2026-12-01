@@ -668,6 +668,58 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+	// Fails once shutdown started. Shutdown stops the applications once, so an application that starts after that pass would miss its pre-stop
+	// and the close of its encryption. A shutdown that starts while the cleared launch blocks are saved gets them saved back, so the next
+	// AppManager start doesn't launch an application that was stopped or blocked. Returns the blocks it cleared, which the caller restores with
+	// fp_RestorePreventLaunch when shutdown ends the launch that follows.
+	TCFuture<CAppManagerActor::CPreventLaunchFlags> CAppManagerActor::fp_ClearPreventLaunchUnlessStopping(TCSharedPointer<CApplication> _pApplication)
+	{
+		if (mp_bStoppingApp || mp_State.m_bStoppingApp)
+			co_return DMibErrorInstance("The AppManager is shutting down");
+
+		CPreventLaunchFlags Previous;
+		Previous.m_bUser = _pApplication->m_bPreventLaunch_User;
+		Previous.m_bUpdate = _pApplication->m_bPreventLaunch_Update;
+		Previous.m_bDelayAfterFailure = _pApplication->m_bPreventLaunch_DelayAfterFailure;
+
+		co_await fp_ClearPreventLaunch(_pApplication);
+
+		if (!mp_bStoppingApp && !mp_State.m_bStoppingApp)
+			co_return fg_Move(Previous);
+
+		co_await fp_RestorePreventLaunch(_pApplication, Previous);
+
+		co_return DMibErrorInstance("The AppManager is shutting down");
+	}
+
+	TCFuture<void> CAppManagerActor::fp_RestorePreventLaunch(TCSharedPointer<CApplication> _pApplication, CPreventLaunchFlags _Previous)
+	{
+		if (!_Previous.m_bUser && !_Previous.m_bUpdate && !_Previous.m_bDelayAfterFailure)
+			co_return {};
+
+		_pApplication->m_bPreventLaunch_User = _pApplication->m_bPreventLaunch_User || _Previous.m_bUser;
+		_pApplication->m_bPreventLaunch_Update = _pApplication->m_bPreventLaunch_Update || _Previous.m_bUpdate;
+		_pApplication->m_bPreventLaunch_DelayAfterFailure = _pApplication->m_bPreventLaunch_DelayAfterFailure || _Previous.m_bDelayAfterFailure;
+
+		co_await (fp_UpdateApplicationJson(_pApplication) % "Failed to save application state");
+		co_return {};
+	}
+
+	// A launch or application startup that a shutdown ended leaves the launch blocks as they were before the start or restart cleared them, so the
+	// next AppManager start doesn't launch an application that was stopped or blocked. Doesn't fail: a failed save is logged.
+	auto CAppManagerActor::fp_RestorePreventLaunchAfterShutdownEndedLaunch(TCSharedPointer<CApplication> _pApplication, CPreventLaunchFlags _Previous, CDistributedAppAuditor _Auditor)
+		-> TCFuture<void>
+	{
+		if (!mp_bStoppingApp && !mp_State.m_bStoppingApp)
+			co_return {};
+
+		auto Result = co_await fp_RestorePreventLaunch(_pApplication, _Previous).f_Wrap();
+		if (!Result)
+			_Auditor.f_Warning(fg_Format("Failed to restore the launch blocks of '{}': {}", _pApplication->m_Name, Result.f_GetExceptionStr()));
+
+		co_return {};
+	}
+
 	NConcurrency::TCFuture<void> CAppManagerActor::CAppManagerInterfaceImplementation::f_Start(NStr::CStr _Name)
 	{
 		auto pThis = m_pThis;
@@ -702,18 +754,23 @@ namespace NMib::NCloud::NAppManager
 		if (!pApplication->m_ProcessLaunch.f_IsOfType<void>() || pApplication->m_bLaunched)
 			co_return Auditor.f_Exception("Application already started");
 
-		co_await pThis->fp_ClearPreventLaunch(pApplication);
+		// Updates launch their new builds without this check.
+		CPreventLaunchFlags PreviousPreventLaunch = co_await (pThis->fp_ClearPreventLaunchUnlessStopping(pApplication) % Auditor);
 
 		auto LaunchAppResult = co_await pThis->fp_LaunchApp(pApplication, true).f_Wrap();
 
 		if (!LaunchAppResult)
 		{
+			co_await pThis->fp_RestorePreventLaunchAfterShutdownEndedLaunch(pApplication, PreviousPreventLaunch, Auditor);
 			pThis->fp_LaunchWhenDependenciesSatisfied(pApplication);
 			co_return Auditor.f_Exception(fg_Format("Failed to launch app. Might retry periodically. {}", LaunchAppResult.f_GetExceptionStr()));
 		}
 
 		if (LaunchAppResult->m_StartupError)
+		{
+			co_await pThis->fp_RestorePreventLaunchAfterShutdownEndedLaunch(pApplication, PreviousPreventLaunch, Auditor);
 			co_return Auditor.f_Exception(fg_Format("Application startup failed: {}", LaunchAppResult->m_StartupError));
+		}
 
 		Auditor.f_Info(fg_Format("Started '{}'", _Name));
 
@@ -822,6 +879,11 @@ namespace NMib::NCloud::NAppManager
 		auto InProgressScope = co_await (pThis->fp_SetInProgressWithWait(pApplication, "Start") % Auditor);
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
+		// A restart refused during shutdown doesn't stop the application first. The checks below cover a shutdown that starts during the stop. The
+		// distributed app sets its flag before it prepares for shutdown, which can suspend before mp_bStoppingApp is set.
+		if (pThis->mp_bStoppingApp || pThis->mp_State.m_bStoppingApp)
+			co_return Auditor.f_Exception("The AppManager is shutting down");
+
 		TCAsyncResult<uint32> ExitStatus = co_await pApplication->f_Stop(EStopFlag_None).f_Wrap();
 
 		NStr::CStr Error = pThis->fp_GetApplicationStopErrors(ExitStatus, pApplication->m_Name);
@@ -835,18 +897,22 @@ namespace NMib::NCloud::NAppManager
 		if (pApplication->m_bDeleted)
 			co_return Auditor.f_Exception("Application has been deleted, aborting");
 
-		co_await pThis->fp_ClearPreventLaunch(pApplication);
+		CPreventLaunchFlags PreviousPreventLaunch = co_await (pThis->fp_ClearPreventLaunchUnlessStopping(pApplication) % Auditor);
 
 		TCAsyncResult<CAppLaunchResult> Result = co_await pThis->fp_LaunchApp(pApplication, true).f_Wrap();
 
 		if (!Result)
 		{
+			co_await pThis->fp_RestorePreventLaunchAfterShutdownEndedLaunch(pApplication, PreviousPreventLaunch, Auditor);
 			pThis->fp_LaunchWhenDependenciesSatisfied(pApplication);
 			co_return Auditor.f_Exception(fg_Format("Failed to launch app. Might retry periodically. {}", Result.f_GetExceptionStr()));
 		}
 
 		if (Result->m_StartupError)
+		{
+			co_await pThis->fp_RestorePreventLaunchAfterShutdownEndedLaunch(pApplication, PreviousPreventLaunch, Auditor);
 			co_return Auditor.f_Exception(fg_Format("Application startup failed: {}", Result->m_StartupError));
+		}
 
 		Auditor.f_Info(fg_Format("Restarted '{}'", _Name));
 

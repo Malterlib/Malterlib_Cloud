@@ -24,7 +24,7 @@ namespace NMib::NCloud::NAppManager
 		CStopwatch Stopwatch{true};
 
 		// Wait out guest reboot deferrals within one shared bound. Abort after ten cumulative minutes of host-side prevention, excluding time
-		// when only guests prevent reboot.
+		// when only guests prevent reboot. Each poll charges its whole interval to what it found, so the bound is approximate.
 		fp64 HostPreventedSeconds = 0.0;
 		while (true)
 		{
