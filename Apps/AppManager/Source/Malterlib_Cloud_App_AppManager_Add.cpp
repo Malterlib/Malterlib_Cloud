@@ -147,7 +147,8 @@ namespace NMib::NCloud::NAppManager
 				if (bPackageIsAgent && AgentPlatform.m_LocalPath.f_IsEmpty() && AgentPlatform.m_Platform == DetectedPlatform)
 					continue;
 
-				// A second copy for the host platform could shadow the self-update source used as the host agent.
+				// A second copy for the host platform could shadow the self-update source used as the host agent. With only the host platform, the
+				// command adds the self-update source alone, which reports an existing one as a duplicate.
 				if (AgentPlatform.m_Platform == DMalterlibCloudPlatform)
 					continue;
 
@@ -199,10 +200,12 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
+		// The host source is found by the name the command gives, so an operator who named it differently gives that name again.
 		CStr MainName = bPackageIsAgent ? CStr("SelfUpdate.{}"_f << DetectedPlatform) : _Params["Name"].f_String();
 
 		// Keep existing self-update sources and agent distributions so the command can extend an installation or resume after interruption.
-		// Check that existing entries have the expected roles and platforms.
+		// Check that existing entries have the expected roles and platforms. Application names don't differ only in case, so the exact match
+		// also finds an application that uses the same directory on a case-insensitive filesystem.
 		auto fIsInstalled = [&](CStr const &_Name, CStr const &_AgentPlatform, CStr &o_Error)
 			{
 				auto *pApplication = mp_Applications.f_FindEqual(_Name);
@@ -227,7 +230,7 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		// Reporting which applications are installed requires access to each of them.
-		if (!AgentPlatforms.f_IsEmpty())
+		if (!AgentPlatforms.f_IsEmpty() || bPackageIsAgent)
 		{
 			auto Auditor = f_Auditor({}, CallingHostInfo);
 
@@ -277,7 +280,9 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		// Add agent distributions before the host source can trigger a self-update and restart the AppManager.
+		// Add agent distributions before the host source can trigger a self-update and restart the AppManager. The directory of an agent
+		// distribution that isn't installed holds only files of an earlier add of it, like one that a restart interrupted, so the add replaces
+		// them. Agent distributions keep the update group and source of the host's self-update, whose coordination their host takes part in.
 		for (auto &AgentPlatform : AgentPlatforms)
 		{
 			CStr InstalledError;
@@ -294,6 +299,7 @@ namespace NMib::NCloud::NAppManager
 			PlatformParams["VersionManagerPlatform"] = AgentPlatform.m_Platform;
 			PlatformParams["SelfUpdateSource"] = false;
 			PlatformParams["SettingsFromVersionInfo"] = false;
+			PlatformParams["ForceInstall"] = true;
 			fRemoveUpdateScripts(PlatformParams);
 
 			if (!AgentPlatform.m_LocalPath.f_IsEmpty())
@@ -307,7 +313,7 @@ namespace NMib::NCloud::NAppManager
 				co_return PlatformStatus;
 		}
 
-		if (!AgentPlatforms.f_IsEmpty())
+		if (!AgentPlatforms.f_IsEmpty() || bPackageIsAgent)
 		{
 			CStr InstalledError;
 			if (fIsInstalled(MainName, bPackageIsAgent ? DetectedPlatform : CStr(), InstalledError))
@@ -319,6 +325,8 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
+		// A restart that interrupts the add of the host source after unpacking leaves its files, which a retry replaces with --force-install, as
+		// on master.
 		uint32 Status;
 		if (bPackageIsAgent)
 		{
@@ -327,6 +335,7 @@ namespace NMib::NCloud::NAppManager
 			AgentParams["VersionManagerPlatform"] = DetectedPlatform;
 			AgentParams["SelfUpdateSource"] = false;
 			AgentParams["SettingsFromVersionInfo"] = false;
+			AgentParams["ForceInstall"] = true;
 			fRemoveUpdateScripts(AgentParams);
 
 			Status = co_await fp_CommandLine_AddApplication(fg_Move(AgentParams), _pCommandLine);
@@ -1069,9 +1078,9 @@ namespace NMib::NCloud::NAppManager
 
 		fp_OnApplicationAdded(pApplication);
 
-		// Subscriptions can omit this agent distribution's platform, and a resubscription can finish before the application is published. List
-		// its platform explicitly after publication so automatic updates see its versions.
-		if (!_FromLocalFile.f_IsEmpty())
+		// Subscriptions can omit this agent distribution's platform, and a resubscription or a version manager that connects while the package
+		// is read or downloaded can send its versions before the application is published. List its platform explicitly after publication so
+		// automatic updates see its versions.
 		{
 			CStr AgentPlatform = pApplication->f_AgentDistributionPlatform();
 			CStr const &UpdateSource = pApplication->m_Settings.m_VersionManagerApplication;

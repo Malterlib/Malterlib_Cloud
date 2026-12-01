@@ -536,6 +536,7 @@ namespace NMib::NCloud::NAppManager
 
 			CTrustedActorInfo m_HostInfo;
 			CActorSubscription m_Subscription;
+			TCMap<CStr, TCMap<CStr, umint>> m_ListRetrySequences; // Application -> platform -> subscribe sequence of the running listing retry
 			umint m_SubscribeSequence = 0;
 		};
 
@@ -1238,6 +1239,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_VersionManagerListPlatformVersionsFrom(TCDistributedActor<CVersionManager> _Manager, CStr _Application, CStr _Platform);
 		TCFuture<void> fp_VersionManagerRetryListPlatformVersions(TCDistributedActor<CVersionManager> _Manager, CStr _Application, CStr _Platform, umint _SubscribeSequence);
 		TCFuture<void> fp_VersionManagerTryListPlatformVersionsFrom(TCDistributedActor<CVersionManager> _Manager, CStr _Application, CStr _Platform);
+		void fp_VersionManagerRemoveListRetry(CVersionManagerState &o_State, CStr const &_Application, CStr const &_Platform, umint _SubscribeSequence);
 		TCFuture<void> fp_VersionManagerSubscribe(TCDistributedActor<CVersionManager> _VersionManager);
 		TCFuture<void> fp_VersionManagerAdded(TCDistributedActor<CVersionManager> _VersionManager, CTrustedActorInfo _Info);
 		void fp_VersionManagerRemoved(TCWeakDistributedActor<CActor> const &_VersionManager);
