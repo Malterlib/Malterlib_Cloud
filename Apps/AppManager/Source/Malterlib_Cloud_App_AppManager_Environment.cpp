@@ -372,19 +372,6 @@ namespace NMib::NCloud::NAppManager
 		return m_AgentUpdateDeferral.f_Defers(CAppManagerGuestDeferral::fs_Now());
 	}
 
-	// Guests can leave configuration requests unanswered and trigger more requests by registering again. Bound their effect on environment stops
-	// with CAppManagerGuestDeferral.
-	bool CAppManagerActor::CEnvironment::f_AgentConfigurationDefers() const
-	{
-		if (!m_nPendingAgentConfigurations)
-			return false;
-
-		if (m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Local)
-			return true;
-
-		return m_AgentConfigurationDeferral.f_Defers(CAppManagerGuestDeferral::fs_Now());
-	}
-
 	// A stop that closed update admission waits for an update in progress, in a container or VM until _GuestDeferralsEnd, a deadline from
 	// CAppManagerGuestDeferral::fs_Now that the stop sets: the deferral of an update that continues an earlier one can end as the update starts.
 	bool CAppManagerActor::CEnvironment::f_AgentUpdateDefersStop(fp64 _GuestDeferralsEnd) const
@@ -395,10 +382,11 @@ namespace NMib::NCloud::NAppManager
 		return !m_AgentUpdateInProgress.f_IsEmpty() && CAppManagerGuestDeferral::fs_Now() < _GuestDeferralsEnd;
 	}
 
-	// Once a stop finishes waiting for file applies, refuse new ones because the stop would interrupt them.
+	// Once a stop begins, refuse new file applies because the stop would interrupt them. Closed update admission doesn't refuse them: every file
+	// apply belongs to an update or install that the stops closing admission wait for.
 	bool CAppManagerActor::CEnvironment::f_RefusesFileApplies() const
 	{
-		return m_bStopping || m_bStartAbortRequested || m_nUpdateAdmissionClosed;
+		return m_bStopping || m_bStartAbortRequested || m_nGuestWorkClosed;
 	}
 
 	// An empty update description ends its deferral.
@@ -1897,8 +1885,9 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		// Even an environment with no applications may be installing OS packages. Stopping then can leave the guest or Local host packages
-		// broken.
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment operations" % Auditor);
+		// broken. Both idle waits share one guest deadline.
+		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd) % "Failed to wait for the environment operations" % Auditor);
 
 		// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine through the
 		// actor queue, where an update can be admitted first, so wait again with admission closed.
@@ -1909,7 +1898,7 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment operations" % Auditor);
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd) % "Failed to wait for the environment operations" % Auditor);
 
 		bool bContainer = pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container;
 
@@ -2318,7 +2307,9 @@ namespace NMib::NCloud::NAppManager
 		// at its next start anyway, so the replacement doesn't check that the pulled image is still the configured one.
 		co_await (fp_PullEnvironmentContainerImage(pEnvironment) % "Failed to pull environment image" % Auditor);
 
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+		// Both idle waits share one guest deadline.
+		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd) % "Failed to wait for the environment applications" % Auditor);
 
 		// Close update admission so the replacement cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine
 		// through the actor queue, where an update can be admitted first, so wait again with admission closed. Admission reopens before the
@@ -2330,7 +2321,7 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd) % "Failed to wait for the environment applications" % Auditor);
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
@@ -2411,7 +2402,9 @@ namespace NMib::NCloud::NAppManager
 
 		auto pEnvironment = *pFindEnvironment;
 
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+		// The idle waits share one guest deadline.
+		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd) % "Failed to wait for the environment applications" % Auditor);
 
 		// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine through the
 		// actor queue, where an update can be admitted first, so wait again with admission closed.
@@ -2422,7 +2415,7 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd) % "Failed to wait for the environment applications" % Auditor);
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
@@ -2432,6 +2425,9 @@ namespace NMib::NCloud::NAppManager
 
 		// Mark the environment manually stopped before stopping its applications so automatic launches do not bring it back.
 		co_await (fp_SetEnvironmentStoppedManually(pEnvironment, true) % "Failed to save environment state" % Auditor);
+
+		// An operation that started during the save can have an update admitted, so the last idle wait directly precedes the stop.
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd) % "Failed to wait for the environment applications" % Auditor);
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
@@ -2473,7 +2469,9 @@ namespace NMib::NCloud::NAppManager
 
 		auto pEnvironment = *pFindEnvironment;
 
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+		// The idle waits share one guest deadline.
+		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd) % "Failed to wait for the environment applications" % Auditor);
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
@@ -2495,11 +2493,16 @@ namespace NMib::NCloud::NAppManager
 				}
 			;
 
-			co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+			co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd) % "Failed to wait for the environment applications" % Auditor);
 			if (pEnvironment->m_bDeleted)
 				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
 			co_await (fp_SetEnvironmentStoppedManually(pEnvironment, false) % "Failed to save environment state" % Auditor);
+
+			// An operation that started during the save can have an update admitted, so the last idle wait follows it.
+			co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd) % "Failed to wait for the environment applications" % Auditor);
+			if (pEnvironment->m_bDeleted)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
 			// The VM window client owns the machine, so a window session that opened while the restart waited refuses it. Restarting here would
 			// only shut the VM down.
@@ -2519,7 +2522,7 @@ namespace NMib::NCloud::NAppManager
 	// _GuestDeferralsEnd uses the monotonic clock of CAppManagerGuestDeferral::fs_Now so callers can share a deadline across waits. In container
 	// and VM environments, count work waiting only for the guest until the earlier of that deadline and the limit measured from this wait's
 	// start. The cutoff applies even to work that starts during this wait, including standalone scripts, and leaves the underlying deferrals
-	// intact. Active file applies retain their own timeouts.
+	// intact. Active file applies retain their own timeouts, and the hour allowed for host work doesn't count the time spent waiting for them.
 	// With _bOnlyWhileHoldingContainerSystem, the wait ends when the environment is neither started nor starting past the shared container
 	// system, since nothing of it runs in the shared VM then and its applications' launches wait for the Colima restart that waits here.
 	TCFuture<void> CAppManagerActor::fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd, bool _bOnlyWhileHoldingContainerSystem)
@@ -2527,8 +2530,21 @@ namespace NMib::NCloud::NAppManager
 		auto CheckDestroy = co_await f_CheckDestroyedOnResume();
 
 		fp64 WaitStart = CAppManagerGuestDeferral::fs_Now();
+		fp64 PreviousCheck = WaitStart;
+		fp64 FileApplyWaitSeconds = 0.0;
 		fp64 GuestDeferralsEnd = fg_Min(_GuestDeferralsEnd, WaitStart + CAppManagerGuestDeferral::mc_LimitSeconds);
 		bool bGuest = _pEnvironment->m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Local;
+
+		// Past the guest deadline, refuse new file applies so that staggered ones can't keep the wait going. Admission reopens when this wait
+		// returns, so an install that is still staging can start its file apply before the caller's stop: staging that outlasts the deadline
+		// isn't a normal path.
+		bool bClosedFileApplies = false;
+		auto ReopenFileApplies = g_OnScopeExit / [&bClosedFileApplies, _pEnvironment]
+			{
+				if (bClosedFileApplies)
+					--_pEnvironment->m_nGuestWorkClosed;
+			}
+		;
 
 		// An interrupted application update can leave incomplete files.
 		while (true)
@@ -2558,11 +2574,13 @@ namespace NMib::NCloud::NAppManager
 			if (_pEnvironment->m_nPendingInstalls > _pEnvironment->m_nPendingInstallGuestWaits || (_pEnvironment->m_nPendingInstalls && !bGuestDeferralsEnded))
 				bInProgress = true;
 
-			// Configuration can install OS packages. Stopping a container during installation can leave its packages broken.
-			if (_pEnvironment->f_AgentConfigurationDefers() && !bGuestDeferralsEnded)
+			// Configuration can install OS packages. Stopping a container during installation can leave its packages broken. This wait's
+			// deadline bounds guest configurations and updates, since a deferral that continues an earlier one can end as a new installation
+			// starts.
+			if (_pEnvironment->m_nPendingAgentConfigurations && !bGuestDeferralsEnded)
 				bInProgress = true;
 
-			if (_pEnvironment->f_AgentUpdateDefers() && !bGuestDeferralsEnded)
+			if (!_pEnvironment->m_AgentUpdateInProgress.f_IsEmpty() && !bGuestDeferralsEnded)
 				bInProgress = true;
 
 			// An error script can keep running after its application operation ends.
@@ -2573,12 +2591,25 @@ namespace NMib::NCloud::NAppManager
 			// outlast the guest deferral deadline.
 			bool bFileApplies = _pEnvironment->m_nFileApplies != 0;
 			if (bFileApplies)
+			{
 				bInProgress = true;
+				FileApplyWaitSeconds += Now - PreviousCheck;
+
+				if (bGuestDeferralsEnded && !bClosedFileApplies)
+				{
+					bClosedFileApplies = true;
+					++_pEnvironment->m_nGuestWorkClosed;
+				}
+			}
 
 			if (!bInProgress)
 				co_return {};
 
-			if (Now - WaitStart > 1_hours && !bFileApplies)
+			PreviousCheck = Now;
+
+			// The hour also counts guest work. Guest work that lasts until its deadline is not a normal path, so host work still running then
+			// isn't given another hour.
+			if (Now - WaitStart - FileApplyWaitSeconds > 1_hours && !bFileApplies)
 				co_return DMibErrorInstance("Operations kept the applications of environment '{}' busy for an hour"_f << _pEnvironment->m_Name);
 
 			co_await fg_Timeout(10.0);
@@ -2683,13 +2714,22 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		{
-			// Close update admission before suspending. The guest deadline applies to the idle wait. Stop calls have their own timeouts.
+			// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine through
+			// the actor queue, where an update can be admitted first, so wait again with admission closed. The guest deadline applies to the idle
+			// waits. Stop calls have their own timeouts.
 			++_pEnvironment->m_nUpdateAdmissionClosed;
 			auto ReopenUpdateAdmission = g_OnScopeExit / [_pEnvironment]
 				{
 					--_pEnvironment->m_nUpdateAdmissionClosed;
 				}
 			;
+
+			co_await (fp_WaitForEnvironmentIdle(_pEnvironment, GuestDeferralsEnd) % CStr("Aborted the restart of environment '{}'"_f << _pEnvironment->m_Name));
+
+			// Restart prevention is checked before admission closes. A prevention that an application requests while this wait finishes the work
+			// admitted in between doesn't hold the restart.
+			if (fSuperseded())
+				co_return {};
 
 			co_await fp_StopEnvironmentInternal(_pEnvironment);
 		}
@@ -4018,7 +4058,9 @@ namespace NMib::NCloud::NAppManager
 		{
 			bConnected = co_await fp_CommandLineProgress(_pCommandLine, bConnected, "Stopping environment '{}'\n"_f << pEnvironment->m_Name, false);
 
-			auto StopResult = co_await fp_WaitForEnvironmentIdle(pEnvironment).f_Wrap();
+			// Both idle waits share one guest deadline.
+			fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+			auto StopResult = co_await fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd).f_Wrap();
 			if (StopResult)
 			{
 				// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine
@@ -4031,7 +4073,7 @@ namespace NMib::NCloud::NAppManager
 					}
 				;
 
-				StopResult = co_await fp_WaitForEnvironmentIdle(pEnvironment).f_Wrap();
+				StopResult = co_await fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd).f_Wrap();
 
 				// The VM of a window session that opened during the waits stays with its client, which starts the environment again when it
 				// closes.
@@ -4977,6 +5019,10 @@ namespace NMib::NCloud::NAppManager
 
 		co_await fp_WaitForPendingAgentConfigurations(_pEnvironment);
 
+		// A newer configuration can start and fail before this coroutine resumes through the actor queue.
+		if (!_pEnvironment->m_AgentConfigurationError.f_IsEmpty() && !_pEnvironment->m_nPendingAgentConfigurations)
+			co_return DMibErrorInstance(_pEnvironment->m_AgentConfigurationError);
+
 		co_return {};
 	}
 
@@ -5144,9 +5190,10 @@ namespace NMib::NCloud::NAppManager
 		;
 	}
 
-	// Stops without waiting for application idle state. Let the agent finish OS updates within its deferral so interruption does not leave
-	// broken packages.
-	TCFuture<void> CAppManagerActor::fp_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment)
+	// Stops without waiting for application idle state. Let the agent finish OS updates so interruption does not leave broken packages, in
+	// container and VM environments until _GuestDeferralsEnd, which callers share across their stops. The deadline also ends the wait for an
+	// update admitted during the wait for a file apply, whose own deferral starts later.
+	TCFuture<void> CAppManagerActor::fp_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd)
 	{
 		auto CheckDestroy = co_await f_CheckDestroyedOnResume();
 
@@ -5157,7 +5204,8 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		while (_pEnvironment->f_AgentUpdateDefers() && !_pEnvironment->m_bDeleted)
+		// A stop during a file apply would leave the application partially installed. File applies end within their own timeouts.
+		while ((_pEnvironment->f_AgentUpdateDefersStop(_GuestDeferralsEnd) || _pEnvironment->m_nFileApplies) && !_pEnvironment->m_bDeleted)
 			co_await fg_Timeout(1.0);
 
 		co_await fp_StopEnvironmentInternal(_pEnvironment);
@@ -5371,13 +5419,13 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	// Force-stops container and VM environments when _Timeout expires unless shutdown for a host reboot cancels the timer first.
+	// Force-stops container and VM environments when _Timeout expires unless the shutdown cancels the timer first.
 	TCFuture<void> CAppManagerActor::fp_ForceStopGuestEnvironmentsAfter(TCFuture<void> _Timeout)
 	{
 		if (!co_await fg_Move(_Timeout).f_Wrap())
 			co_return {};
 
-		DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "The shutdown before the host reboot reached the guest deferral limit, force-stopping the container and VM environments");
+		DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "The AppManager shutdown reached the guest deferral limit, force-stopping the container and VM environments");
 
 		TCFutureVector<void> Stops;
 		for (auto &pEnvironment : mp_Environments)
@@ -5412,7 +5460,7 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		CStr Error = "Environment '{}' was force-stopped by the shutdown before a host reboot"_f << _pEnvironment->m_Name;
+		CStr Error = "Environment '{}' was force-stopped by the AppManager shutdown"_f << _pEnvironment->m_Name;
 
 		if (_pEnvironment->m_bStarting)
 			_pEnvironment->m_bStartAbortRequested = true;

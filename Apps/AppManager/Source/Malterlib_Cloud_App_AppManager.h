@@ -234,7 +234,6 @@ namespace NMib::NCloud::NAppManager
 			void f_SetStatus(CStr const &_Status, CAppManagerInterface::EStatusSeverity _Severity);
 			bool f_IsStarted() const;
 			bool f_AgentUpdateDefers() const;
-			bool f_AgentConfigurationDefers() const;
 			bool f_AgentUpdateDefersStop(fp64 _GuestDeferralsEnd) const;
 			bool f_RefusesFileApplies() const;
 			void f_SetAgentUpdateInProgress(CStr &&_Description);
@@ -298,13 +297,14 @@ namespace NMib::NCloud::NAppManager
 			CStr m_AgentConfigurationError;              /// A launch retries the most recent failed configuration.
 			CStr m_AgentUpdateInProgress;                /// OS update or dependency install report. The host clears it when the agent reports completion, disconnects or stops.
 			CAppManagerGuestDeferral m_AgentUpdateDeferral;
-			umint m_nUpdateAdmissionClosed = 0;          /// Keeps admission of new agent updates closed until the environment stops.
+			umint m_nUpdateAdmissionClosed = 0;          /// Refuses agent updates that no operation in progress needs, until the environment stops.
+			umint m_nGuestWorkClosed = 0;                /// Refuses file applies and new agent updates, also those of operations in progress.
 			bool m_bStarting = false;
 			bool m_bStartAbortRequested = false;         /// A stop waits for startup to abort its retries and agent connection wait.
 			bool m_bStartEnsuredContainerSystem = false; /// A Colima restart waits for starts that have acquired the shared container system.
 			bool m_bStarted = false;
 			bool m_bStopping = false;
-			bool m_bForceStopped = false;                /// The guest reached the force-stop deadline during shutdown for a host reboot. Its agent interface is detached.
+			bool m_bForceStopped = false;                /// The guest reached the force-stop deadline during the AppManager shutdown. Its agent interface is detached.
 			bool m_bForceStopping = false;               /// The container or VM may still use the storage until the force-stop finishes.
 			TCVector<TCPromise<void>> m_OnForceStopFinished;
 			bool m_bRemoving = false;
@@ -1056,7 +1056,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_RestartEnvironmentWhenIdle(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_SetEnvironmentSensorStatus(TCSharedPointer<CEnvironment> _pEnvironment, CStr _Status, CAppManagerInterface::EStatusSeverity _Severity);
 		TCFuture<void> fp_StopEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment);
-		TCFuture<void> fp_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd);
 		void fp_StopEnvironmentAfterFailedStart(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_Failure);
 		TCFuture<void> fp_ForceStopGuestEnvironmentsAfter(TCFuture<void> _Timeout);
 		TCFuture<void> fp_ForceStopGuestEnvironment(TCSharedPointer<CEnvironment> _pEnvironment);
@@ -1491,6 +1491,7 @@ namespace NMib::NCloud::NAppManager
 		CActorSubscription mp_EnvironmentHostRegistration;
 		bool mp_bEnvironmentAgent = false;
 		bool mp_bStoppingApp = false;                                       /// In-progress starts must abandon long retries because shutdown waits for them.
+		fp64 mp_StopAppGuestDeferralsEnd = fp64::fs_Inf();                  /// The guest deadline of the shutdown once mp_bStoppingApp is set.
 		bool mp_bEnvironmentContainer = false;                              /// A container uses the kernel of its host or outer VM.
 		CStr mp_EnvironmentHostID;                                          /// The deployment settings supply the launching AppManager's host ID.
 		CStr mp_EnvironmentDataRoot;                                        /// The deployment settings supply the root of environment-managed application storage.

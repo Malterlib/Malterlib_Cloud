@@ -44,9 +44,10 @@ namespace NMib::NCloud
 	bool fg_AppManager_ContainerErrorReportsMissing(NStr::CStr const &_RuntimeExecutable, NStr::CStr const &_ErrorOutput);
 	bool fg_AppManager_ContainerVolumeErrorReportsMissing(NStr::CStr const &_RuntimeExecutable, NStr::CStr const &_ErrorOutput);
 
-	/// Bounds how long a container or VM guest can defer host reboots and environment stops or restarts. A deferral that begins within
-	/// mc_LimitSeconds of the last one ending continues the previous deferral, so ending and starting deferrals cannot reset the limit. Use
-	/// monotonic seconds from fs_Now so clock adjustments cannot move the deadline.
+	/// Bounds how long a container or VM guest can defer host reboots, the stops that wait for its updates and the waits for its configuration.
+	/// Idle waits and shutdown bound guest work with deadlines of their own. A deferral that begins within mc_LimitSeconds of the last one
+	/// ending continues the previous deferral, so ending and starting deferrals cannot reset the limit. Use monotonic seconds from fs_Now so
+	/// clock adjustments cannot move the deadline.
 	struct CAppManagerGuestDeferral
 	{
 		void f_Update(bool _bActive, fp64 _Now);

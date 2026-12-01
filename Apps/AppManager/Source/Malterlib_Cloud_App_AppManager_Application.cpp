@@ -319,7 +319,8 @@ namespace NMib::NCloud::NAppManager
 						;
 
 						// Stop children and dependents before this application. Await host stops first so only the remaining wait counts as a
-						// guest deferral. A host stop counts as host work even while it waits on guests of its own.
+						// guest deferral. A host stop counts as host work even while it waits on guests of its own, and so does the stop of a guest
+						// application with host applications among its dependents, also after those have stopped.
 						TCFutureVector<uint32> HostChildrenCloses;
 						TCFutureVector<uint32> GuestChildrenCloses;
 						TCVector<CStr> HostChildrenEnvironments;
@@ -360,7 +361,7 @@ namespace NMib::NCloud::NAppManager
 							--pApplication->m_nGuestWaits;
 
 						// Force-stop marks the environment before attempting to terminate its guest processes. Application stop errors from that
-						// environment are logged without failing this host stop.
+						// environment are logged without failing this host stop, also when they came from a host application that depends on it.
 						auto fForceStopped = [&](CStr const &_Environment)
 							{
 								auto *pEnvironment = pApplication->m_pThis->mp_Environments.f_FindEqual(_Environment);
