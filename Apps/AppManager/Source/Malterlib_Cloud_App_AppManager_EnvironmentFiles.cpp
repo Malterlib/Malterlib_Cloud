@@ -194,7 +194,7 @@ namespace NMib::NCloud
 #endif
 
 	// Returns an empty path for a missing or linked low-port executable or a linked parent. setcap resolves the path again, so the check can
-	// only reject links present during lookup.
+	// only reject links present during lookup. Packages name their low-port executables by their real paths, not through links in the package.
 	NStr::CStr fg_AppManager_LowPortExecutablePath(NStr::CStr const &_Directory, NStr::CStr const &_Executable)
 	{
 		using namespace NMib::NStr;
