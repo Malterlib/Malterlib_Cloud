@@ -497,6 +497,15 @@ namespace NMib::NCloud::NAppManager
 
 			auto *pVersionManagerApplication = mp_VersionManagerApplications.f_FindEqual(VersionManagerApplication);
 
+			// A concurrent add can make the platform known before its resubscription lists an application published only for that platform.
+			bool bListedPlatformVersions = false;
+			if (!pVersionManagerApplication && !_Version)
+			{
+				co_await fp_VersionManagerListPlatformVersions(VersionManagerApplication, Platform);
+				bListedPlatformVersions = true;
+				pVersionManagerApplication = mp_VersionManagerApplications.f_FindEqual(VersionManagerApplication);
+			}
+
 			if (pVersionManagerApplication || _Version)
 			{
 				if (bExplicitVersion)
@@ -530,11 +539,16 @@ namespace NMib::NCloud::NAppManager
 
 					// A subscription can omit the newest version for a specific platform because it selects across all platforms.
 					bool bAgentDistribution = !pApplication->m_Settings.m_bSelfUpdateSource && pApplication->m_Name.f_StartsWith("SelfUpdate.");
-					if (bAgentDistribution)
+					if (bAgentDistribution && !bListedPlatformVersions)
+					{
 						co_await fp_VersionManagerListPlatformVersions(VersionManagerApplication, Platform);
+						bListedPlatformVersions = true;
+					}
 
+					// The versions are listed once. A full resend that replaces them with the subscription's while the add waits for another
+					// listing can leave the add without a suitable version; the add fails and can be run again.
 					VersionID = fFindVersion();
-					if (!VersionID.f_IsValid() && !bAgentDistribution)
+					if (!VersionID.f_IsValid() && !bListedPlatformVersions)
 					{
 						co_await fp_VersionManagerListPlatformVersions(VersionManagerApplication, Platform);
 						VersionID = fFindVersion();

@@ -304,6 +304,20 @@ namespace NMib::NCloud::NAppManager
 				continue;
 			}
 
+			// A settings batch of the shared Colima VM starts the environments it stops once it stopped all of them, and an update would start
+			// the environment of its application, also a stopped one in the Colima VM, before that. The batch ends with a dependency pass, which
+			// runs the rescheduled check.
+			if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
+			{
+				auto *pEnvironment = mp_Environments.f_FindEqual(pApplication->m_Settings.m_LaunchEnvironment);
+				if (pEnvironment && fp_EnvironmentWaitsForSettingsRestart(*pEnvironment))
+				{
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "Waiting for the settings restart of its environment, reschedule '{}'", pApplication->m_Name);
+					bReschedule = true;
+					continue;
+				}
+			}
+
 			CAppManagerInterface::CApplicationUpdate Update;
 			Update.m_Version = VersionID.m_VersionID;
 			Update.m_Platform = pApplication->m_LastInstalledVersion.m_Platform;

@@ -36,7 +36,8 @@ namespace NMib::NCloud
 		{
 			Arguments.f_Insert("--read-only");
 
-			// A read-only filesystem still needs a writable /tmp for guest programs.
+			// A read-only filesystem still needs a writable /tmp for guest programs. It is memory, which the host can swap like the memory of any
+			// process, so the swap setup of the host decides whether it reaches a disk.
 			Arguments.f_Insert("--tmpfs");
 			Arguments.f_Insert("/tmp");
 		}
@@ -307,6 +308,7 @@ namespace NMib::NCloud::NAppManager
 		if (fp_GetContainerRuntimeExecutable(_pEnvironment) != "container" || !fp_UseOwnAppleContainerSystem())
 			co_return {};
 
+		// Only this AppManager stops the service it started while it runs, so a ready service stays ready.
 		if (mp_bAppleContainerSystemReady)
 			co_return {};
 
@@ -472,7 +474,8 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		// The API service can outlive AppManager, and the system domain allows one service with this label per host. Check the service's health
-		// even if launchctl bootstrap fails because it may already be loaded.
+		// even if launchctl bootstrap fails because it may already be loaded. A loaded service is this AppManager's: one AppManager per host runs
+		// its own Apple container system.
 		auto BootstrapResult = co_await fLaunchctl(fg_CreateVector<CStr>("bootstrap", "system", Prepared.m_PlistFile)).f_Wrap();
 
 		CStr LastError;
@@ -496,7 +499,7 @@ namespace NMib::NCloud::NAppManager
 			;
 			SimpleLaunch.m_LogName = "AppleContainer/HealthCheck";
 
-			auto Health = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+			auto Health = co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(SimpleLaunch)).f_Wrap();
 
 			if (Health)
 				bHealthy = true;
@@ -571,7 +574,8 @@ namespace NMib::NCloud::NAppManager
 			;
 			SimpleLaunch.m_LogName = "AppleContainer/KernelInstall";
 
-			auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+			// The kernel is downloaded, which can take long, and shutdown ends the start that waits for it
+			auto Result = co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(SimpleLaunch)).f_Wrap();
 
 			if (!Result)
 				co_return DMibErrorInstance("Failed to install the default container kernel: {}"_f << Result.f_GetExceptionStr());
@@ -595,91 +599,188 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	TCFuture<void> CAppManagerActor::fp_EnsureColimaSystem(TCSharedPointer<CEnvironment> _pEnvironment)
+	COnScopeExitShared CAppManagerActor::fp_UseColimaSystem()
+	{
+		++mp_nColimaSystemUses;
+
+		return g_OnScopeExitShared / [this]
+			{
+				if (--mp_nColimaSystemUses)
+					return;
+
+				auto Waiters = fg_Move(mp_OnColimaSystemUnused);
+				for (auto &Promise : Waiters)
+					Promise.f_SetResult();
+			}
+		;
+	}
+
+	// Returns a use of the Colima VM, which the caller keeps while it runs commands in the VM, like the container commands of a start, pull or
+	// removal. A start or restart of the VM waits until no use is kept, and new uses wait while it runs, so the VM doesn't stop below those
+	// commands. A caller that keeps a use must not wait for a start of an environment, since that start can wait for a restart that waits for the
+	// use. Stops take no use: a restart stops the running environments itself and waits for stops in progress, stops that begin while it stops or
+	// boots the VM don't wait for it, and a stop counts a stopped VM as a stopped container.
+	TCFuture<COnScopeExitShared> CAppManagerActor::fp_EnsureColimaSystem(TCSharedPointer<CEnvironment> _pEnvironment, bool _bRefuseDuringSettingsBatch)
 	{
 		if (!fp_UseOwnColimaSystem(_pEnvironment))
 			co_return {};
 
-		// Removal only needs a running VM, so defer dropping its shares until the next start.
-		if (_pEnvironment->m_bRemoving && mp_bColimaSystemReady)
-			co_return {};
+		// Shutdown ends the waits of the starts and restarts of the VM, and the start of the VM that runs issues no further colima commands.
+		if (mp_bStoppingApp)
+			co_return DMibErrorInstance("The AppManager is shutting down");
+
+		// A pull applies the changed settings of the VM with its use, which would restart the VM while a --colima-settings batch still stops the
+		// environments in it, also when the batch began while the pull waited for the VM. Starts aren't refused or deferred, as the start of a
+		// guest-requested restart or an --environment-start: such a start restarts the VM early, and the batch then stops and starts the environments
+		// that the restart started again, which ends with them running with the new settings. Deferring them would need the batch to reserve its
+		// environments, also against its own starts.
+		auto fSettingsBatchRefuses = [&]
+			{
+				return _bRefuseDuringSettingsBatch && mp_nColimaSettingsBatches;
+			}
+		;
+		if (fSettingsBatchRefuses())
+			co_return DMibErrorInstance("The colima settings are being applied");
+
+		// New uses wait for a start or restart that runs.
+		if (mp_bColimaSystemRestarting)
+		{
+			co_await mp_OnColimaSystemReady.f_Insert().f_Future();
+			co_return co_await fp_EnsureColimaSystem(_pEnvironment, _bRefuseDuringSettingsBatch);
+		}
 
 		// A container that escapes to the Colima VM can reach every share. Share only read-only agent directories, backing-image directories and
 		// approved extra mounts. The share set is fixed at startup, so a change requires a VM restart. Storage must be ready before its
 		// environment can start. Share newly available storage on the next start.
 		TCMap<CStr, bool> Mounts; // Maps host paths to whether the shares are writable.
 		TCVector<CColimaEnvironmentDirectories> EnvironmentDirectories;
-		for (auto &pOtherEnvironment : mp_Environments)
-		{
-			auto &Environment = *pOtherEnvironment;
-			if (Environment.m_bDeleted || Environment.m_bRemoving)
-				continue;
-
-			if (Environment.m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Container)
-				continue;
-
-			if (!fp_UseOwnColimaSystem(pOtherEnvironment))
-				continue;
-
-			CStr StorageError;
-			CAppManagerInterface::EStatusSeverity StorageSeverity;
-			if (!fp_EnvironmentStorageReady(Environment, StorageError, StorageSeverity))
-				continue;
-
-			auto &Directories = EnvironmentDirectories.f_Insert();
-			Directories.m_StorageDirectory = fp_GetEnvironmentStorageDirectory(Environment);
-			Directories.m_AgentDirectory = fp_GetEnvironmentAgentDirectory(Environment);
-			Directories.m_DataDirectory = fp_GetEnvironmentDataDirectory(Environment);
-
-			if (!Mounts.f_FindEqual(Directories.m_AgentDirectory))
-				Mounts[Directories.m_AgentDirectory] = false;
-			Mounts[Directories.m_DataDirectory] = true;
-
-			for (auto &Mount : Environment.m_Settings.m_ContainerExtraMounts)
-				Mounts[Environment.m_Settings.m_ContainerExtraMounts.fs_GetKey(Mount)] = true;
-		}
-
 		CStr ConfigFingerprint;
-		for (auto &bWritable : Mounts)
-			ConfigFingerprint += "{}{}\n"_f << Mounts.fs_GetKey(bWritable) << (bWritable ? ":w" : "");
-		ConfigFingerprint += "CPUCount={}\n"_f << mp_ColimaCPUCount;
-		ConfigFingerprint += "MemoryMB={}\n"_f << mp_ColimaMemoryMB;
-		ConfigFingerprint += "DiskGB={}\n"_f << mp_ColimaDiskGB;
+		// The sizing is taken with the shares, so the start arguments match the recorded configuration when the settings change during the start.
+		uint32 nCPUs = 0;
+		uint64 MemoryMB = 0;
+		uint64 DiskGB = 0;
+		auto fCollectShares = [&]
+			{
+				Mounts.f_Clear();
+				EnvironmentDirectories.f_Clear();
+				ConfigFingerprint.f_Clear();
+				nCPUs = mp_ColimaCPUCount;
+				MemoryMB = mp_ColimaMemoryMB;
+				DiskGB = mp_ColimaDiskGB;
 
-		if (mp_bColimaSystemReady && mp_ColimaConfigFingerprint == ConfigFingerprint)
-			co_return {};
+				for (auto &pOtherEnvironment : mp_Environments)
+				{
+					auto &Environment = *pOtherEnvironment;
+					if (Environment.m_bDeleted || Environment.m_bRemoving)
+						continue;
 
+					if (Environment.m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Container)
+						continue;
+
+					if (!fp_UseOwnColimaSystem(pOtherEnvironment))
+						continue;
+
+					CStr StorageError;
+					CAppManagerInterface::EStatusSeverity StorageSeverity;
+					if (!fp_EnvironmentStorageReady(Environment, StorageError, StorageSeverity))
+						continue;
+
+					auto &Directories = EnvironmentDirectories.f_Insert();
+					Directories.m_StorageDirectory = fp_GetEnvironmentStorageDirectory(Environment);
+					Directories.m_AgentDirectory = fp_GetEnvironmentAgentDirectory(Environment);
+					Directories.m_DataDirectory = fp_GetEnvironmentDataDirectory(Environment);
+
+					if (!Mounts.f_FindEqual(Directories.m_AgentDirectory))
+						Mounts[Directories.m_AgentDirectory] = false;
+					Mounts[Directories.m_DataDirectory] = true;
+
+					for (auto &Mount : Environment.m_Settings.m_ContainerExtraMounts)
+						Mounts[Environment.m_Settings.m_ContainerExtraMounts.fs_GetKey(Mount)] = true;
+				}
+
+				for (auto &bWritable : Mounts)
+					ConfigFingerprint += "{}{}\n"_f << Mounts.fs_GetKey(bWritable) << (bWritable ? ":w" : "");
+				ConfigFingerprint += "CPUCount={}\n"_f << nCPUs;
+				ConfigFingerprint += "MemoryMB={}\n"_f << MemoryMB;
+				ConfigFingerprint += "DiskGB={}\n"_f << DiskGB;
+			}
+		;
+
+		fCollectShares();
+
+		// Removal only needs a running VM, so defer dropping its shares until the next start. Only this AppManager stops its Colima VM while it
+		// runs, and a VM that exits below running environments clears the ready state when their agents disconnect.
+		auto fSharesApplied = [&]
+			{
+				return mp_bColimaSystemReady && (_pEnvironment->m_bRemoving || mp_ColimaConfigFingerprint == ConfigFingerprint);
+			}
+		;
+
+		if (fSharesApplied())
+			co_return fp_UseColimaSystem();
+
+		// A start or restart that waits for the uses to end may apply different settings.
 		if (mp_bColimaSystemStarting)
 		{
 			co_await mp_OnColimaSystemReady.f_Insert().f_Future();
-
-			// A concurrent start may have applied different settings.
-			if (mp_ColimaConfigFingerprint == ConfigFingerprint)
-				co_return {};
-
-			co_return co_await fp_EnsureColimaSystem(_pEnvironment);
+			co_return co_await fp_EnsureColimaSystem(_pEnvironment, _bRefuseDuringSettingsBatch);
 		}
 
 		mp_bColimaSystemStarting = true;
 
-		// A removal can invalidate the share list while startup is suspended. Do not record that stale list.
-		umint SharesGeneration = mp_ColimaSharesGeneration;
-
 		bool bReady = false;
+		bool bRefusedUnchanged = false; // The VM is as it was, so the waiters try again.
 		auto Cleanup = g_OnScopeExit / [&, this]
 			{
 				mp_bColimaSystemStarting = false;
-				mp_bColimaSystemReady = bReady;
+				mp_bColimaSystemRestarting = false;
+				if (!bRefusedUnchanged)
+				{
+					mp_bColimaSystemStopped = false;
+					mp_bColimaSystemReady = bReady;
+				}
 				auto Waiters = fg_Move(mp_OnColimaSystemReady);
 				for (auto &Promise : Waiters)
 				{
-					if (bReady)
+					if (bReady || bRefusedUnchanged)
 						Promise.f_SetResult();
 					else
 						Promise.f_SetException(DMibErrorInstance("Failed to start the AppManager colima system"));
 				}
 			}
 		;
+
+		// Uses can still be taken while this waits, since an operation that keeps one can wait for a start that takes another.
+		while (mp_nColimaSystemUses)
+		{
+			if (mp_bStoppingApp)
+				co_return DMibErrorInstance("The AppManager is shutting down");
+
+			co_await mp_OnColimaSystemUnused.f_Insert().f_Future();
+		}
+
+		if (mp_bStoppingApp)
+			co_return DMibErrorInstance("The AppManager is shutting down");
+
+		if (fSettingsBatchRefuses())
+		{
+			bRefusedUnchanged = true;
+			co_return DMibErrorInstance("The colima settings are being applied");
+		}
+
+		// The uses of the wait can add, change or remove environments, and a removal deletes the storage the list shares.
+		fCollectShares();
+
+		if (fSharesApplied())
+		{
+			bReady = true;
+			co_return fp_UseColimaSystem();
+		}
+
+		mp_bColimaSystemRestarting = true;
+
+		// A removal can invalidate the share list while startup is suspended. Do not record that stale list.
+		umint SharesGeneration = mp_ColimaSharesGeneration;
 
 		CStr AppRoot = fp_GetColimaAppRoot();
 		CStr User = fp_GetColimaUser();
@@ -764,7 +865,8 @@ namespace NMib::NCloud::NAppManager
 		if (!Prepared.m_Info.f_IsEmpty())
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "{}", CStr(Prepared.m_Info.f_Trim()));
 
-		auto fColima = [this, &Prepared, &User, &Group](TCVector<CStr> &&_Arguments, auto _Flags)
+		// Shutdown ends the colima commands of a start, which a stop of the environment that started it waits for, and refuses later ones.
+		auto fColima = [this, &Prepared, &User, &Group](TCVector<CStr> &&_Arguments, auto _Flags) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
 			{
 				CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable(Prepared.m_Executable, fg_Move(_Arguments), fp_GetColimaAppRoot(), {});
 				LaunchParams.m_bMergeEnvironment = true;
@@ -775,7 +877,7 @@ namespace NMib::NCloud::NAppManager
 				CProcessLaunchActor::CSimpleLaunch SimpleLaunch(LaunchParams, _Flags);
 				SimpleLaunch.m_LogName = "Colima/System";
 
-				return CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch);
+				return fp_LaunchSimpleEndedAtShutdown(fg_Move(SimpleLaunch));
 			}
 		;
 
@@ -785,8 +887,19 @@ namespace NMib::NCloud::NAppManager
 			{
 				for (auto &pEnvironment : RestartEnvironments)
 				{
-					if (pEnvironment->m_bDeleted || pEnvironment->m_bStoppedManually)
+					// A removal, a container replacement after a pull or a settings batch that stopped the environment decides itself whether it
+					// runs again.
+					if
+					(
+						pEnvironment->m_bDeleted
+						|| pEnvironment->m_bStoppedManually
+						|| pEnvironment->m_bRemoving
+						|| pEnvironment->m_bReplacingContainerAfterPull
+						|| pEnvironment->m_bSettingsRestartPending
+					)
+					{
 						continue;
+					}
 
 					fp_EnsureEnvironmentStarted(pEnvironment) > [this, Name = pEnvironment->m_Name](TCAsyncResult<void> &&_Result)
 						{
@@ -806,7 +919,9 @@ namespace NMib::NCloud::NAppManager
 			bRunning = Status && Status->m_ExitCode == 0;
 		}
 
-		// Keep the current shares during removal to avoid restarting every other Colima environment.
+		// Keep the current shares during removal to avoid restarting every other Colima environment. A later start or pull of any Colima
+		// environment applies the shares that a removal left, so it can restart environments its caller has no access to; the caller only chooses
+		// when that restart happens.
 		if (bRunning && _pEnvironment->m_bRemoving)
 			ConfigFingerprint = Prepared.m_PreviousConfig;
 
@@ -815,24 +930,68 @@ namespace NMib::NCloud::NAppManager
 			// Share and sizing changes require a VM restart.
 			if (bRunning)
 			{
-				// All running Colima environments share the VM, including _pEnvironment while an image pull ensures the system. Stop running
-				// environments and include in-progress starts only after they have acquired the shared runtime. Earlier starts are waiting for
-				// this operation, so waiting for them would deadlock.
+				// All running Colima environments share the VM, including _pEnvironment while an image pull ensures the system. Starts keep a
+				// use until they end, so the environments that are starting now wait for this restart and stay out of it, also when the agent
+				// of a container that outlived an AppManager restart has connected: a stop would wait for that start. The VM stop ends such a
+				// container, and its start starts it again after this restart. The idle waits end when the environment stops, since a start
+				// after that waits for this restart too. A stop of a starting environment waits for its start, so for this restart and the
+				// uses it waits for, like an image pull. colima stop shuts the VM down, which closes the connection of the ended container's
+				// agent long before the VM is back, so the waiting start sees that agent gone and waits for the agent of the container it starts.
 				for (auto &pEnvironment : mp_Environments)
 				{
-					if (!fp_UseOwnColimaSystem(pEnvironment))
-						continue;
-
-					if (pEnvironment->m_bStarting ? pEnvironment->m_bStartEnsuredContainerSystem : pEnvironment->f_IsStarted())
+					if (fp_UseOwnColimaSystem(pEnvironment) && pEnvironment->f_IsStarted() && !pEnvironment->m_bStarting)
 						RestartEnvironments.f_Insert(fg_TempCopy(pEnvironment));
 				}
 
 				for (auto &pEnvironment : RestartEnvironments)
 				{
-					co_await fp_WaitForEnvironmentIdle(pEnvironment);
+					co_await fp_WaitForEnvironmentIdle(pEnvironment, fp64::fs_Inf(), true);
+
+					// A stop would wait for the start of an environment that stopped during the idle waits, which waits for this restart.
+					if (!pEnvironment->f_IsStarted())
+						continue;
+
 					co_await fp_StopEnvironmentInternal(pEnvironment);
 				}
+			}
 
+			// Stops take no use, and a stop that began before the flag below runs container commands without it. While the VM stops or boots
+			// those fail, and the status fallback can find the VM running again. Such a stop has passed its wait for a start, so it doesn't wait
+			// for this start or restart.
+			while (true)
+			{
+				TCSharedPointer<CEnvironment> pStoppingEnvironment;
+				for (auto &pEnvironment : mp_Environments)
+				{
+					if (pEnvironment->m_bStopping && fp_UseOwnColimaSystem(pEnvironment))
+					{
+						pStoppingEnvironment = pEnvironment;
+						break;
+					}
+				}
+
+				if (!pStoppingEnvironment)
+					break;
+
+				auto StopResult = co_await pStoppingEnvironment->m_OnStopFinished.f_Insert().f_Future().f_Wrap();
+				if (!StopResult)
+				{
+					DMibLogWithCategory
+						(
+							Malterlib/Cloud/AppManager
+							, Warning
+							, "Stop of environment '{}' before the colima start failed: {}"
+							, pStoppingEnvironment->m_Name
+							, StopResult.f_GetExceptionStr()
+						)
+					;
+				}
+			}
+
+			// No environment runs in the VM from here on, and new starts wait for this restart. Stops that begin while the VM stops run their
+			// container commands, which the runtime can fail to answer until the VM is down, and fall back to the force-stop like any failed stop.
+			if (bRunning)
+			{
 				// A running VM would accept the start without applying the new shares.
 				auto StopResult = co_await fColima(fg_CreateVector<CStr>("stop"), CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode).f_Wrap();
 				if (!StopResult)
@@ -845,17 +1004,21 @@ namespace NMib::NCloud::NAppManager
 				}
 			}
 
+			// The VM is down until the start below boots it, with every container in it stopped, also one whose agent hasn't connected yet, so
+			// stops that begin now count their containers as stopped instead of waiting for a runtime that doesn't answer while the VM boots.
+			mp_bColimaSystemStopped = true;
+
 			// Colima saves the previous sizing in its profile. Pass its defaults of two CPUs and 2 GiB of memory explicitly. The disk cannot
 			// shrink, so the default disk size applies only to a new VM.
 			TCVector<CStr> StartArguments = fg_CreateVector<CStr>("start", "--vm-type", "vz", "--mount-type", "virtiofs");
 			StartArguments.f_Insert("--cpu");
-			StartArguments.f_Insert("{}"_f << (mp_ColimaCPUCount ? mp_ColimaCPUCount : 2));
+			StartArguments.f_Insert("{}"_f << (nCPUs ? nCPUs : 2));
 			StartArguments.f_Insert("--memory");
-			StartArguments.f_Insert(CStr::fs_ToStr(fp64(mp_ColimaMemoryMB ? mp_ColimaMemoryMB : 2048) / 1024.0));
-			if (mp_ColimaDiskGB)
+			StartArguments.f_Insert(CStr::fs_ToStr(fp64(MemoryMB ? MemoryMB : 2048) / 1024.0));
+			if (DiskGB)
 			{
 				StartArguments.f_Insert("--disk");
-				StartArguments.f_Insert("{}"_f << mp_ColimaDiskGB);
+				StartArguments.f_Insert("{}"_f << DiskGB);
 			}
 			for (auto &bWritable : Mounts)
 			{
@@ -895,15 +1058,20 @@ namespace NMib::NCloud::NAppManager
 			if (Attempt != 0)
 				co_await fg_Timeout(2.0);
 
-			CProcessLaunchActor::CSimpleLaunch SimpleLaunch
-				(
-					fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("ps"))
-					, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
-				)
-			;
+			if (mp_bStoppingApp)
+				co_return DMibErrorInstance("The AppManager is shutting down");
+
+			// The check asks the Docker daemon of the managed VM directly, since the runtime of _pEnvironment can change while this suspends, as for
+			// a pull of a stopped environment without a container, and the starts that wait for this VM only need it
+			CProcessLaunchParams HealthParams = CProcessLaunchParams::fs_LaunchExecutable("docker", fg_CreateVector<CStr>("ps"), mp_State.m_RootDirectory, {});
+			HealthParams.m_bAllowExecutableLocate = true;
+			HealthParams.m_bMergeEnvironment = true;
+			fp_ApplyColimaLaunchEnvironment(HealthParams);
+
+			CProcessLaunchActor::CSimpleLaunch SimpleLaunch(fg_Move(HealthParams), CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode);
 			SimpleLaunch.m_LogName = "Colima/HealthCheck";
 
-			auto Health = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+			auto Health = co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(SimpleLaunch)).f_Wrap();
 
 			if (Health)
 				bHealthy = true;
@@ -919,7 +1087,7 @@ namespace NMib::NCloud::NAppManager
 
 		bReady = true;
 
-		co_return {};
+		co_return fp_UseColimaSystem();
 	}
 
 	// Colima retains a share even if its directory is deleted. Forget the recorded configuration so the next start restarts the VM before
@@ -1014,12 +1182,15 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	TCFuture<void> CAppManagerActor::fp_EnsureContainerSystem(TCSharedPointer<CEnvironment> _pEnvironment)
+	// Returns the use of fp_EnsureColimaSystem for a Colima environment, otherwise an empty use.
+	TCFuture<COnScopeExitShared> CAppManagerActor::fp_EnsureContainerSystem(TCSharedPointer<CEnvironment> _pEnvironment, bool _bRefuseDuringSettingsBatch)
 	{
 		if (fp_UseOwnColimaSystem(_pEnvironment))
-			co_return co_await fp_EnsureColimaSystem(_pEnvironment);
+			co_return co_await fp_EnsureColimaSystem(_pEnvironment, _bRefuseDuringSettingsBatch);
 
-		co_return co_await fp_EnsureAppleContainerSystem(_pEnvironment);
+		co_await fp_EnsureAppleContainerSystem(_pEnvironment);
+
+		co_return {};
 	}
 
 	// The container gets the host-written agent directory read-only, its data storage read-write and nothing else of the host but the agent socket
@@ -1078,6 +1249,8 @@ namespace NMib::NCloud::NAppManager
 			Launch.m_ReadOnlyMounts[SocketDirectory] = SocketDirectory;
 		}
 
+		// The Colima VM shares the extra mounts that the settings had when it started. An administrator doesn't change the extra mounts of an
+		// environment while it starts, and a change takes effect at --environment-restart, whose start restarts the VM for new shares.
 		for (auto &Mount : Settings.m_ContainerExtraMounts)
 			Launch.m_Mounts[Settings.m_ContainerExtraMounts.fs_GetKey(Mount)] = Mount;
 
@@ -1132,12 +1305,70 @@ namespace NMib::NCloud::NAppManager
 		return "/mnt/malterlib/{}"_f << fp_GetEnvironmentDataVolumeName(_Environment);
 	}
 
-	auto CAppManagerActor::fp_RunColimaVMScript(CStr _Script, CStr _LogName) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
+	// Shutdown ends the scripts, like the preparation of a data volume, which can install packages in the VM, during a start that a stop of the
+	// environment waits for, and refuses later ones. Ending the colima command doesn't end the script in the VM, so the scripts with the same
+	// _LockName run one at a time in the VM, and a script ends the one that an ended command left running before it starts. The script runs in
+	// a process group of its own, which the next one kills and waits for, so that a command the kill interrupts in the kernel, like a mount, has
+	// ended before the next script looks at what it changes. The group stays recorded until a script saw it exit or the script ended by itself,
+	// since the kill releases the lock at once. A script fails when the recorded group is still there after mc_ShortCommandTimeout, as when the
+	// command is stuck in the kernel. A script that doesn't get the lock reads the recorded holder again at every attempt, since a holder records
+	// itself only after it got the lock, and fails when it doesn't get the lock within mc_ShortCommandTimeout. The commands of the script don't
+	// hold the lock, so a service that one of them starts doesn't keep later scripts waiting.
+	auto CAppManagerActor::fp_RunColimaVMScript(CStr _Script, CStr _LockName, CStr _LogName) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
 	{
-		co_return co_await fp_RunColima(fg_CreateVector<CStr>("ssh", "--", "sudo", "/bin/sh", "-c", fg_Move(_Script)), fg_Move(_LogName));
+		// The script runs under dash, the sh of the Ubuntu guest of Colima, whose kill doesn't accept -- before a process group.
+		CStr Script = fg_Format
+			(
+				"set -e\n"
+				"Lock={}\n"
+				"exec 9>\"$Lock\"\n"
+				"LockWaited=0\n"
+				"while ! flock -n 9; do\n"
+				"	Previous=\"$(cat \"$Lock.pid\" 2>/dev/null || true)\"\n"
+				"	if [ -n \"$Previous\" ] && [ \"$(readlink \"/proc/$Previous/fd/9\" 2>/dev/null || true)\" = \"$Lock\" ]; then\n"
+				"		kill -KILL \"-$Previous\" 2>/dev/null || true\n"
+				"	fi\n"
+				"	LockWaited=$((LockWaited + 1))\n"
+				"	if [ $LockWaited -gt {} ]; then\n"
+				"		echo \"Another script held $Lock for {} seconds\" >&2\n"
+				"		exit 1\n"
+				"	fi\n"
+				"	sleep 0.1\n"
+				"done\n"
+				"Previous=\"$(cat \"$Lock.pid\" 2>/dev/null || true)\"\n"
+				"if [ -n \"$Previous\" ]; then\n"
+				"	Waited=0\n"
+				"	while kill -0 \"-$Previous\" 2>/dev/null; do\n"
+				"		Waited=$((Waited + 1))\n"
+				"		if [ $Waited -gt {} ]; then\n"
+				"			echo \"The process group $Previous of a killed script that held $Lock did not exit within {} seconds\" >&2\n"
+				"			exit 1\n"
+				"		fi\n"
+				"		sleep 0.1\n"
+				"	done\n"
+				"fi\n"
+				"echo $$ > \"$Lock.pid\"\n"
+				"set +e\n"
+				"(\n"
+				"set -e\n"
+				"{}"
+				") 9>&-\n"
+				"Status=$?\n"
+				": > \"$Lock.pid\"\n"
+				"exit $Status\n"
+				, NStr::fg_StrEscapeBashSingleQuotes(CStr("/run/malterlib-{}.lock"_f << _LockName))
+				, (mc_ShortCommandTimeout * 10.0).f_ToIntRoundTowardZero()
+				, mc_ShortCommandTimeout.f_ToIntRoundTowardZero()
+				, (mc_ShortCommandTimeout * 10.0).f_ToIntRoundTowardZero()
+				, mc_ShortCommandTimeout.f_ToIntRoundTowardZero()
+				, _Script
+			)
+		;
+
+		co_return co_await fp_RunColima(fg_CreateVector<CStr>("ssh", "--", "sudo", "setsid", "-w", "/bin/sh", "-c", fg_Move(Script)), fg_Move(_LogName), true);
 	}
 
-	auto CAppManagerActor::fp_RunColima(TCVector<CStr> _Arguments, CStr _LogName) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
+	auto CAppManagerActor::fp_RunColima(TCVector<CStr> _Arguments, CStr _LogName, bool _bEndedAtShutdown) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
 	{
 		CStr User = fp_GetColimaUser();
 		CStr Group = fp_GetColimaGroup();
@@ -1173,6 +1404,9 @@ namespace NMib::NCloud::NAppManager
 
 		CProcessLaunchActor::CSimpleLaunch SimpleLaunch(LaunchParams, CProcessLaunchActor::ESimpleLaunchFlag_None);
 		SimpleLaunch.m_LogName = fg_Move(_LogName);
+
+		if (_bEndedAtShutdown)
+			co_return co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(SimpleLaunch));
 
 		co_return co_await CProcessLaunchActor::fs_LaunchSimple(fg_Move(SimpleLaunch));
 	}
@@ -1257,6 +1491,9 @@ namespace NMib::NCloud::NAppManager
 
 			CStr MountPath = fp_GetEnvironmentDataVolumeMountPath(*_pEnvironment);
 
+			// The volume scripts of the environments in the VM hold locks of their own, so the install of the XFS tools, whose package manager
+			// refuses to run twice at once, takes a lock of the VM and checks for the tools again once it got it. An install that doesn't get the
+			// lock within ten times mc_ShortCommandTimeout fails the start of the environment.
 			CStr Script = fg_Format
 				(
 					"set -e\n"
@@ -1264,9 +1501,17 @@ namespace NMib::NCloud::NAppManager
 					"Mount={}\n"
 					"if [ ! -f \"$Image\" ]; then\n"
 					"	if ! command -v mkfs.xfs >/dev/null 2>&1; then\n"
-					"		export DEBIAN_FRONTEND=noninteractive\n"
-					"		apt-get update -q\n"
-					"		apt-get install -q -y xfsprogs\n"
+					"		exec 8>/run/malterlib-xfsprogs.lock\n"
+					"		if ! flock -w {} 8; then\n"
+					"			echo \"Another script installed the XFS tools for too long\" >&2\n"
+					"			exit 1\n"
+					"		fi\n"
+					"		if ! command -v mkfs.xfs >/dev/null 2>&1; then\n"
+					"			export DEBIAN_FRONTEND=noninteractive\n"
+					"			apt-get update -q\n"
+					"			apt-get install -q -y xfsprogs\n"
+					"		fi\n"
+					"		exec 8>&-\n"
 					"	fi\n"
 					"	rm -f \"$Image.tmp\"\n"
 					"	truncate -s {}G \"$Image.tmp\"\n"
@@ -1279,11 +1524,12 @@ namespace NMib::NCloud::NAppManager
 					"fi\n"
 					, NStr::fg_StrEscapeBashSingleQuotes(ImagePath)
 					, NStr::fg_StrEscapeBashSingleQuotes(MountPath)
+					, (mc_ShortCommandTimeout * 10.0).f_ToIntRoundTowardZero()
 					, SizeGB
 				)
 			;
 
-			auto Result = co_await fp_RunColimaVMScript(fg_Move(Script), "Environment/{}/DataVolumeImage"_f << _pEnvironment->m_Name).f_Wrap();
+			auto Result = co_await fp_RunColimaVMScript(fg_Move(Script), VolumeName, "Environment/{}/DataVolumeImage"_f << _pEnvironment->m_Name).f_Wrap();
 			if (!Result)
 				co_return DMibErrorInstance("Failed to prepare the data volume image '{}': {}"_f << ImagePath << Result.f_GetExceptionStr());
 			if (Result->m_ExitCode != 0)
@@ -1335,7 +1581,7 @@ namespace NMib::NCloud::NAppManager
 			;
 		}
 
-		co_await (fp_EnsureContainerSystem(_pEnvironment) % "Failed to start the container system");
+		auto ContainerSystemUse = co_await (fp_EnsureContainerSystem(_pEnvironment) % "Failed to start the container system");
 
 		CStr VolumeName = fp_GetEnvironmentDataVolumeName(*_pEnvironment);
 
@@ -1385,6 +1631,7 @@ namespace NMib::NCloud::NAppManager
 			if (!bHasRoot)
 				co_return {};
 
+			// The cleanup runs the configured image. When the runtime can't get it, the removal fails and keeps the data for a retry.
 			CProcessLaunchActor::CSimpleLaunch SimpleLaunch
 				(
 					fp_BuildContainerCommandParams
@@ -1505,6 +1752,7 @@ namespace NMib::NCloud::NAppManager
 						"rmdir \"$Mount\" 2>/dev/null || true\n"
 						, NStr::fg_StrEscapeBashSingleQuotes(MountPath)
 					)
+					, fp_GetEnvironmentDataVolumeName(*_pEnvironment)
 					, "Environment/{}/DataVolumeUnmount"_f << _pEnvironment->m_Name
 				)
 				.f_Wrap()
@@ -1527,7 +1775,7 @@ namespace NMib::NCloud::NAppManager
 			{
 				CStr UnmountError = UnmountResult ? CStr(UnmountResult->f_GetCombinedOut().f_Trim()) : UnmountResult.f_GetExceptionStr();
 
-				auto StatusResult = co_await fp_RunColima(fg_CreateVector<CStr>("status"), "Environment/{}/DataVolumeUnmountStatus"_f << _pEnvironment->m_Name).f_Wrap();
+				auto StatusResult = co_await fp_RunColima(fg_CreateVector<CStr>("status"), "Environment/{}/DataVolumeUnmountStatus"_f << _pEnvironment->m_Name, false).f_Wrap();
 				if (StatusResult && StatusResult->m_ExitCode == 0)
 				{
 					co_return DMibErrorInstance
@@ -1605,6 +1853,11 @@ namespace NMib::NCloud::NAppManager
 		if (_pEnvironment->m_ContainerFingerprint.f_IsEmpty())
 			co_return {};
 
+		// The VM stops or boots with every container in it stopped, and its container runtime may not answer meanwhile. Containers are created
+		// without a restart policy, so booting the VM doesn't start them.
+		if (mp_bColimaSystemStopped && fp_UseOwnColimaSystem(_pEnvironment))
+			co_return {};
+
 		CStr ContainerName = fp_GetContainerName(_pEnvironment);
 
 		CProcessLaunchActor::CSimpleLaunch SimpleLaunch
@@ -1667,7 +1920,7 @@ namespace NMib::NCloud::NAppManager
 		// Colima status can fail while the VM is running if the runtime lookup fails.
 		if (fp_UseOwnColimaSystem(_pEnvironment))
 		{
-			auto Status = co_await fp_RunColima(fg_CreateVector<CStr>("status"), "Environment/{}/ContainerSystemStatus"_f << _pEnvironment->m_Name).f_Wrap();
+			auto Status = co_await fp_RunColima(fg_CreateVector<CStr>("status"), "Environment/{}/ContainerSystemStatus"_f << _pEnvironment->m_Name, false).f_Wrap();
 			co_return Status && Status->m_ExitCode != 0;
 		}
 
@@ -1712,6 +1965,8 @@ namespace NMib::NCloud::NAppManager
 
 		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
 
+		// A failed inspection counts as a missing container. The removal that follows fails as well unless the runtime recovers in between, and
+		// recreating the container discards only its file system outside the storage.
 		co_return Result && Result->m_ExitCode == 0;
 	}
 
@@ -1731,7 +1986,9 @@ namespace NMib::NCloud::NAppManager
 		;
 		SimpleLaunch.m_LogName = "Environment/{}/ContainerPull"_f << _pEnvironment->m_Name;
 
-		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+		// The pull has no deadline, since none tells a slow pull of a large image from a stalled one: the registry and the network make progress.
+		// A restart of the Colima VM waits for the uses of the pulls in progress, and shutdown ends the pull.
+		auto Result = co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(SimpleLaunch)).f_Wrap();
 
 		if (!Result)
 			co_return DMibErrorInstance("Failed to pull image '{}': {}"_f << _pEnvironment->m_Settings.m_ContainerImage << Result.f_GetExceptionStr());

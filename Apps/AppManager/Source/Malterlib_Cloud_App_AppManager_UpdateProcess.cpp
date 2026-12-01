@@ -586,6 +586,39 @@ namespace NMib::NCloud::NAppManager
 			if (_pEnvironment->m_bStoppedManually)
 				co_return DMibErrorInstance("Environment '{}' was stopped. Start it with --environment-start."_f << _pEnvironment->m_Name);
 
+			// A start before a settings batch of the shared Colima VM stopped the environments it stops applies the new settings of the VM while
+			// the batch still stops them. The batch can begin while the update downloads and unpacks the version, and while a stop of the
+			// environment runs, which the start below waits for before it starts the environment again.
+			for (;;)
+			{
+				bool bStopping = _pEnvironment->m_bStopping || _pEnvironment->m_nStopsWaitingForStart;
+				bool bStartsEnvironment = !_pEnvironment->m_bStarting && (!_pEnvironment->f_IsStarted() || bStopping);
+				if (bStartsEnvironment && fp_EnvironmentWaitsForSettingsRestart(_pEnvironment))
+				{
+					// The batch can end before the update handles the refusal, so the refusal defers the update here
+					State.m_bRefusedBeforeStop = true;
+					mp_bPendingAutoUpdate = true;
+					co_return DMibErrorInstance("Environment '{}' waits for the restart of its settings change"_f << _pEnvironment->m_Name);
+				}
+
+				if (_pEnvironment->m_bStarting || !bStopping)
+					break;
+
+				auto StopResult = co_await _pEnvironment->m_OnStopFinished.f_Insert().f_Future().f_Wrap();
+				if (!StopResult)
+				{
+					DMibLogWithCategory
+						(
+							Malterlib/Cloud/AppManager
+							, Info
+							, "Stop of environment '{}' before staging an application failed: {}"
+							, _pEnvironment->m_Name
+							, StopResult.f_GetExceptionStr()
+						)
+					;
+				}
+			}
+
 			co_await fp_EnsureEnvironmentStarted(_pEnvironment);
 
 			// Account creation at the end of staging may depend on the environment's OS packages.
