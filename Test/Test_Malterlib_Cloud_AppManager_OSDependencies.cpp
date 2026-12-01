@@ -121,6 +121,16 @@ void CAppManager_OSDependencies_Tests::f_DoTests()
 		}
 
 		{
+			DMibTestPath("Arch Pacman");
+
+			CStr Error;
+			CStr Script = fg_AppManager_BuildOSDependencyInstallScript({.m_ID = "arch"}, Dependencies, Error);
+			DMibExpectTrue(Error.f_IsEmpty());
+			DMibExpectTrue(Script.f_Find("Missing=\"$(pacman -T ca-certificates || [ $? -eq 127 ])\"") >= 0);
+			DMibExpectTrue(Script.f_Find("pacman -Syu --noconfirm --needed $Missing") >= 0);
+		}
+
+		{
 			DMibTestPath("macOS Brew");
 
 			CStr Error;
@@ -357,6 +367,84 @@ void CAppManager_OSDependencies_Tests::f_DoTests()
 			CStr Log = fRun(fg_CreateVector<CStr>("unknown"), "", "", ExitCode);
 			DMibExpect(ExitCode, !=, 0u);
 			DMibExpect(Log.f_Find(" install "), <, 0);
+		}
+	};
+#endif
+
+#ifdef DPlatformFamily_macOS
+	DMibTestSuite("Brew Install Script")
+	{
+		CStr RootDirectory = CFile::fs_GetProgramDirectory() / "AppManagerBrewInstallScript";
+		CStr StubDirectory = RootDirectory / "Stubs";
+
+		fg_TestAddCleanupPath(RootDirectory);
+
+		if (CFile::fs_FileExists(RootDirectory))
+			CFile::fs_DeleteDirectoryRecursive(RootDirectory);
+
+		CFile::fs_CreateDirectory(StubDirectory);
+
+		// The brew stub records each invocation with the Homebrew settings it got. Its list fails for formulae named in Missing.
+		CStr StubPath = StubDirectory / "brew";
+		CStr Stub = "#!/bin/sh\n"
+			"echo \"brew $* AutoUpdate=$HOMEBREW_NO_AUTO_UPDATE InstallUpgrade=$HOMEBREW_NO_INSTALL_UPGRADE\" >> '{}'\n"
+			"if [ \"$1\" = list ]; then\n"
+			"	shift 2\n"
+			"	for Formula in \"$@\"; do\n"
+			"		if grep -Fxq -- \"$Formula\" '{}'; then\n"
+			"			exit 1\n"
+			"		fi\n"
+			"	done\n"
+			"fi\n"_f
+			<< (RootDirectory / "Log")
+			<< (RootDirectory / "Missing")
+		;
+		CFile::fs_WriteStringToFile(StubPath, Stub, false);
+		CFile::fs_SetAttributes(StubPath, EFileAttrib_UnixAttributesValid | EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute);
+
+		auto fRun = [&](CStr const &_Missing, uint32 &o_ExitCode) -> CStr
+			{
+				CFile::fs_WriteStringToFile(RootDirectory / "Missing", _Missing, false);
+				CFile::fs_WriteStringToFile(RootDirectory / "Log", "", false);
+
+				TCMap<CStr, TCVector<CStr>> Dependencies;
+				Dependencies["macOS"] = fg_CreateVector<CStr>("jq", "openssl@3");
+
+				CStr Error;
+				CStr Script = fg_AppManager_BuildOSDependencyInstallScript({.m_ID = "macos"}, Dependencies, Error);
+				DMibAssertTrue(Error.f_IsEmpty());
+
+				CStr StdOut;
+				CStr StdErr;
+				o_ExitCode = 1;
+				CStr ShellScript = "PATH='{}':\"$PATH\"\n"
+					"{}"_f
+					<< StubDirectory
+					<< Script
+				;
+				DMibAssertTrue(CProcessLaunch::fs_LaunchBlock("/bin/sh", fg_CreateVector<CStr>("-ec", ShellScript), StdOut, StdErr, o_ExitCode));
+
+				return CFile::fs_ReadStringFromFile(RootDirectory / "Log");
+			}
+		;
+
+		{
+			DMibTestPath("Installed");
+
+			uint32 ExitCode = 1;
+			CStr Log = fRun("", ExitCode);
+			DMibExpect(ExitCode, ==, 0u);
+			DMibExpectTrue(Log.f_Find("brew list --versions jq openssl@3 AutoUpdate=1 InstallUpgrade=1\n") >= 0);
+			DMibExpect(Log.f_Find("brew install"), <, 0);
+		}
+
+		{
+			DMibTestPath("Missing");
+
+			uint32 ExitCode = 1;
+			CStr Log = fRun("openssl@3\n", ExitCode);
+			DMibExpect(ExitCode, ==, 0u);
+			DMibExpectTrue(Log.f_Find("brew install jq openssl@3 AutoUpdate=1 InstallUpgrade=1\n") >= 0);
 		}
 	};
 #endif
