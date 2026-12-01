@@ -869,7 +869,9 @@ namespace NMib::NCloud::NAppManager
 		if (!mp_bEnvironmentAgent)
 			co_await fp_RebootPrevention_WatchInitialSensors();
 
-		// The host calculates limits from application registrations. VM guests retain their own defaults.
+		// The host calculates limits from application registrations. VM guests retain their own defaults. This run is outside the one-at-a-time
+		// guard of fp_UpdateLimits, as on master, so its older totals can be written after those of a registration during it, until the next
+		// change.
 		if (mp_bEnvironmentAgent)
 			co_await fp_PublishAppInterface();
 		else
