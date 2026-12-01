@@ -1352,11 +1352,18 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		// Prefer the version manager's time to the local package timestamp when the application, version ID and platform match a cached entry
-		// with a valid time. AppManager uses that time for local update selection.
+		// with a valid time. AppManager uses that time for local update selection. A build replaced under the same version ID is identified by
+		// that ID, so a package of the replaced build gets the replacement's time. The tags and retry sequence of the offer make a failure of the
+		// package count for the update tags of the application and hold the offered build. Without an offer, the failure is reported only by the
+		// update that ran it.
 		if (auto *pVersionManagerApplication = mp_VersionManagerApplications.f_FindEqual(PackageInfo.m_Application))
 		{
 			if (auto *pOffered = pVersionManagerApplication->m_Versions.f_FindEqual(PackageInfo.m_VersionID); pOffered && pOffered->m_VersionInfo.m_Time.f_IsValid())
+			{
 				PackageInfo.m_VersionInfo.m_Time = pOffered->m_VersionInfo.m_Time;
+				PackageInfo.m_VersionInfo.m_Tags = pOffered->m_VersionInfo.m_Tags;
+				PackageInfo.m_VersionInfo.m_RetrySequence = pOffered->m_VersionInfo.m_RetrySequence;
+			}
 		}
 
 		co_return fg_Move(PackageInfo);
