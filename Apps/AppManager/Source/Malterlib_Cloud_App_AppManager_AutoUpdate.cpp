@@ -53,7 +53,9 @@ namespace NMib::NCloud::NAppManager
 			return false;
 		}
 
-		if (_RightVersionInfo.m_Time.f_IsValid() && _LeftVersionInfo.m_Time < _RightVersionInfo.m_Time)
+		bool bHigherOnSameBranch = _LeftVersion.m_VersionID.m_Branch == _RightVersion.m_VersionID.m_Branch && _LeftVersion.m_VersionID > _RightVersion.m_VersionID;
+
+		if (!bHigherOnSameBranch && _RightVersionInfo.m_Time.f_IsValid() && _LeftVersionInfo.m_Time < _RightVersionInfo.m_Time)
 			return false;
 
 		return true;
@@ -186,6 +188,8 @@ namespace NMib::NCloud::NAppManager
 			return {};
 		}
 
+		// The builds of a branch are published in version order, so a failed version is the highest one available and a higher ID with an older
+		// timestamp is not passed over. A failed version holds automatic updates until a newer build is published.
 		if
 		(
 			!(_Flags & EFindVersionFlag_RetryFailed)
@@ -200,7 +204,10 @@ namespace NMib::NCloud::NAppManager
 			return {};
 		}
 
-		if (CurrentVersionInfo.m_Time.f_IsValid() && o_VersionInfo.m_Time < CurrentVersionInfo.m_Time)
+		// Copying a local package can reset its file times. A higher version ID on the installed branch can therefore have an earlier timestamp.
+		bool bHigherOnSameBranch = VersionID.m_VersionID.m_Branch == CurrentVersionID.m_VersionID.m_Branch && VersionID.m_VersionID > CurrentVersionID.m_VersionID;
+
+		if (!bHigherOnSameBranch && CurrentVersionInfo.m_Time.f_IsValid() && o_VersionInfo.m_Time < CurrentVersionInfo.m_Time)
 		{
 			o_Error = fg_Format("The selected version {} was older than the currently installed version", VersionID);
 			return {};
