@@ -3023,12 +3023,18 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 			co_await
 				(
-					g_Dispatch / [AgentSourceDirectory, LinuxAgentExecutable]() -> TCFuture<void>
+					g_Dispatch / [AgentSourceDirectory, LinuxAgentExecutable, HostPlatform = AppManagerTestHelper.m_pState->m_PackageInfo.m_VersionID.m_Platform]() -> TCFuture<void>
 					{
 						co_await ECoroutineFlag_CaptureExceptions;
 
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "AppManager";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = HostPlatform;
+
 						CFile::fs_CreateDirectory(AgentSourceDirectory);
 						CFile::fs_CopyFile(LinuxAgentExecutable, AgentSourceDirectory / "AppManager");
+						CFile::fs_WriteStringToFile(AgentSourceDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
 						co_return {};
 					}
 				)
@@ -3038,7 +3044,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 			co_await AppManagerTestHelper.f_LaunchTool
 				(
 					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-add", "--from-file", AgentSourceDirectory, "--name", "Agent"}
+					, {"--application-add", "--from-file", AgentSourceDirectory, "--name", "Agent", "--settings-from-version-info=false"}
 					, AppManagerInfo.m_RootDirectory
 				)
 				.f_Timeout(g_Timeout, "Timed out adding agent application")

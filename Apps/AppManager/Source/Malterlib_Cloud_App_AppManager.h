@@ -279,6 +279,7 @@ namespace NMib::NCloud::NAppManager
 			umint m_nStorageRemovals = 0;                /// The last agent-mediated removal may stop a manually stopped environment still running or starting, with no window or teardown.
 			bool m_bWindowOpen = false;                  /// Reserves the image while a window session is being prepared or running.
 			bool m_bSettingsRestartPending = false;      /// A settings batch stopped the environment and has not restarted it yet.
+			umint m_nRestartsPending = 0;                /// Restarts (--environment-restart, guest requests) that began their stop and still start the environment again.
 			bool m_bRestartAfterWindow = false;          /// A settings batch skipped restarting the environment for the window session, which restarts it.
 			umint m_nPendingInstalls = 0;                /// Counts application adds from unpacking onward.
 			umint m_nPendingInstallGuestWaits = 0;       /// Counts initial installs waiting for guest staging or file application.
@@ -302,7 +303,6 @@ namespace NMib::NCloud::NAppManager
 			umint m_nUpdateAdmissionClosed = 0;          /// Keeps admission closed between waiting for agent updates and stopping the environment.
 			bool m_bStarting = false;
 			bool m_bStartAbortRequested = false;         /// A stop waits for startup to abort its retries and agent connection wait.
-			bool m_bStartEnsuredContainerSystem = false; /// A Colima restart waits for starts that have acquired the shared container system.
 			bool m_bStarted = false;
 			bool m_bStopping = false;
 			umint m_nStopsWaitingForStart = 0;           /// Stops that wait for the start in progress to end, which new starts wait for as for a stop in progress.
@@ -373,6 +373,7 @@ namespace NMib::NCloud::NAppManager
 			fp64 f_InProgressTime() const;
 			TCFuture<void> f_InProgressWait();
 			bool f_DependenciesSatisfied(CStr &o_State, CAppManagerInterface::EStatusSeverity &o_Severity, bool &o_bNeedsEncryption) const;
+			bool f_LaunchOpensEncryption() const;
 			bool f_IsLaunched() const;
 			bool f_InProgressWaitsOnlyForGuest() const;
 
@@ -1024,7 +1025,7 @@ namespace NMib::NCloud::NAppManager
 		CStr fp_CheckLocalEnvironmentApplicationAccount(CStr const &_Application, CApplicationSettings const &_NewSettings);
 		CStr fp_FindEnvironmentStoringDataInApplication(CStr const &_Application);
 		bool fp_EnvironmentStorageReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity);
-		bool fp_EnvironmentMountsReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity);
+		bool fp_EnvironmentMountsReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity, CApplication const *_pOpeningEncryption = nullptr);
 		CStr fp_CheckEnvironmentStagingStorage(CEnvironment const &_Environment);
 		void fp_AutoStartEnvironments();
 		bool fp_EnvironmentAcceptsApplications(CStr const &_Name);
@@ -1044,7 +1045,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<NWeb::NHTTP::CUrl> fp_EnsureEnvironmentListen(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_RemoveEnvironmentListen(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_StartEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment, EEnvironmentStart _Start);
-		TCFuture<void> fp_RunEnvironmentStart(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_RunEnvironmentStart(TCSharedPointer<CEnvironment> _pEnvironment, TCSharedPointer<COnScopeExitShared> _pContainerSystemUse);
 		CExceptionPointer fp_CheckEnvironmentStartStillConnected(TCSharedPointer<CEnvironment> const &_pEnvironment);
 		TCFuture<void> fp_StartEnvironmentVM(TCSharedPointer<CEnvironment> _pEnvironment);
 		CStr fp_GetEnvironmentVMBundleDirectory(CEnvironment const &_Environment);
@@ -1056,7 +1057,7 @@ namespace NMib::NCloud::NAppManager
 		;
 		TCFuture<CStr> fp_FetchVMAgentGuestLog(TCSharedPointer<CEnvironment> _pEnvironment, NVirtualization::CMacOSGuestProvisioning _Provisioning);
 		void fp_RestartEnvironmentsForAgentApplication(CStr const &_ApplicationName);
-		TCFuture<void> fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd = fp64::fs_Inf());
+		TCFuture<void> fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd = fp64::fs_Inf(), bool _bOnlyWhileStarted = false);
 		CStr fp_FindApplicationPreventingEnvironmentRestart(CEnvironment const &_Environment);
 		TCFuture<void> fp_RestartEnvironmentWhenIdle(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_SetEnvironmentSensorStatus(TCSharedPointer<CEnvironment> _pEnvironment, CStr _Status, CAppManagerInterface::EStatusSeverity _Severity);
@@ -1094,6 +1095,7 @@ namespace NMib::NCloud::NAppManager
 		CProcessLaunchParams fp_BuildContainerCommandParams(TCSharedPointer<CEnvironment> const &_pEnvironment, TCVector<CStr> &&_Arguments);
 		TCFuture<void> fp_EnsureAppleContainerSystem(TCSharedPointer<CEnvironment> _pEnvironment);
 		bool fp_UseOwnColimaSystem(TCSharedPointer<CEnvironment> const &_pEnvironment);
+		bool fp_EnvironmentWaitsForSettingsRestart(TCSharedPointer<CEnvironment> const &_pEnvironment);
 		static bool fsp_SettingsUseOwnColimaSystem(CEnvironmentSettings const &_Settings);
 		TCVector<CStr> fp_RunningColimaEnvironmentNames(CStr const &_ExcludeName);
 		bool fp_EnvironmentUsesHostDataDirectory(CEnvironment const &_Environment);
@@ -1101,11 +1103,12 @@ namespace NMib::NCloud::NAppManager
 		CStr fp_GetColimaUser();
 		CStr fp_GetColimaGroup();
 		void fp_ApplyColimaLaunchEnvironment(CProcessLaunchParams &_LaunchParams);
-		TCFuture<void> fp_EnsureColimaSystem(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<COnScopeExitShared> fp_EnsureColimaSystem(TCSharedPointer<CEnvironment> _pEnvironment, bool _bRefuseDuringSettingsBatch = false);
+		COnScopeExitShared fp_UseColimaSystem();
 		TCFuture<void> fp_ForgetColimaShares();
 		static void fsp_PrepareColimaEnvironmentDirectories(CColimaEnvironmentDirectories const &_Directories, CStr const &_User, CStr const &_Group);
 		TCFuture<void> fp_PrepareColimaDataDirectory(TCSharedPointer<CEnvironment> _pEnvironment);
-		TCFuture<void> fp_EnsureContainerSystem(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<COnScopeExitShared> fp_EnsureContainerSystem(TCSharedPointer<CEnvironment> _pEnvironment, bool _bRefuseDuringSettingsBatch = false);
 		TCFuture<CAppLaunchResult> fp_LaunchAppInEnvironment(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_AbortEnvironmentLaunch(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment);
 
@@ -1119,8 +1122,8 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<bool> fp_EnvironmentDataVolumeExists(TCSharedPointer<CEnvironment> _pEnvironment);
 		CStr fp_GetEnvironmentDataVolumeImagePath(CEnvironment const &_Environment);
 		CStr fp_GetEnvironmentDataVolumeMountPath(CEnvironment const &_Environment);
-		TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fp_RunColimaVMScript(CStr _Script, CStr _LogName);
-		TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fp_RunColima(TCVector<CStr> _Arguments, CStr _LogName);
+		TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fp_RunColimaVMScript(CStr _Script, CStr _LockName, CStr _LogName);
+		TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fp_RunColima(TCVector<CStr> _Arguments, CStr _LogName, bool _bEndedAtShutdown);
 		TCFuture<void> fp_EnsureEnvironmentDataVolume(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_RemoveEnvironmentDataVolume(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_StageApplicationInEnvironment(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CEnvironment> _pEnvironment);
@@ -1466,6 +1469,12 @@ namespace NMib::NCloud::NAppManager
 		uint32 mp_ColimaCPUCount = 0;        /// Zero selects the Colima default.
 		uint64 mp_ColimaMemoryMB = 0;        /// Zero selects the Colima default.
 		uint64 mp_ColimaDiskGB = 0;          /// Zero keeps the Colima profile's disk size.
+
+		bool mp_bColimaSystemRestarting = false; /// A start or restart of the Colima VM runs, after it waited for the uses to end. New uses wait for it.
+		bool mp_bColimaSystemStopped = false;    /// A start or restart has the Colima VM down or booting, with no container running in it.
+		umint mp_nColimaSystemUses = 0;          /// Operations that run commands in the Colima VM.
+		umint mp_nColimaSettingsBatches = 0;     /// --colima-settings commands that changed the settings of the Colima VM and still restart its environments.
+		TCVector<TCPromise<void>> mp_OnColimaSystemUnused;
 
 		bool mp_bVMWindow = false; /// Host the VM in a window at startup if a graphical session is available.
 

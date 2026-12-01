@@ -438,7 +438,8 @@ namespace NMib::NCloud::NAppManager
 				"Names"_o= _o["--auto-start"]
 				, "Type"_o= true
 				, "Default"_o= true
-				, "Description"_o= "Start the environment automatically when the AppManager starts."
+				, "Description"_o= "Keep the environment running: start it when it is added or the setting is turned on, when the AppManager starts and again\n"
+				"after it stops by itself. --environment-stop keeps it stopped until it is started or restarted manually."
 			}
 		;
 		auto SettingsOption_ContainerRuntime = "ContainerRuntime?"_o=
@@ -1718,6 +1719,11 @@ namespace NMib::NCloud::NAppManager
 		;
 		_Settings.f_AddPermissionQueries(Permissions, _ChangedSettings, _Settings.m_Type);
 
+		// The dependency pass starts an automatically started environment, so adding one needs the permission to start the environment
+		bool bAutoStart = (_ChangedSettings & EEnvironmentSetting_AutoStart) ? _Settings.m_bAutoStart : CEnvironmentSettings().m_bAutoStart;
+		if (bAutoStart)
+			Permissions["Start"] = {{"AppManager/CommandAll", "AppManager/Command/EnvironmentStart"}};
+
 		NContainer::TCMap<NStr::CStr, bool> HasPermissions = co_await
 			(
 				mp_Permissions.f_HasPermissions("Add environment in AppManager", Permissions, _CallingHostInfo) % "Permission denied adding environment" % Auditor
@@ -1726,6 +1732,9 @@ namespace NMib::NCloud::NAppManager
 
 		if (!HasPermissions["Command"])
 			co_return Auditor.f_AccessDenied("(Environment add, command)", Permissions["Command"]);
+
+		if (bAutoStart && !HasPermissions["Start"])
+			co_return Auditor.f_AccessDenied("(Environment add, automatic start)", Permissions["Start"]);
 
 		if (!HasPermissions["Environment"])
 			co_return Auditor.f_AccessDenied("(Environment add, environment name)", Permissions["Environment"]);
@@ -1743,16 +1752,23 @@ namespace NMib::NCloud::NAppManager
 		NewSettings.f_ApplySettings(_ChangedSettings, _Settings);
 
 		// Adding an environment can change the shared Colima VM's mounts and restart the environments already running in it. Check restart
-		// permissions for those environments.
+		// permissions for those environments. An environment that starts while access is checked wasn't checked, so the add is refused then.
+		// One that starts after the environment was added is restarted by the start of the added environment, as by any later start or pull,
+		// which can restart environments its caller has no access to anyway. Only the audit names an environment that wasn't checked.
 		if (fsp_SettingsUseOwnColimaSystem(NewSettings))
 		{
-			co_await fp_CheckEnvironmentRestartAccess
-				(
-					fp_RunningColimaEnvironmentNames(_Name)
-					, "Restart environments to share the directories of a colima environment in AppManager"
-					, _CallingHostInfo
-				)
-			;
+			auto CheckedNames = fp_RunningColimaEnvironmentNames(_Name);
+
+			co_await fp_CheckEnvironmentRestartAccess(CheckedNames, "Restart environments to share the directories of a colima environment in AppManager", _CallingHostInfo);
+
+			for (auto &RunningName : fp_RunningColimaEnvironmentNames(_Name))
+			{
+				if (CheckedNames.f_Contains(RunningName) < 0)
+				{
+					Auditor.f_Error(fg_Format("Colima environment '{}' started while access was checked", RunningName));
+					co_return DMibErrorInstance("A Colima environment started while access was checked. Add the environment again.");
+				}
+			}
 		}
 
 		if (mp_Environments.f_FindEqual(_Name))
@@ -1802,6 +1818,10 @@ namespace NMib::NCloud::NAppManager
 		_fOnInfo("Saving environment state");
 		co_await (fp_UpdateEnvironmentJson(pEnvironment) % "Failed to save environment state" % Auditor);
 
+		// The dependency pass starts an environment that starts automatically, and launches the applications waiting for the environment
+		if (!mp_bStoppingApp)
+			fp_UpdateApplicationDependencies();
+
 		_fOnInfo(fg_Format("Environment '{}' was successfully added", _Name));
 		Auditor.f_Info(fg_Format("Added environment '{}'", _Name));
 
@@ -1837,6 +1857,27 @@ namespace NMib::NCloud::NAppManager
 		auto *pFindEnvironment = mp_Environments.f_FindEqual(_Name);
 		if (!pFindEnvironment)
 			co_return Auditor.f_Exception(fg_Format("No such environment '{}'", _Name));
+
+		// Like adding one, removing a Colima environment changes the shared Colima VM's mounts, and the next start restarts the environments
+		// running in it to drop its directories. The check covers the environments running now: one that starts while access is checked is
+		// restarted by a later start or pull, which can restart environments its caller has no access to anyway.
+		if (fp_UseOwnColimaSystem(*pFindEnvironment))
+		{
+			auto pCheckedEnvironment = *pFindEnvironment;
+
+			co_await fp_CheckEnvironmentRestartAccess
+				(
+					fp_RunningColimaEnvironmentNames(_Name)
+					, "Restart environments to stop sharing the directories of a colima environment in AppManager"
+					, _CallingHostInfo
+				)
+			;
+
+			// The environment can be removed and added again under its name while access is checked.
+			pFindEnvironment = mp_Environments.f_FindEqual(_Name);
+			if (!pFindEnvironment || *pFindEnvironment != pCheckedEnvironment)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed while access was checked", _Name));
+		}
 
 		for (auto &pApplication : mp_Applications)
 		{
@@ -1890,12 +1931,16 @@ namespace NMib::NCloud::NAppManager
 				co_return Auditor.f_Exception(fg_Format("Cannot delete the data of environment '{}': {}", _Name, StorageError));
 		}
 
-		// The managed runtime can still be stopped when removal runs after a host restart. Removing a recorded container or deleting environment data
-		// requires the runtime, so removal can start it.
-		if (bContainer && (!pEnvironment->m_ContainerFingerprint.f_IsEmpty() || _bDeleteApplicationData))
-			co_await (fp_EnsureContainerSystem(pEnvironment) % "Failed to start the container system" % Auditor);
-
+		// The stop doesn't wait for a managed runtime that is still starting after a host restart. A removal that an administrator runs while
+		// the runtime starts can fail to stop the container, and then fails with that error and can be run again.
 		co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
+
+		// The managed runtime can still be stopped when removal runs after a host restart. Removing a recorded container or deleting environment data
+		// requires the runtime, so removal can start it. The use of a Colima VM is taken after the stop, which can wait for a start that waits for
+		// a restart of the VM.
+		COnScopeExitShared ContainerSystemUse;
+		if (bContainer && (!pEnvironment->m_ContainerFingerprint.f_IsEmpty() || _bDeleteApplicationData))
+			ContainerSystemUse = co_await (fp_EnsureContainerSystem(pEnvironment) % "Failed to start the container system" % Auditor);
 
 		if (bContainer)
 			co_await fp_RemoveEnvironmentContainer(pEnvironment);
@@ -1965,10 +2010,21 @@ namespace NMib::NCloud::NAppManager
 		;
 		// The same name can be re-added with another type during the permission check. Validate the type authorized by that check.
 		CAppManagerInterface::EEnvironmentType QueriedType = _Settings.m_Type;
+		bool bQueriedAutoStart = false;
 		if (auto *pFindEnvironment = mp_Environments.f_FindEqual(_Name))
+		{
 			QueriedType = (*pFindEnvironment)->m_Settings.m_Type;
+			bQueriedAutoStart = (*pFindEnvironment)->m_Settings.m_bAutoStart;
+		}
 
 		_Settings.f_AddPermissionQueries(Permissions, _ChangedSettings, QueriedType);
+
+		// The dependency pass starts an automatically started environment that doesn't run, also right after this change, so enabling it
+		// needs the permission to start the environment. Repeating an enabled automatic start doesn't enable it.
+		bool bRequestsAutoStart = (_ChangedSettings & EEnvironmentSetting_AutoStart) && _Settings.m_bAutoStart;
+		bool bEnablesAutoStart = bRequestsAutoStart && !bQueriedAutoStart;
+		if (bEnablesAutoStart)
+			Permissions["Start"] = {{"AppManager/CommandAll", "AppManager/Command/EnvironmentStart"}};
 
 		NContainer::TCMap<NStr::CStr, bool> HasPermissions = co_await
 			(
@@ -1978,6 +2034,9 @@ namespace NMib::NCloud::NAppManager
 
 		if (!HasPermissions["Command"])
 			co_return Auditor.f_AccessDenied("(Environment change settings, command)", Permissions["Command"]);
+
+		if (bEnablesAutoStart && !HasPermissions["Start"])
+			co_return Auditor.f_AccessDenied("(Environment change settings, automatic start)", Permissions["Start"]);
 
 		if (!HasPermissions["Environment"])
 			co_return Auditor.f_AccessDenied("(Environment change settings, environment name)", Permissions["Environment"]);
@@ -1996,6 +2055,10 @@ namespace NMib::NCloud::NAppManager
 
 		if (pEnvironment->m_Settings.m_Type != QueriedType)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was replaced while its settings changed", _Name));
+
+		// The permission check didn't cover enabling an automatic start that was disabled while it ran
+		if (bRequestsAutoStart && !bEnablesAutoStart && !pEnvironment->m_Settings.m_bAutoStart)
+			co_return Auditor.f_Exception(fg_Format("Environment '{}' was changed while its settings changed", _Name));
 
 		auto OldSettings = pEnvironment->m_Settings;
 		auto NewSettings = OldSettings;
@@ -2021,9 +2084,12 @@ namespace NMib::NCloud::NAppManager
 		// Extra mounts, the parent application and the runtime can change the shared Colima VM's mounts and require restarting other
 		// environments on that VM.
 		EEnvironmentSetting ColimaShareSettings = EEnvironmentSetting_ContainerExtraMounts | EEnvironmentSetting_ParentApplication | EEnvironmentSetting_ContainerRuntime;
-		if ((ChangedSettings & ColimaShareSettings) && (fsp_SettingsUseOwnColimaSystem(OldSettings) || fsp_SettingsUseOwnColimaSystem(NewSettings)))
+		bool bColimaShareChange = (ChangedSettings & ColimaShareSettings) && (fsp_SettingsUseOwnColimaSystem(OldSettings) || fsp_SettingsUseOwnColimaSystem(NewSettings));
+		TCVector<CStr> CheckedColimaNames;
+		if (bColimaShareChange)
 		{
-			co_await fp_CheckEnvironmentRestartAccess(fp_RunningColimaEnvironmentNames(_Name), "Restart environments to change the colima shares in AppManager", _CallingHostInfo);
+			CheckedColimaNames = fp_RunningColimaEnvironmentNames(_Name);
+			co_await fp_CheckEnvironmentRestartAccess(CheckedColimaNames, "Restart environments to change the colima shares in AppManager", _CallingHostInfo);
 
 			if (pEnvironment->m_bDeleted || pEnvironment->m_bRemoving || pEnvironment->m_Settings.f_ChangedSettings(OldSettings) != EEnvironmentSetting_None)
 				co_return Auditor.f_Exception(fg_Format("Environment '{}' was changed or removed while its settings changed", _Name));
@@ -2143,6 +2209,10 @@ namespace NMib::NCloud::NAppManager
 		if ((ChangedSettings & EEnvironmentSetting_ContainerRuntime) && (pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_bStopping))
 			co_return Auditor.f_Exception("Stop the environment before changing the container runtime");
 
+		// The replacement after a pull removes the container from the runtime that the image was pulled into
+		if ((ChangedSettings & EEnvironmentSetting_ContainerRuntime) && pEnvironment->m_bReplacingContainerAfterPull)
+			co_return Auditor.f_Exception("The container of the environment is being replaced after a pull. Change the container runtime when it is.");
+
 		// A recorded creation can belong to a stopped container. Keep its runtime because only that runtime can remove it.
 		if ((ChangedSettings & EEnvironmentSetting_ContainerRuntime) && !pEnvironment->m_ContainerFingerprint.f_IsEmpty())
 			co_return Auditor.f_Exception("The container of the environment exists. Remove and add the environment to change its container runtime.");
@@ -2159,6 +2229,20 @@ namespace NMib::NCloud::NAppManager
 							fg_Format("Application '{}' keeps its files in the storage of the container runtime. Change the application settings first.", pApplication->m_Name)
 						)
 					;
+				}
+			}
+		}
+
+		// An environment that started while access was checked wasn't checked, so the change is refused then, as by --environment-add, and only
+		// the audit names it
+		if (bColimaShareChange)
+		{
+			for (auto &RunningName : fp_RunningColimaEnvironmentNames(_Name))
+			{
+				if (CheckedColimaNames.f_Contains(RunningName) < 0)
+				{
+					Auditor.f_Error(fg_Format("Colima environment '{}' started while access was checked", RunningName));
+					co_return DMibErrorInstance("A Colima environment started while access was checked. Change the settings again.");
 				}
 			}
 		}
@@ -2190,6 +2274,10 @@ namespace NMib::NCloud::NAppManager
 
 		_fOnInfo("Environment settings were successfully changed");
 		Auditor.f_Info(fg_Format("Updated settings for environment '{}'", _Name));
+
+		// Changed settings, like a removed extra mount, can be what applications waiting to launch in the environment need.
+		if (!mp_bStoppingApp)
+			fp_UpdateApplicationDependencies();
 
 		co_return {};
 	}
@@ -2283,24 +2371,50 @@ namespace NMib::NCloud::NAppManager
 		if (pEnvironment->m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Container)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' is not a container environment", _Name));
 
-		co_await (fp_EnsureContainerSystem(pEnvironment) % "Failed to start the container system" % Auditor);
+		// A use of the Colima VM applies its changed settings, and would restart the VM while a --colima-settings batch still stops the
+		// environments in it, so the pull is refused while a batch runs. A batch is refused while a replacement after a pull runs.
+		auto fSettingsBatchError = [&]
+			{
+				return Auditor.f_Exception(fg_Format("The colima settings are being applied. Pull environment '{}' again when they are.", _Name));
+			}
+		;
+		if (mp_nColimaSettingsBatches && fp_UseOwnColimaSystem(pEnvironment))
+			co_return fSettingsBatchError();
 
-		// A failed image pull must leave the existing container in place.
-		co_await (fp_PullEnvironmentContainerImage(pEnvironment) % "Failed to pull environment image" % Auditor);
+		// The runtime of an environment without a container or data volume can change while the image downloads. The image is then in the other
+		// runtime, so the pull is refused. An empty runtime and the explicit platform default are the same runtime.
+		auto PullRuntimeSettings = pEnvironment->m_Settings;
+		auto fRuntimeChanged = [&]
+			{
+				return (pEnvironment->m_Settings.f_ChangedSettings(PullRuntimeSettings) & EEnvironmentSetting_ContainerRuntime) != EEnvironmentSetting_None;
+			}
+		;
+		auto fRuntimeChangedError = [&]
+			{
+				return Auditor.f_Exception(fg_Format("The container runtime of environment '{}' changed during the pull. Pull it again.", _Name));
+			}
+		;
+
+		// The uses of a Colima VM below don't span the idle waits or the stop, which can wait for launches or a start that wait for a restart of
+		// the VM.
+		{
+			auto ContainerSystemUse = co_await (fp_EnsureContainerSystem(pEnvironment, true) % "Failed to start the container system" % Auditor);
+
+			// A batch that began while the use of the VM was acquired would wait for the download to end before it restarts the VM.
+			if (mp_nColimaSettingsBatches && fp_UseOwnColimaSystem(pEnvironment))
+				co_return fSettingsBatchError();
+
+			if (fRuntimeChanged())
+				co_return fRuntimeChangedError();
+
+			// A failed image pull must leave the existing container in place. An image changed in the settings during the pull recreates the
+			// container at its next start anyway, so the replacement doesn't check that the pulled image is still the configured one.
+			co_await (fp_PullEnvironmentContainerImage(pEnvironment) % "Failed to pull environment image" % Auditor);
+		}
 
 		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
-
-		// Read the running state after the image pull because a start or stop may have occurred while the pull was suspended.
-		bool bWasStarted = pEnvironment->f_IsStarted() || pEnvironment->m_bStarting;
-
-		// Overlapping replacements and removals can delete a container created under the same name.
-		if (pEnvironment->m_bReplacingContainerAfterPull)
-			co_return Auditor.f_Exception(fg_Format("Environment '{}' is already being replaced after a pull", _Name));
-
-		if (pEnvironment->m_bRemoving)
-			co_return Auditor.f_Exception(fg_Format("Environment '{}' is being removed", _Name));
 
 		// Applications stopped for replacement must wait until the replacement finishes, even if it fails.
 		auto UpdateDependencies = g_OnScopeExit / [this]
@@ -2310,8 +2424,43 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
+		// A restart of the Colima VM in progress has stopped the environment and starts it again when it ends, so read the running state with a
+		// use of the VM, which waits for that restart. A restart after that leaves the environment to this replacement.
+		bool bWasStarted = false;
 		{
+			if (mp_nColimaSettingsBatches && fp_UseOwnColimaSystem(pEnvironment))
+				co_return fSettingsBatchError();
+
+			if (fRuntimeChanged())
+				co_return fRuntimeChangedError();
+
+			auto ContainerSystemUse = co_await (fp_EnsureContainerSystem(pEnvironment, true) % "Failed to start the container system" % Auditor);
+			if (pEnvironment->m_bDeleted)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
+
+			if (mp_nColimaSettingsBatches && fp_UseOwnColimaSystem(pEnvironment))
+				co_return fSettingsBatchError();
+
+			if (fRuntimeChanged())
+				co_return fRuntimeChangedError();
+
+			// Read the running state after the image pull because a start or stop may have occurred while the pull was suspended. An environment
+			// that a --colima-settings batch or an --environment-restart stopped counts as started: their start fails while the replacement runs,
+			// so the replacement starts it.
+			bWasStarted = pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_bSettingsRestartPending || pEnvironment->m_nRestartsPending;
+
+			// Overlapping replacements and removals can delete a container created under the same name.
+			if (pEnvironment->m_bReplacingContainerAfterPull)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' is already being replaced after a pull", _Name));
+
+			if (pEnvironment->m_bRemoving)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' is being removed", _Name));
+
 			pEnvironment->m_bReplacingContainerAfterPull = true;
+		}
+
+		TCAsyncResult<void> ReplaceResult;
+		{
 			auto ClearReplacing = g_OnScopeExit / [pEnvironment]
 				{
 					pEnvironment->m_bReplacingContainerAfterPull = false;
@@ -2320,15 +2469,46 @@ namespace NMib::NCloud::NAppManager
 
 			co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
 
-			co_await fp_RemoveEnvironmentContainer(pEnvironment);
+			{
+				auto ContainerSystemUse = co_await fp_EnsureContainerSystem(pEnvironment).f_Wrap();
+				if (!ContainerSystemUse)
+					ReplaceResult.f_SetException(ContainerSystemUse.f_GetException());
+				else
+					ReplaceResult = co_await fp_RemoveEnvironmentContainer(pEnvironment).f_Wrap();
+			}
 
-			pEnvironment->m_ContainerFingerprint = {};
-
-			co_await (fp_UpdateEnvironmentJson(pEnvironment) % "Failed to save environment state" % Auditor);
+			if (ReplaceResult)
+			{
+				pEnvironment->m_ContainerFingerprint = {};
+				ReplaceResult = co_await fp_UpdateEnvironmentJson(pEnvironment).f_Wrap();
+			}
 		}
 
-		if (bWasStarted && !pEnvironment->m_bStoppedManually)
-			co_await (fp_EnsureEnvironmentStarted(pEnvironment) % "Failed to start environment" % Auditor);
+		// A replacement that fails after the stop, like a removal of the old container that times out, still starts an environment that was
+		// started, with the container it has then, as the start of a --colima-settings batch that this replacement took over has failed.
+		if (bWasStarted && !pEnvironment->m_bStoppedManually && !pEnvironment->m_bDeleted)
+		{
+			auto StartResult = co_await fp_EnsureEnvironmentStarted(pEnvironment).f_Wrap();
+			if (!StartResult)
+			{
+				if (!ReplaceResult)
+				{
+					co_return Auditor.f_Exception
+						(
+							"Failed to replace the container: {}. Failed to start environment: {}"_f << ReplaceResult.f_GetExceptionStr() << StartResult.f_GetExceptionStr()
+						)
+					;
+				}
+
+				co_return Auditor.f_Exception("Failed to start environment: {}"_f << StartResult.f_GetExceptionStr());
+			}
+		}
+
+		if (!ReplaceResult)
+			co_return Auditor.f_Exception("Failed to replace the container: {}"_f << ReplaceResult.f_GetExceptionStr());
+
+		if (fRuntimeChanged())
+			co_return fRuntimeChangedError();
 
 		Auditor.f_Info(fg_Format("Pulled environment '{}'", _Name));
 
@@ -2389,7 +2569,7 @@ namespace NMib::NCloud::NAppManager
 
 		co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
 
-		// Applications that waited for a retry of the environment no longer do, as the stop prevents the retry
+		// Applications that waited for a retry of the environment or for the settings restart of a batch no longer do, as the stop prevents both
 		if (!mp_bStoppingApp)
 			fp_UpdateApplicationDependencies();
 
@@ -2441,6 +2621,16 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
+		// From before it clears the manual-stop mark to its end, the restart counts in m_nRestartsPending, so a container replacement after a pull
+		// that comes meanwhile, which fails the start of the restart, starts the environment itself, also one that was stopped manually.
+		bool bRestartPending = false;
+		auto EndRestartPending = g_OnScopeExit / [pEnvironment, &bRestartPending]
+			{
+				if (bRestartPending)
+					--pEnvironment->m_nRestartsPending;
+			}
+		;
+
 		{
 			// Close update admission after the idle wait and before the next suspension so the stop cannot interrupt a newly admitted update.
 			++pEnvironment->m_nUpdateAdmissionClosed;
@@ -2450,7 +2640,11 @@ namespace NMib::NCloud::NAppManager
 				}
 			;
 
+			bRestartPending = true;
+			++pEnvironment->m_nRestartsPending;
+
 			co_await (fp_SetEnvironmentStoppedManually(pEnvironment, false) % "Failed to save environment state" % Auditor);
+
 			co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
 		}
 
@@ -2465,7 +2659,9 @@ namespace NMib::NCloud::NAppManager
 	// and VM environments, count work waiting only for the guest until the earlier of that deadline and the limit measured from this wait's
 	// start. The cutoff applies even to work that starts during this wait, including standalone scripts, and leaves the underlying deferrals
 	// intact. Active file applies retain their own timeouts.
-	TCFuture<void> CAppManagerActor::fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd)
+	// With _bOnlyWhileStarted, the wait ends when the environment isn't started, since its applications' launches then wait for a start that
+	// waits for the Colima restart that waits here.
+	TCFuture<void> CAppManagerActor::fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd, bool _bOnlyWhileStarted)
 	{
 		auto CheckDestroy = co_await f_CheckDestroyedOnResume();
 
@@ -2477,6 +2673,9 @@ namespace NMib::NCloud::NAppManager
 		while (true)
 		{
 			if (_pEnvironment->m_bDeleted)
+				co_return {};
+
+			if (_bOnlyWhileStarted && !_pEnvironment->f_IsStarted())
 				co_return {};
 
 			fp64 Now = CAppManagerGuestDeferral::fs_Now();
@@ -2621,6 +2820,15 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
+		// As for --environment-restart, a container replacement after a pull that comes from the stop on starts the environment itself.
+		bool bRestartPending = false;
+		auto EndRestartPending = g_OnScopeExit / [_pEnvironment, &bRestartPending]
+			{
+				if (bRestartPending)
+					--_pEnvironment->m_nRestartsPending;
+			}
+		;
+
 		{
 			// Close update admission before suspending. The guest deadline applies to the idle wait. Stop calls have their own timeouts.
 			++_pEnvironment->m_nUpdateAdmissionClosed;
@@ -2629,6 +2837,9 @@ namespace NMib::NCloud::NAppManager
 					--_pEnvironment->m_nUpdateAdmissionClosed;
 				}
 			;
+
+			bRestartPending = true;
+			++_pEnvironment->m_nRestartsPending;
 
 			co_await fp_StopEnvironmentInternal(_pEnvironment);
 		}
@@ -3018,7 +3229,44 @@ namespace NMib::NCloud::NAppManager
 				RestartNames.f_Insert(pEnvironment->m_Name);
 			}
 
-			co_await fp_CheckEnvironmentRestartAccess(fg_Move(RestartNames), "Restart environments to apply colima settings in AppManager", CallingHostInfo);
+			co_await fp_CheckEnvironmentRestartAccess(RestartNames, "Restart environments to apply colima settings in AppManager", CallingHostInfo);
+
+			// The first restart applies the settings to every environment that runs in the VM then. An environment that started while access was
+			// checked wasn't checked, so the change is refused then, as when one was removed and added again under its name. Only the audit names
+			// it, since the caller's access to it wasn't checked.
+			for (auto &RunningName : fp_RunningColimaEnvironmentNames({}))
+			{
+				if (RestartNames.f_Contains(RunningName) < 0)
+				{
+					Auditor.f_Error(fg_Format("Colima environment '{}' started while access was checked", RunningName));
+					co_return DMibErrorInstance("A Colima environment started while access was checked. Change the settings again.");
+				}
+			}
+
+			for (auto &pEnvironment : RestartEnvironments)
+			{
+				auto *pCurrentEnvironment = mp_Environments.f_FindEqual(pEnvironment->m_Name);
+				if (!pCurrentEnvironment || *pCurrentEnvironment != pEnvironment)
+					co_return Auditor.f_Exception(fg_Format("Colima environment '{}' was removed while access was checked. Change the settings again.", pEnvironment->m_Name));
+			}
+
+			// The replacement after a pull uses the Colima VM after its stop, which would apply the new settings while the batch still stops
+			// environments in the VM. The pull is refused while a batch runs. A restart of the VM that a use began before the batch, as the first
+			// use of a pull that changed the shares, applies the previous settings, and the restarts of the batch or the next use of the VM, whose
+			// configuration includes the sizing, apply the new ones.
+			for (auto &pEnvironment : mp_Environments)
+			{
+				if (fp_UseOwnColimaSystem(pEnvironment) && pEnvironment->m_bReplacingContainerAfterPull)
+				{
+					Auditor.f_Error(fg_Format("Environment '{}' is being replaced after a pull", pEnvironment->m_Name));
+					co_return DMibErrorInstance("A Colima environment is being replaced after a pull. Change the settings again when it is.");
+				}
+			}
+
+			// A batch restarts the environments it stopped with the settings of the VM when it restarts them, so a change during the batch would
+			// apply to environments whose restart access only the caller of the batch was checked for.
+			if (mp_nColimaSettingsBatches)
+				co_return Auditor.f_Exception("The Colima settings are being applied. Change the settings again when they are.");
 
 			if (nCPUs >= 0)
 				mp_ColimaCPUCount = uint32(nCPUs);
@@ -3026,6 +3274,19 @@ namespace NMib::NCloud::NAppManager
 				mp_ColimaMemoryMB = uint64(MemoryMB);
 			if (DiskGB >= 0)
 				mp_ColimaDiskGB = uint64(DiskGB);
+		}
+
+		// From the change of the settings until the batch below ended, automatic starts of the Colima environments wait for it
+		COnScopeExitShared SettingsBatch;
+		if (bChanged)
+		{
+			++mp_nColimaSettingsBatches;
+			SettingsBatch = g_OnScopeExitShared / [this]
+				{
+					if (--mp_nColimaSettingsBatches == 0 && !mp_bStoppingApp)
+						fp_UpdateApplicationDependencies();
+				}
+			;
 		}
 
 		auto fFormatValue = [](uint64 _Value) -> CStr
@@ -3757,7 +4018,17 @@ namespace NMib::NCloud::NAppManager
 
 	// Bind-mounting closed encrypted storage exposes the unencrypted mount point. Require all configured mounts to be ready before starting. A
 	// stopped container with a different mount list will be recreated from its new fingerprint.
-	bool CAppManagerActor::fp_EnvironmentMountsReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity)
+	// _pOpeningEncryption is a root application whose launch opens its encryption before it starts the environment. The mounts in its storage
+	// and in the storage of its children don't wait, and the start of the environment checks the mounts again. Extra mounts into the storage of
+	// another encrypted root application are not supported: such an environment waits until that application is launched.
+	auto CAppManagerActor::fp_EnvironmentMountsReady
+		(
+			CEnvironment const &_Environment
+			, CStr &o_Error
+			, CAppManagerInterface::EStatusSeverity &o_Severity
+			, CApplication const *_pOpeningEncryption
+		)
+		-> bool
 	{
 		if (_Environment.m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Container)
 			return true;
@@ -3766,6 +4037,10 @@ namespace NMib::NCloud::NAppManager
 		{
 			auto &Application = *pApplication;
 			if (!Application.f_NeedsEncryption() || (Application.f_EncryptionOpened() && !Application.f_EncryptionClosing()))
+				continue;
+
+			CApplication const *pRootApplication = Application.f_IsChildApp() ? Application.m_pParentApplication : &Application;
+			if (_pOpeningEncryption && pRootApplication == _pOpeningEncryption)
 				continue;
 
 			CStr Directory = Application.f_GetDirectory();
@@ -3789,8 +4064,17 @@ namespace NMib::NCloud::NAppManager
 		return true;
 	}
 
-	// Retries autostart environments whose parent storage or extra mounts may have become available. Other environments are already eligible at
-	// AppManager startup.
+	// A settings batch that stopped the environment starts it itself once it stopped the others, since a start before applies the new settings of
+	// the shared VM while the batch still stops environments. Automatic starts of the other environments in the Colima VM, as after their
+	// failed-start delay, wait until a --colima-settings batch ended for the same reason, and the end of the batch updates the dependencies.
+	bool CAppManagerActor::fp_EnvironmentWaitsForSettingsRestart(TCSharedPointer<CEnvironment> const &_pEnvironment)
+	{
+		return _pEnvironment->m_bSettingsRestartPending || (mp_nColimaSettingsBatches && fp_UseOwnColimaSystem(_pEnvironment));
+	}
+
+	// Starts the autostart environments that don't run, so an autostart environment runs until it is stopped with --environment-stop: once its
+	// parent storage or extra mounts become available, after its failed-start delay, and after its agent disconnected, also when a guest without
+	// applications shut itself down. Environments that wait for a settings restart (fp_EnvironmentWaitsForSettingsRestart) are left to it.
 	void CAppManagerActor::fp_AutoStartEnvironments()
 	{
 		if (mp_bEnvironmentAgent)
@@ -3802,10 +4086,7 @@ namespace NMib::NCloud::NAppManager
 			if (!Environment.m_Settings.m_bAutoStart || Environment.m_bStoppedManually)
 				continue;
 
-			if (Environment.m_Settings.m_ParentApplication.f_IsEmpty() && Environment.m_Settings.m_ContainerExtraMounts.f_IsEmpty())
-				continue;
-
-			if (Environment.f_IsStarted() || Environment.m_bStarting || Environment.m_bStopping || Environment.m_nAutoStartDelays)
+			if (Environment.f_IsStarted() || Environment.m_bStarting || Environment.m_bStopping || Environment.m_nAutoStartDelays || fp_EnvironmentWaitsForSettingsRestart(pEnvironment))
 				continue;
 
 			CStr Error;
@@ -3878,13 +4159,14 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	// Returns false if the client is already disconnected or delivery fails. Logs that output while the command continues. Pass the returned
-	// connection state to later calls.
+	// Returns false if the client is already disconnected, or delivery fails or doesn't end within 10 seconds, as to a paused terminal or a full
+	// output pipe. Logs that output while the command continues, so a settings batch, which holds back the starts and updates of the Colima
+	// environments, doesn't wait for a slow client. Pass the returned connection state to later calls.
 	TCFuture<bool> CAppManagerActor::fp_CommandLineProgress(NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine, bool _bConnected, CStr _Output, bool _bError)
 	{
 		if (_bConnected)
 		{
-			auto Result = co_await (_bError ? _pCommandLine->f_StdErr(_Output) : _pCommandLine->f_StdOut(_Output)).f_Wrap();
+			auto Result = co_await (_bError ? _pCommandLine->f_StdErr(_Output) : _pCommandLine->f_StdOut(_Output)).f_Timeout(10.0, "Timed out writing to the command line").f_Wrap();
 			if (Result)
 				co_return true;
 
@@ -3926,9 +4208,26 @@ namespace NMib::NCloud::NAppManager
 		{
 			bConnected = co_await fp_CommandLineProgress(_pCommandLine, bConnected, "Stopping environment '{}'\n"_f << pEnvironment->m_Name, false);
 
+			// The environment is reserved for the restart of the batch before the idle wait, which drains the updates already admitted, so
+			// neither an automatic update admitted after it nor a dependency pass that runs as the stop ends starts it with the new settings of
+			// the shared VM while the batch still stops other environments
+			pEnvironment->m_bSettingsRestartPending = true;
+
 			auto StopResult = co_await fp_WaitForEnvironmentIdle(pEnvironment).f_Wrap();
+
+			// The stop of a removed environment can reach an environment added again under its name, whose container has the same name
+			if (StopResult && pEnvironment->m_bDeleted)
+			{
+				pEnvironment->m_bSettingsRestartPending = false;
+				bConnected = co_await fp_CommandLineProgress(_pCommandLine, bConnected, "Skipped environment '{}', which was removed\n"_f << pEnvironment->m_Name, false);
+				continue;
+			}
+
 			if (StopResult)
 				StopResult = co_await fp_StopEnvironmentInternal(pEnvironment).f_Wrap();
+
+			if (!StopResult)
+				pEnvironment->m_bSettingsRestartPending = false;
 
 			if (!StopResult)
 			{
@@ -4080,7 +4379,7 @@ namespace NMib::NCloud::NAppManager
 			}
 
 			// The listen sets the mode on the staged socket without following links. Containers mount the directory read-only.
-			NWeb::NHTTP::CURL ListenUrl;
+			NWeb::NHTTP::CUrl ListenUrl;
 			if (!ListenUrl.f_Decode("wss://[UNIX(666):{}]/"_f << fp_GetEnvironmentAgentSocketPath(*_pEnvironment)))
 				co_return DMibErrorInstance("Failed to create the environment agent socket address");
 
@@ -4166,11 +4465,11 @@ namespace NMib::NCloud::NAppManager
 
 			// Binding directly to the shared-network address would fail when the trust manager restores the listen before the network comes up.
 			// Bind the wildcard address and give guests the shared-network address.
-			NWeb::NHTTP::CURL ListenUrl;
+			NWeb::NHTTP::CUrl ListenUrl;
 			if (!ListenUrl.f_Decode("wss://0.0.0.0:{}/"_f << _pEnvironment->m_ListenPort))
 				co_return DMibErrorInstance("Failed to create the environment listen address");
 
-			NWeb::NHTTP::CURL AgentUrl;
+			NWeb::NHTTP::CUrl AgentUrl;
 			if (!AgentUrl.f_Decode("wss://{}:{}/"_f << HostAddress << _pEnvironment->m_ListenPort))
 				co_return DMibErrorInstance("Failed to create the environment agent address for host '{}'"_f << HostAddress);
 
@@ -4359,13 +4658,15 @@ namespace NMib::NCloud::NAppManager
 		_pEnvironment->m_bStarting = true;
 		_pEnvironment->m_bStopping = false;
 
+		// Kept until the start has ended and its cleanup below has run, so a Colima restart doesn't count the environment as starting.
+		TCSharedPointer<COnScopeExitShared> pContainerSystemUse = fg_Construct();
+
 		bool bConnected = false;
 		CExceptionPointer pStartError; // Stays empty when the start ends without a result, as when the AppManager is destroyed.
 		auto Cleanup = g_OnScopeExit / [&, _pEnvironment]
 			{
 				_pEnvironment->m_bStarting = false;
 				_pEnvironment->m_bStartAbortRequested = false;
-				_pEnvironment->m_bStartEnsuredContainerSystem = false;
 				auto OnAgentConnected = fg_Move(_pEnvironment->m_OnAgentConnected);
 				for (auto &Promise : _pEnvironment->m_OnStartFinished)
 					OnAgentConnected.f_Insert(fg_Move(Promise));
@@ -4383,7 +4684,7 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		auto StartResult = co_await fp_RunEnvironmentStart(_pEnvironment).f_Wrap();
+		auto StartResult = co_await fp_RunEnvironmentStart(_pEnvironment, pContainerSystemUse).f_Wrap();
 		if (!StartResult)
 		{
 			pStartError = StartResult.f_GetException();
@@ -4420,8 +4721,9 @@ namespace NMib::NCloud::NAppManager
 		return DMibErrorInstance("The agent of environment '{}' disconnected during startup"_f << _pEnvironment->m_Name).f_ExceptionPointer();
 	}
 
-	// Runs the start that fp_StartEnvironmentInternal marked in progress, which resolves the starts that joined it with the result.
-	TCFuture<void> CAppManagerActor::fp_RunEnvironmentStart(TCSharedPointer<CEnvironment> _pEnvironment)
+	// Runs the start that fp_StartEnvironmentInternal marked in progress, which resolves the starts that joined it with the result. Sets
+	// *_pContainerSystemUse to the use of the container system that the environment starts in.
+	TCFuture<void> CAppManagerActor::fp_RunEnvironmentStart(TCSharedPointer<CEnvironment> _pEnvironment, TCSharedPointer<COnScopeExitShared> _pContainerSystemUse)
 	{
 		auto CheckDestroy = co_await f_CheckDestroyedOnResume();
 
@@ -4456,7 +4758,7 @@ namespace NMib::NCloud::NAppManager
 		CStr AgentWorkingDirectory;
 		CStr LaunchExecutable;
 		TCVector<CStr> LaunchParameters = {"--daemon-run-standalone", "--log-to-stderr"};
-		NWeb::NHTTP::CURL AgentAddress = mp_State.m_LocalAddress;
+		NWeb::NHTTP::CUrl AgentAddress = mp_State.m_LocalAddress;
 
 		// Keep the agent launch outside the cancellation scope so startup can save its subscription before checking for an abort, or destroy the
 		// launch actor if the call fails.
@@ -4512,7 +4814,7 @@ namespace NMib::NCloud::NAppManager
 						co_return Result.f_GetException();
 					}
 
-					_pEnvironment->m_bStartEnsuredContainerSystem = true;
+					*_pContainerSystemUse = fg_Move(*Result);
 				}
 
 				// Colima must mount the backing image inside its VM before the container bind-mounts it.
@@ -4618,7 +4920,8 @@ namespace NMib::NCloud::NAppManager
 				}
 
 				// An encryption close detects an overlapping start only after its mounts are recorded. Recheck storage after recording the
-				// mounts and launch without suspending again.
+				// mounts and launch without suspending again. The check reads the extra mounts of the settings: an administrator doesn't remove
+				// an extra mount and close its storage while the environment starts.
 				{
 					CStr Error;
 					CAppManagerInterface::EStatusSeverity Severity;

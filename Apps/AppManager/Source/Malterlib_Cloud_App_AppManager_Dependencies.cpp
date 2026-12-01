@@ -21,6 +21,19 @@ namespace NMib::NCloud::NAppManager
 		return Return;
 	}
 
+	// Whether the next launch of this application opens its encryption: a root application with encrypted storage that isn't closing and isn't
+	// prevented from launching.
+	bool CAppManagerActor::CApplication::f_LaunchOpensEncryption() const
+	{
+		return !f_IsChildApp()
+			&& !m_Settings.m_EncryptionStorage.f_IsEmpty()
+			&& !m_bClosingEncryption
+			&& !m_bPreventLaunch_User
+			&& !m_bPreventLaunch_Update
+			&& !m_bPreventLaunch_DelayAfterFailure
+		;
+	}
+
 	bool CAppManagerActor::CApplication::f_DependenciesSatisfied(CStr &o_State, CAppManagerInterface::EStatusSeverity &o_Severity, bool &o_bNeedsEncryption) const
 	{
 		if (m_bPreventLaunch_User)
@@ -58,16 +71,19 @@ namespace NMib::NCloud::NAppManager
 			// application that opens the storage of the environment can depend on such a package in it.
 			bool bLaunchStartsEnvironment = !m_Settings.m_Executable.f_IsEmpty() && !m_Settings.m_bSelfUpdateSource;
 
-			// The environment cannot start until its storage is available. Opening the encryption updates the dependencies.
+			// The environment cannot start until its storage and mounts are available. Opening an encryption updates the dependencies. A started
+			// environment already has its mounts: changed mounts apply at its next start, which checks them again. Its storage is checked also
+			// while it runs, so no launch begins while the encryption of its parent closes.
 			CStr StorageError;
 			CAppManagerInterface::EStatusSeverity StorageSeverity;
 
 			// The launch of a root application opens its encryption before it starts the environment, and nothing else opens it after a restart,
-			// so the launch must not wait for storage under that encryption. A closing encryption must finish closing first. Storage under the
-			// encryption of another root application waits for that application's launch, so two root applications that each launch in an
-			// environment stored under the other's encryption never launch; administrators don't configure such a cycle.
+			// so the launch must not wait for storage or mounts under that encryption. A closing encryption must finish closing first. Storage
+			// under the encryption of another root application waits for that application's launch, so two root applications that each launch
+			// in an environment stored under the other's encryption never launch; administrators don't configure such a cycle.
+			bool bLaunchOpensEncryption = f_LaunchOpensEncryption();
 			bool bLaunchOpensStorage = false;
-			if (pEnvironment && !f_IsChildApp() && !m_Settings.m_EncryptionStorage.f_IsEmpty() && !m_bClosingEncryption)
+			if (pEnvironment && bLaunchOpensEncryption)
 			{
 				auto pEnvironmentParent = m_pThis->fp_GetEnvironmentParentApplication(**pEnvironment);
 				CApplication const *pStorageApplication = pEnvironmentParent.f_Get();
@@ -77,7 +93,16 @@ namespace NMib::NCloud::NAppManager
 				bLaunchOpensStorage = pStorageApplication == this;
 			}
 
-			if (bLaunchStartsEnvironment && pEnvironment && !bLaunchOpensStorage && !m_pThis->fp_EnvironmentStorageReady(**pEnvironment, StorageError, StorageSeverity))
+			if
+			(
+				bLaunchStartsEnvironment
+				&& pEnvironment
+				&&
+				(
+					(!bLaunchOpensStorage && !m_pThis->fp_EnvironmentStorageReady(**pEnvironment, StorageError, StorageSeverity))
+					|| (!(*pEnvironment)->f_IsStarted() && !m_pThis->fp_EnvironmentMountsReady(**pEnvironment, StorageError, StorageSeverity, bLaunchOpensEncryption ? this : nullptr))
+				)
+			)
 			{
 				o_State = fg_Format("Waiting for the storage of environment '{}': {}", m_Settings.m_LaunchEnvironment, StorageError);
 				o_Severity = StorageSeverity;
@@ -185,7 +210,11 @@ namespace NMib::NCloud::NAppManager
 		// retries reports the result of the initial startup, so the application doesn't count as started meanwhile, also while the environment
 		// is torn down. An application that an administrator stopped or a failed update blocked doesn't launch when the environment recovers, so
 		// it doesn't wait for the retry, nor one whose environment was stopped with --environment-stop, as that stop prevents the retry.
+		// The same goes, with the same exceptions, for the settings restart of a batch that reserved the environment, also while the batch stops it:
+		// the application launches when the batch updates the dependencies after its starts, and the batch doesn't start an environment that was
+		// stopped with --environment-stop.
 		bool bWaitsForEnvironmentRetry = false;
+		bool bWaitsForSettingsRestart = false;
 		if
 		(
 			!Application.m_Settings.m_LaunchEnvironment.f_IsEmpty()
@@ -198,6 +227,18 @@ namespace NMib::NCloud::NAppManager
 			auto *pEnvironment = mp_Environments.f_FindEqual(Application.m_Settings.m_LaunchEnvironment);
 			if (pEnvironment && (*pEnvironment)->m_nAutoStartDelays && !(*pEnvironment)->f_IsStarted() && !(*pEnvironment)->m_bStarting && !(*pEnvironment)->m_bStoppedManually)
 				bWaitsForEnvironmentRetry = true;
+
+			if
+			(
+				pEnvironment
+				&& fp_EnvironmentWaitsForSettingsRestart(*pEnvironment)
+				&& ((*pEnvironment)->m_bStopping || !(*pEnvironment)->f_IsStarted())
+				&& !(*pEnvironment)->m_bStarting
+				&& !(*pEnvironment)->m_bStoppedManually
+			)
+			{
+				bWaitsForSettingsRestart = true;
+			}
 		}
 
 		if (!bDependenciesSatisfied)
@@ -206,7 +247,7 @@ namespace NMib::NCloud::NAppManager
 			{
 				// Don't recursively call update application dependencies
 				fp_SetAppLaunchStatus(_pApplication, Status, Severity);
-				return !bWaitsForEnvironmentRetry;
+				return !bWaitsForEnvironmentRetry && !bWaitsForSettingsRestart;
 			}
 
 			if (Application.m_Settings.m_bStopOnDependencyFailure)
@@ -239,10 +280,36 @@ namespace NMib::NCloud::NAppManager
 		// launches, like --application-start and --environment-start, start it at once, and the end of the delay updates the dependencies. The
 		// delay is checked as the launch begins: a launch already on its way when another start fails can still start the environment, since
 		// the delay bounds repeated failing starts, which one launch in flight doesn't repeat.
-		if (bWaitsForEnvironmentRetry)
+		if (!Application.m_Settings.m_LaunchEnvironment.f_IsEmpty() && !Application.m_Settings.m_Executable.f_IsEmpty() && !Application.m_Settings.m_bSelfUpdateSource)
 		{
-			fp_SetAppLaunchStatus(_pApplication, "Waiting to retry starting environment '{}'"_f << Application.m_Settings.m_LaunchEnvironment, CAppManagerInterface::EStatusSeverity_Error);
-			return false;
+			auto *pEnvironment = mp_Environments.f_FindEqual(Application.m_Settings.m_LaunchEnvironment);
+
+			// A settings batch that stopped the environment starts it once it stopped the others, since a start before applies the new settings of
+			// the shared VM while the batch still stops environments. The application launches when the batch updates the dependencies after
+			// its starts, so the initial startup waits for it, unless an administrator's stop or a failed update blocks its launch.
+			if (pEnvironment && fp_EnvironmentWaitsForSettingsRestart(*pEnvironment) && !(*pEnvironment)->f_IsStarted() && !(*pEnvironment)->m_bStarting)
+			{
+				fp_SetAppLaunchStatus
+					(
+						_pApplication
+						, "Waiting for the settings restart of environment '{}'"_f << Application.m_Settings.m_LaunchEnvironment
+						, CAppManagerInterface::EStatusSeverity_Warning
+					)
+				;
+				return Application.m_bPreventLaunch_User || Application.m_bPreventLaunch_Update;
+			}
+
+			if (bWaitsForEnvironmentRetry)
+			{
+				fp_SetAppLaunchStatus
+					(
+						_pApplication
+						, "Waiting to retry starting environment '{}'"_f << Application.m_Settings.m_LaunchEnvironment
+						, CAppManagerInterface::EStatusSeverity_Error
+					)
+				;
+				return false;
+			}
 		}
 
 		++mp_PendingAutoLaunches;

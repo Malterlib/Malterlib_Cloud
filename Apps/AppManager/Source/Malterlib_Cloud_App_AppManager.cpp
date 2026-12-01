@@ -980,8 +980,7 @@ namespace NMib::NCloud::NAppManager
 
 		// Start all autostart environments that were not stopped manually, including those with a parent application. A parent's closed
 		// encrypted storage defers its environment until fp_AutoStartEnvironments runs when the storage opens. An environment whose start by
-		// the dependency pass failed waits for its failed-start delay. Such an environment starts with the next launch of an application in it,
-		// as after its delay; one that no application uses then starts with --environment-start.
+		// the dependency pass failed waits for its failed-start delay, after which the dependency pass starts it again.
 		for (auto &pEnvironment : mp_Environments)
 		{
 			if (pEnvironment->m_Settings.m_bAutoStart && !pEnvironment->m_bStoppedManually && !pEnvironment->m_nAutoStartDelays)
@@ -1105,6 +1104,17 @@ namespace NMib::NCloud::NAppManager
 		// Package installs and image pulls end with their process trees, and later ones are refused.
 		for (auto &LaunchActor : mp_LaunchesEndedAtShutdown)
 			fg_TempCopy(LaunchActor)(&CProcessLaunchActor::f_TerminateProcessTree) > LogError.f_Warning("Failed to end a process launch at shutdown");
+
+		// Starts of the Colima VM stop waiting for it and for the image pulls that use it, which end above.
+		{
+			auto UnusedWaits = fg_Move(mp_OnColimaSystemUnused);
+			for (auto &Promise : UnusedWaits)
+				Promise.f_SetException(DMibErrorInstance("The AppManager is shutting down"));
+
+			auto ReadyWaits = fg_Move(mp_OnColimaSystemReady);
+			for (auto &Promise : ReadyWaits)
+				Promise.f_SetException(DMibErrorInstance("The AppManager is shutting down"));
+		}
 
 		// Before a host reboot, arm a timer to initiate force-stop of container and VM guests if shutdown is still in progress at expiry.
 		CActorSubscription GuestLimitTimer;
