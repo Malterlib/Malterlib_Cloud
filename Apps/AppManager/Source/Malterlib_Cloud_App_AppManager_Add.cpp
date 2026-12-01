@@ -512,6 +512,13 @@ namespace NMib::NCloud::NAppManager
 
 			auto *pVersionManagerApplication = mp_VersionManagerApplications.f_FindEqual(VersionManagerApplication);
 
+			// A concurrent add can make the platform known before its resubscription lists an application published only for that platform.
+			if (!pVersionManagerApplication && !_Version)
+			{
+				co_await fp_VersionManagerListPlatformVersions(VersionManagerApplication, Platform);
+				pVersionManagerApplication = mp_VersionManagerApplications.f_FindEqual(VersionManagerApplication);
+			}
+
 			if (pVersionManagerApplication || _Version)
 			{
 				if (bExplicitVersion)

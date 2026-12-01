@@ -252,7 +252,8 @@ namespace NMib::NCloud::NAppManager
 
 		// Record config paths only for applications on the host or in Local environments because the host monitor cannot read guest paths. Let
 		// agent and application registrations from container and VM guests succeed without recording the paths because registration includes
-		// them routinely.
+		// them routinely. A host application re-added over its retained trust database registers its config files before its registration
+		// associates its host, so they are monitored from its next connection.
 		auto pApplication = pThis->fp_ApplicationFromHostID(CallingHostInfo.f_GetRealHostID());
 		if (!pApplication)
 		{

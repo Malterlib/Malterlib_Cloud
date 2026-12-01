@@ -300,7 +300,6 @@ namespace NMib::NCloud::NAppManager
 			umint m_nUpdateAdmissionClosed = 0;          /// Keeps admission closed between waiting for agent updates and stopping the environment.
 			bool m_bStarting = false;
 			bool m_bStartAbortRequested = false;         /// A stop waits for startup to abort its retries and agent connection wait.
-			bool m_bStartEnsuredContainerSystem = false; /// A Colima restart waits for starts that have acquired the shared container system.
 			bool m_bStarted = false;
 			bool m_bStopping = false;
 			bool m_bForceStopped = false;                /// The guest reached the force-stop deadline during shutdown for a host reboot. Its agent interface is detached.
@@ -370,6 +369,7 @@ namespace NMib::NCloud::NAppManager
 			fp64 f_InProgressTime() const;
 			TCFuture<void> f_InProgressWait();
 			bool f_DependenciesSatisfied(CStr &o_State, CAppManagerInterface::EStatusSeverity &o_Severity, bool &o_bNeedsEncryption) const;
+			bool f_LaunchOpensEncryption() const;
 			bool f_IsLaunched() const;
 			bool f_InProgressWaitsOnlyForGuest() const;
 
@@ -1017,7 +1017,7 @@ namespace NMib::NCloud::NAppManager
 		CStr fp_CheckLocalEnvironmentApplicationAccount(CStr const &_Application, CApplicationSettings const &_NewSettings);
 		CStr fp_FindEnvironmentStoringDataInApplication(CStr const &_Application);
 		bool fp_EnvironmentStorageReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity);
-		bool fp_EnvironmentMountsReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity);
+		bool fp_EnvironmentMountsReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity, CApplication const *_pOpeningEncryption = nullptr);
 		CStr fp_CheckEnvironmentStagingStorage(CEnvironment const &_Environment);
 		void fp_AutoStartEnvironments();
 		bool fp_EnvironmentAcceptsApplications(CStr const &_Name);
@@ -1047,7 +1047,7 @@ namespace NMib::NCloud::NAppManager
 		;
 		TCFuture<CStr> fp_FetchVMAgentGuestLog(TCSharedPointer<CEnvironment> _pEnvironment, NVirtualization::CMacOSGuestProvisioning _Provisioning);
 		void fp_RestartEnvironmentsForAgentApplication(CStr const &_ApplicationName);
-		TCFuture<void> fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd = fp64::fs_Inf());
+		TCFuture<void> fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd = fp64::fs_Inf(), bool _bOnlyWhileStarted = false);
 		CStr fp_FindApplicationPreventingEnvironmentRestart(CEnvironment const &_Environment);
 		TCFuture<void> fp_RestartEnvironmentWhenIdle(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_SetEnvironmentSensorStatus(TCSharedPointer<CEnvironment> _pEnvironment, CStr _Status, CAppManagerInterface::EStatusSeverity _Severity);
@@ -1092,11 +1092,12 @@ namespace NMib::NCloud::NAppManager
 		CStr fp_GetColimaUser();
 		CStr fp_GetColimaGroup();
 		void fp_ApplyColimaLaunchEnvironment(CProcessLaunchParams &_LaunchParams);
-		TCFuture<void> fp_EnsureColimaSystem(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<COnScopeExitShared> fp_EnsureColimaSystem(TCSharedPointer<CEnvironment> _pEnvironment);
+		COnScopeExitShared fp_UseColimaSystem();
 		TCFuture<void> fp_ForgetColimaShares();
 		static void fsp_PrepareColimaEnvironmentDirectories(CColimaEnvironmentDirectories const &_Directories, CStr const &_User, CStr const &_Group);
 		TCFuture<void> fp_PrepareColimaDataDirectory(TCSharedPointer<CEnvironment> _pEnvironment);
-		TCFuture<void> fp_EnsureContainerSystem(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<COnScopeExitShared> fp_EnsureContainerSystem(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<CAppLaunchResult> fp_LaunchAppInEnvironment(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_AbortEnvironmentLaunch(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment);
 
@@ -1454,6 +1455,11 @@ namespace NMib::NCloud::NAppManager
 		uint32 mp_ColimaCPUCount = 0;        /// Zero selects the Colima default.
 		uint64 mp_ColimaMemoryMB = 0;        /// Zero selects the Colima default.
 		uint64 mp_ColimaDiskGB = 0;          /// Zero keeps the Colima profile's disk size.
+
+		bool mp_bColimaSystemRestarting = false; /// A start or restart of the Colima VM runs, after it waited for the uses to end. New uses wait for it.
+		bool mp_bColimaSystemStopped = false;    /// A start or restart stops or boots the Colima VM with no environment running in it.
+		umint mp_nColimaSystemUses = 0;          /// Operations that run commands in the Colima VM.
+		TCVector<TCPromise<void>> mp_OnColimaSystemUnused;
 
 		bool mp_bVMWindow = false; /// Host the VM in a window at startup if a graphical session is available.
 
