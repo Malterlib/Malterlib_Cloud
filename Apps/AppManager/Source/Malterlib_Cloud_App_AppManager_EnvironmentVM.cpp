@@ -877,7 +877,8 @@ namespace NMib::NCloud::NAppManager
 				ConnectJson["HostPort"] = int64(mcp_VMAgentHostPort);
 				ConnectJson["SocketPath"] = fp_GetEnvironmentAgentSocketPath(*_pEnvironment);
 
-				// The agent must set the name before its distributed identity reads it.
+				// The agent must set the name before its distributed identity reads it. Only an SSH bootstrap writes these settings, so after a host
+				// rename an agent that reconnects first keeps the old name until a later start bootstraps it.
 				{
 					CStr HostNameError;
 					ConnectJson["EnvironmentHostName"] = fp_GetEnvironmentHostName(*_pEnvironment, HostNameError);
