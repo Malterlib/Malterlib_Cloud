@@ -873,7 +873,18 @@ namespace NMib::NCloud::NAppManager
 						, fOnInfo = State.m_fOnInfo
 					]
 					{
-						return fsp_UpdateApplicationFilePermissions(OutputDirectory, pApplication, Settings, VersionInfo, Files, pUniqueUserGroup, fOnInfo, true);
+						return fsp_UpdateApplicationFilePermissions
+							(
+								OutputDirectory
+								, pApplication
+								, Settings
+								, VersionInfo
+								, Files
+								, pUniqueUserGroup
+								, fOnInfo
+								, EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup
+							)
+						;
 					}
 				)
 			;
