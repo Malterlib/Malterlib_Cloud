@@ -706,6 +706,143 @@ void CAppManager_General_Tests::f_DoTests()
 		}
 		co_return {};
 	};
+
+	DMibTestSuite("Versions Published Before The Installed Version") -> TCFuture<void>
+	{
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper("AppManagerVersionTimeTests", Options, gs_Timeout);
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		co_await AppManagerTestHelper.f_Setup(1);
+
+		auto &AppManagerInfo = *AppManagerTestHelper.m_pState->m_AppManagerInfos.f_FindAny();
+		auto &Interface = AppManagerInfo.m_Interface;
+
+		// Make the directory package newer by timestamp than every version the fixture publishes.
+		CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / "CopiedTimesPackage";
+		CStr Platform = AppManagerTestHelper.m_pState->m_PackageInfo.m_VersionID.m_Platform;
+
+		co_await
+			(
+				g_Dispatch / [PackageDirectory, Platform]() -> TCFuture<void>
+				{
+					co_await ECoroutineFlag_CaptureExceptions;
+
+					CEJsonSorted VersionInfo;
+					VersionInfo["Application"] = "CopiedTimes";
+					VersionInfo["Version"] = "master/1.0.0";
+					VersionInfo["Platform"] = Platform;
+
+					CFile::fs_CreateDirectory(PackageDirectory);
+					CFile::fs_WriteStringToFile(PackageDirectory / "CopiedTimesVersionInfo.json", VersionInfo.f_ToString());
+					co_return {};
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out creating package")
+		;
+
+		auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
+			(
+				AppManagerInfo.m_RootDirectory / "AppManager"
+				, {"--application-add", "--from-file", PackageDirectory, "--name", "CopiedTimes", "--auto-update=false", "--update-branches", "*"}
+				, AppManagerInfo.m_RootDirectory
+			)
+			.f_Timeout(gs_Timeout, "Timed out adding application")
+		;
+		DMibAssert(AddResult.m_ExitCode, ==, 0u);
+
+		auto fGetApplication = [&]() -> TCUnsafeFuture<CAppManagerInterface::CApplicationInfo>
+			{
+				auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(gs_Timeout, "Timed out enumerating applications");
+				auto pApplication = Installed.f_FindEqual("CopiedTimes");
+				if (!pApplication)
+					co_return DMibErrorInstance("Application 'CopiedTimes' is not installed");
+
+				co_return fg_Move(*pApplication);
+			}
+		;
+
+		NTime::CTime InstalledTime = (co_await fGetApplication()).m_VersionInfo.m_Time;
+		DMibAssertTrue(InstalledTime.f_IsValid());
+
+		auto fVersionID = [&](CStr const &_Branch, uint32 _Major, uint32 _Revision)
+			{
+				CVersionManager::CVersionIDAndPlatform VersionID;
+				VersionID.m_VersionID.m_Branch = _Branch;
+				VersionID.m_VersionID.m_Major = _Major;
+				VersionID.m_VersionID.m_Revision = _Revision;
+				VersionID.m_Platform = Platform;
+				return VersionID;
+			}
+		;
+
+		auto fWantVersionAfterPublishing = [&](CVersionManager::CVersionIDAndPlatform _VersionID, fp64 _SecondsBeforeInstalled) -> TCUnsafeFuture<CAppManagerInterface::CVersionIDAndPlatform>
+			{
+				CVersionManager::CVersionInformation VersionInfo;
+				VersionInfo.m_Time = InstalledTime - NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(_SecondsBeforeInstalled);
+				VersionInfo.m_Configuration = "Release";
+
+				auto &State = *AppManagerTestHelper.m_pState;
+				co_await State.m_VersionManagerHelper.f_Upload(State.m_VersionManager, "CopiedTimes", _VersionID, VersionInfo, State.m_TestAppArchive)
+					.f_Timeout(gs_Timeout, "Timed out uploading version")
+				;
+
+				NTime::CStopwatch Stopwatch{true};
+				while (true)
+				{
+					auto Application = co_await fGetApplication();
+					if (Application.m_NewestUnconditionalVersion == _VersionID)
+						co_return fg_Move(Application.m_WantVersion);
+
+					if (Stopwatch.f_GetTime() > gs_Timeout)
+						co_return DMibErrorInstance("Timed out waiting for the AppManager to see version '{}'"_f << _VersionID);
+
+					co_await fg_Timeout(0.05);
+				}
+			}
+		;
+
+		{
+			DMibTestPath("Same ID Published Earlier");
+			auto WantVersion = co_await fWantVersionAfterPublishing(fVersionID("master", 1, 0), 60.0);
+			DMibExpectFalse(WantVersion.f_IsValid());
+		}
+
+		{
+			DMibTestPath("Other Branch Published Earlier");
+			auto WantVersion = co_await fWantVersionAfterPublishing(fVersionID("release", 2, 0), 45.0);
+			DMibExpectFalse(WantVersion.f_IsValid());
+		}
+
+		{
+			DMibTestPath("Higher ID Published Earlier");
+			auto HigherVersionID = fVersionID("master", 1, 1);
+			auto WantVersion = co_await fWantVersionAfterPublishing(HigherVersionID, 30.0);
+			DMibExpect(WantVersion, ==, HigherVersionID);
+		}
+
+		auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+			(
+				AppManagerInfo.m_RootDirectory / "AppManager"
+				, {"--application-remove", "CopiedTimes"}
+				, AppManagerInfo.m_RootDirectory
+			)
+			.f_Timeout(gs_Timeout, "Timed out removing application")
+		;
+		DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
+
+		co_return {};
+	};
 }
 
 DMibTestRegister(CAppManager_General_Tests, Malterlib::Cloud);
