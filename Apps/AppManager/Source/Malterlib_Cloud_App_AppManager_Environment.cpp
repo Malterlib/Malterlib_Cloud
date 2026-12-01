@@ -141,7 +141,7 @@ namespace NMib::NCloud
 	}
 
 	// Returns encoded AutoUpdate settings or an empty string for monitoring only. Local agents share the host OS, and read-only containers
-	// cannot install packages.
+	// cannot install packages. The guest reads the reboot schedule in its own time zone.
 	NStr::CStr fg_AppManager_EnvironmentAgentAutoUpdateConfig(CAppManagerInterface::EEnvironmentType _Type, bool _bReadOnly, NEncoding::CEJsonSortedYaml const &_HostConfig)
 	{
 		using namespace NMib::NEncoding;
@@ -383,6 +383,16 @@ namespace NMib::NCloud::NAppManager
 			return true;
 
 		return m_AgentConfigurationDeferral.f_Defers(CAppManagerGuestDeferral::fs_Now());
+	}
+
+	// A stop that closed update admission waits for an update in progress, in a container or VM until _GuestDeferralsEnd, a deadline from
+	// CAppManagerGuestDeferral::fs_Now that the stop sets: the deferral of an update that continues an earlier one can end as the update starts.
+	bool CAppManagerActor::CEnvironment::f_AgentUpdateDefersStop(fp64 _GuestDeferralsEnd) const
+	{
+		if (m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Local)
+			return f_AgentUpdateDefers();
+
+		return !m_AgentUpdateInProgress.f_IsEmpty() && CAppManagerGuestDeferral::fs_Now() < _GuestDeferralsEnd;
 	}
 
 	// Once a stop finishes waiting for file applies, refuse new ones because the stop would interrupt them.
@@ -1888,13 +1898,16 @@ namespace NMib::NCloud::NAppManager
 		// broken.
 		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment operations" % Auditor);
 
-		// Close update admission after the idle wait and before the next suspension so the stop cannot interrupt a newly admitted update.
+		// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine through the
+		// actor queue, where an update can be admitted first, so wait again with admission closed.
 		++pEnvironment->m_nUpdateAdmissionClosed;
 		auto ReopenUpdateAdmission = g_OnScopeExit / [pEnvironment]
 			{
 				--pEnvironment->m_nUpdateAdmissionClosed;
 			}
 		;
+
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment operations" % Auditor);
 
 		bool bContainer = pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container;
 
@@ -2310,6 +2323,18 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+
+		// Close update admission so the replacement cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine
+		// through the actor queue, where an update can be admitted first, so wait again with admission closed. Admission reopens before the
+		// restart.
+		++pEnvironment->m_nUpdateAdmissionClosed;
+		auto ReopenUpdateAdmission = g_OnScopeExit / [pEnvironment]
+			{
+				--pEnvironment->m_nUpdateAdmissionClosed;
+			}
+		;
+
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
@@ -2361,6 +2386,9 @@ namespace NMib::NCloud::NAppManager
 			co_await (fp_UpdateEnvironmentJson(pEnvironment) % "Failed to save environment state" % Auditor);
 		}
 
+		ReopenUpdateAdmission.f_Clear();
+		--pEnvironment->m_nUpdateAdmissionClosed;
+
 		if (bWasStarted && !pEnvironment->m_bStoppedManually)
 			co_await (fp_EnsureEnvironmentStarted(pEnvironment) % "Failed to start environment" % Auditor);
 
@@ -2401,16 +2429,19 @@ namespace NMib::NCloud::NAppManager
 		auto pEnvironment = *pFindEnvironment;
 
 		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
-		if (pEnvironment->m_bDeleted)
-			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
-		// Close update admission after the idle wait and before the next suspension so the stop cannot interrupt a newly admitted update.
+		// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine through the
+		// actor queue, where an update can be admitted first, so wait again with admission closed.
 		++pEnvironment->m_nUpdateAdmissionClosed;
 		auto ReopenUpdateAdmission = g_OnScopeExit / [pEnvironment]
 			{
 				--pEnvironment->m_nUpdateAdmissionClosed;
 			}
 		;
+
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+		if (pEnvironment->m_bDeleted)
+			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
 		// Only an in-guest shutdown request can reach the VM hosted by a window client here.
 		if (pEnvironment->m_bWindowOpen && !pEnvironment->m_AgentInterface)
@@ -2472,7 +2503,8 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		{
-			// Close update admission after the idle wait and before the next suspension so the stop cannot interrupt a newly admitted update.
+			// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine through
+			// the actor queue, where an update can be admitted first, so wait again with admission closed.
 			++pEnvironment->m_nUpdateAdmissionClosed;
 			auto ReopenUpdateAdmission = g_OnScopeExit / [pEnvironment]
 				{
@@ -2480,7 +2512,17 @@ namespace NMib::NCloud::NAppManager
 				}
 			;
 
+			co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+			if (pEnvironment->m_bDeleted)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
+
 			co_await (fp_SetEnvironmentStoppedManually(pEnvironment, false) % "Failed to save environment state" % Auditor);
+
+			// The VM window client owns the machine, so a window session that opened while the restart waited refuses it. Restarting here would
+			// only shut the VM down.
+			if (pEnvironment->m_bWindowOpen)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' is open in a window. Close the window to restart it.", _Name));
+
 			co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
 		}
 
@@ -2596,11 +2638,19 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		// A manual restart takes over the pending restart. A manual stop, window session or removal cancels it.
+		// A manual restart takes over the pending restart. A manual stop, window session, removal or AppManager shutdown cancels it, since the
+		// shutdown waits for guest work and stops the environment itself. The request handler checks that the guest may request restarts, and a
+		// settings change while the restart waits doesn't cancel it.
 		umint nStops = _pEnvironment->m_nStops;
 		auto fSuperseded = [&]
 			{
-				return _pEnvironment->m_bDeleted || _pEnvironment->m_bStopping || _pEnvironment->m_bStoppedManually || _pEnvironment->m_bWindowOpen || _pEnvironment->m_nStops != nStops;
+				return _pEnvironment->m_bDeleted
+					|| _pEnvironment->m_bStopping
+					|| _pEnvironment->m_bStoppedManually
+					|| _pEnvironment->m_bWindowOpen
+					|| _pEnvironment->m_nStops != nStops
+					|| mp_bStoppingApp
+				;
 			}
 		;
 
@@ -3669,14 +3719,31 @@ namespace NMib::NCloud::NAppManager
 
 		if (fLastRemovalInStoppedEnvironment())
 		{
-			// The agent may still be installing packages from its startup configuration.
+			auto CheckDestroy = co_await f_CheckDestroyedOnResume();
+
+			// The agent may still be installing packages from its startup configuration. Its installations need update admission, so close
+			// admission only after the configuration.
 			co_await fp_WaitForPendingAgentConfigurations(pEnvironment).f_Wrap()
 				> fg_LogError("Malterlib/Cloud/AppManager", "The environment agent configuration failed before the stop after removing the application storage")
 			;
 
-			// Check whether this is still the last removal because another can start while configuration is suspended.
+			// The agent of the started environment receives the automatic patch settings. Refuse new OS updates and let an admitted one finish
+			// within the guest deferral limit from here, because the stop would interrupt it.
+			fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+			++pEnvironment->m_nUpdateAdmissionClosed;
+			auto ReopenUpdateAdmission = g_OnScopeExit / [pEnvironment]
+				{
+					--pEnvironment->m_nUpdateAdmissionClosed;
+				}
+			;
+
+			while (fLastRemovalInStoppedEnvironment() && pEnvironment->f_AgentUpdateDefersStop(GuestDeferralsEnd))
+				co_await fg_Timeout(1.0);
+
+			// Check whether this is still the last removal because another can start while configuration or an update is suspended.
 			if (fLastRemovalInStoppedEnvironment())
 			{
+				// The data is deleted either way. A runtime that fails to stop the container or VM is a host problem, so the removal only logs it.
 				co_await fp_StopEnvironmentInternal(pEnvironment).f_Wrap()
 					> fg_LogError("Malterlib/Cloud/AppManager", "Failed to stop the environment after removing the application storage")
 				;
@@ -3977,7 +4044,30 @@ namespace NMib::NCloud::NAppManager
 
 			auto StopResult = co_await fp_WaitForEnvironmentIdle(pEnvironment).f_Wrap();
 			if (StopResult)
-				StopResult = co_await fp_StopEnvironmentInternal(pEnvironment).f_Wrap();
+			{
+				// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine
+				// through the actor queue, where an update can be admitted first, so wait again with admission closed. Admission reopens before
+				// the restart.
+				++pEnvironment->m_nUpdateAdmissionClosed;
+				auto ReopenUpdateAdmission = g_OnScopeExit / [pEnvironment]
+					{
+						--pEnvironment->m_nUpdateAdmissionClosed;
+					}
+				;
+
+				StopResult = co_await fp_WaitForEnvironmentIdle(pEnvironment).f_Wrap();
+
+				// The VM of a window session that opened during the waits stays with its client, which starts the environment again when it
+				// closes.
+				if (StopResult && pEnvironment->m_bWindowOpen)
+				{
+					bConnected = co_await fp_CommandLineProgress(_pCommandLine, bConnected, "Skipped environment '{}', which is open in a window\n"_f << pEnvironment->m_Name, false);
+					continue;
+				}
+
+				if (StopResult)
+					StopResult = co_await fp_StopEnvironmentInternal(pEnvironment).f_Wrap();
+			}
 
 			if (!StopResult)
 			{
@@ -4829,7 +4919,10 @@ namespace NMib::NCloud::NAppManager
 		// The agent installs the OS dependencies of its own application inside
 		// the environment. Reading installed version info makes them available even if
 		// metadata settings were disabled when the distribution was added. These packages provide the patching tools, so omit the agent's
-		// dependencies for read-only containers, which cannot install patches.
+		// dependencies for read-only containers, which cannot install patches. After the agent application changes, the running agent installs
+		// the dependencies of its replacement, which it needs at the restart. A Local agent installs them on the host without the host access
+		// permission, as a host application installs its own: they come from the trusted package of an installed application, which configuring the
+		// environment needs access to.
 		auto pAgentApplication = fp_FindEnvironmentAgentApplication(_Environment);
 		if (pAgentApplication && !(_Environment.m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container && _Environment.m_Settings.m_bContainerReadOnly))
 		{

@@ -1851,6 +1851,17 @@ namespace NMib::NCloud::NAppManager
 			co_await _pCommandLine->f_StdOut("Stopping environment '{}'\n"_f << Name);
 
 			co_await fp_WaitForEnvironmentIdle(pEnvironment);
+
+			// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine through
+			// the actor queue, where an update can be admitted first, so wait again with admission closed. The window session admits updates.
+			++pEnvironment->m_nUpdateAdmissionClosed;
+			auto ReopenUpdateAdmission = g_OnScopeExit / [pEnvironment]
+				{
+					--pEnvironment->m_nUpdateAdmissionClosed;
+				}
+			;
+
+			co_await fp_WaitForEnvironmentIdle(pEnvironment);
 			auto StopResult = co_await fp_StopEnvironmentInternal(pEnvironment).f_Wrap();
 			if (!StopResult)
 				co_return _pCommandLine->f_AddAsyncResult(StopResult);

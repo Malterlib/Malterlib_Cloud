@@ -45,7 +45,10 @@ namespace NMib::NCloud
 		co_await fg_RunApt("apt-get", {"-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "dist-upgrade", "--yes"});
 
 		// needrestart looks for stale libraries in services and login sessions. A container without an init system runs processes outside those
-		// groups. The upgrade has replaced libraries even if cleanup fails.
+		// groups. The upgrade has replaced libraries even if cleanup fails. A failed upgrade sets nothing: a failed download replaces nothing, and
+		// packages are trusted to install once dpkg has started replacing files.
+		// A successful upgrade counts as installing patches: an OS dependency installation that upgrades every pending package between the
+		// patch check and this upgrade isn't a normal path.
 		if (m_Config.m_bKernelManagedExternally)
 			m_bPatchesInstalledWithExternalKernel = true;
 

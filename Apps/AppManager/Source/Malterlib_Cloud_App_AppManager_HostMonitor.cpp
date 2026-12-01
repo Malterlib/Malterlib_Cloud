@@ -117,7 +117,8 @@ namespace NMib::NCloud::NAppManager
 			Config.m_bKernelManagedExternally = mp_bEnvironmentContainer;
 
 			// Treat missing apt-check as unknown in containers and guests configured to install patches automatically. The agent's Ubuntu
-			// dependencies supply it. Local agents receive no automatic patch settings.
+			// dependencies supply it. Local agents receive no automatic patch settings. A monitor-only guest without apt-check reports its
+			// patches like a host without it.
 			Config.m_bPatchCheckRequired
 				= mp_bEnvironmentContainer
 				|| fg_IsSet(Config.m_AutomaticUpdateFlags, CHostMonitor::EAutomaticUpdatesFlag::mc_NormalUpdates)
@@ -131,7 +132,8 @@ namespace NMib::NCloud::NAppManager
 			;
 
 			// Containers lack a timer to refresh package indexes. The patch check needs fresh indexes even in monitor-only mode. Report pending
-			// patches as unknown when the required check is unavailable or the index refresh fails.
+			// patches as unknown when the required check is unavailable or the index refresh fails. A read-only container can't refresh its
+			// indexes and is patched by replacing its image, so its pending patches are unknown.
 			Config.m_bRefreshPackageIndexes = mp_bEnvironmentContainer;
 		}
 
@@ -247,7 +249,8 @@ namespace NMib::NCloud::NAppManager
 			mp_EnvironmentDataRootMonitorSubscription = {};
 			mp_MainConfigFileMonitorSubscription = {};
 
-			// The old restart timer reflects settings that no longer apply.
+			// The old restart timer reflects settings that no longer apply. A container restart that only the old monitor still needs is dropped:
+			// configuration changes are rare, and the next upgrade that changes files requests it again.
 			if (mp_RebootScheduleTimerSubscrption)
 			{
 				co_await fg_Exchange(mp_RebootScheduleTimerSubscrption, nullptr)->f_Destroy().f_Wrap()

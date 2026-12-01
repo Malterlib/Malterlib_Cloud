@@ -1140,6 +1140,12 @@ namespace NMib::NCloud::NAppManager
 			co_await fg_Timeout(1.0);
 		}
 
+		// Only application updates and installs can need a guest installation during shutdown, so close update admission once they are done.
+		// The wait for agent work below then covers only updates admitted before the close, and the environment stops cannot interrupt a newly
+		// admitted update.
+		for (auto &pEnvironment : mp_Environments)
+			++pEnvironment->m_nUpdateAdmissionClosed;
+
 		// Stopping an environment interrupts scripts, including error scripts that outlive their update, and can leave an interrupted package
 		// installation broken. Closing a parent's encrypted storage also stops its environments. During shutdown, reject new updates. This wait
 		// uses individual deferrals for container and VM package updates and its own deadline for scripts in every environment, including Local

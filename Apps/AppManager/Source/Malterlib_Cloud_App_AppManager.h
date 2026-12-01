@@ -235,6 +235,7 @@ namespace NMib::NCloud::NAppManager
 			bool f_IsStarted() const;
 			bool f_AgentUpdateDefers() const;
 			bool f_AgentConfigurationDefers() const;
+			bool f_AgentUpdateDefersStop(fp64 _GuestDeferralsEnd) const;
 			bool f_RefusesFileApplies() const;
 			void f_SetAgentUpdateInProgress(CStr &&_Description);
 
@@ -297,7 +298,7 @@ namespace NMib::NCloud::NAppManager
 			CStr m_AgentConfigurationError;              /// A launch retries the most recent failed configuration.
 			CStr m_AgentUpdateInProgress;                /// OS update or dependency install report. The host clears it when the agent reports completion, disconnects or stops.
 			CAppManagerGuestDeferral m_AgentUpdateDeferral;
-			umint m_nUpdateAdmissionClosed = 0;          /// Keeps admission closed between waiting for agent updates and stopping the environment.
+			umint m_nUpdateAdmissionClosed = 0;          /// Keeps admission of new agent updates closed until the environment stops.
 			bool m_bStarting = false;
 			bool m_bStartAbortRequested = false;         /// A stop waits for startup to abort its retries and agent connection wait.
 			bool m_bStarted = false;
@@ -1494,6 +1495,7 @@ namespace NMib::NCloud::NAppManager
 		CStr mp_EnvironmentHostID;                                          /// The deployment settings supply the launching AppManager's host ID.
 		CStr mp_EnvironmentDataRoot;                                        /// The deployment settings supply the root of environment-managed application storage.
 		bool mp_bEnvironmentPatching = false;                               /// The agent reports an in-progress patch installation again when the host reconnects.
+		umint mp_AgentConfigurationSequence = 0;                            /// Counts the configurations the agent received from its host.
 		umint mp_nEnvironmentOSDependencyInstalls = 0;                      /// The agent reports dependency installations like OS updates to prevent reboots during them.
 		bool mp_bEnvironmentDataRootReady = false;
 		bool mp_bEnvironmentDataRootPreparing = false;
