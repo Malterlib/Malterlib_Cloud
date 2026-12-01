@@ -208,6 +208,121 @@ namespace NMib::NCloud::NAppManager
 		auto InstalledVersion = Application.m_LastInstalledVersion;
 		auto InstalledVersionInfo = Application.m_LastInstalledVersionInfo;
 
+		auto fOtherUpdateRunning = [&]
+			{
+				for (auto &pUpdateWeak : mp_RunningUpdates)
+				{
+					auto pUpdate = pUpdateWeak.f_Lock();
+					if (pUpdate && pUpdate.f_Get() != _pState.f_Get() && pUpdate->m_pApplication.f_Get() == _pState->m_pApplication.f_Get())
+						return true;
+				}
+
+				return false;
+			}
+		;
+
+		// An update that recorded its attempt while startup finishes a self-update records its own result. The self-update still finished while
+		// its build is installed, so record that without touching the stage of the other attempt. Returns false for other stages and when the
+		// installed files changed. A reinstall of the same build counts as the same files, and a failure of that reinstall still prevents launches.
+		auto fRecordSupersededSelfUpdateFinished = [&]() -> bool
+			{
+				if
+				(
+					_Stage != EUpdateStage::EUpdateStage_Finished
+					|| InstalledVersion != _pState->m_VersionID
+					|| InstalledVersionInfo.m_Time != _pState->m_VersionTime
+					|| Application.m_LastInstalledVersion != InstalledVersion
+					|| Application.m_LastInstalledVersionInfo != InstalledVersionInfo
+				)
+				{
+					return false;
+				}
+
+				Application.m_LastInstalledVersionFinished = InstalledVersion;
+				Application.m_LastInstalledVersionInfoFinished = InstalledVersionInfo;
+				Application.m_LastMigratedVersion = InstalledVersion;
+				Application.m_LastMigratedVersionInfo = InstalledVersionInfo;
+
+				// The coordinating AppManagers get the finished version too, while the update stages stay those of the other attempt.
+				fp_SendAppChange_AddedOrChanged(*_pState->m_pApplication);
+				fp_OnAppUpdateInfoChange(_pState->m_pApplication);
+				return true;
+			}
+		;
+
+		// The removal of an application during startup ends what this process knows of it, also of the self-update that startup finishes.
+		auto fApplicationRemoved = [&]
+			{
+				if (!_pState->m_bPendingSelfUpdate || !Application.m_bDeleted)
+					return false;
+
+				DMibLogWithCategory
+					(
+						Malterlib/Cloud/AppManager
+						, Info
+						, "Not recording the result of self-update version {} of application '{}', since the application was removed"
+						, _pState->m_VersionID
+						, Application.m_Name
+					)
+				;
+
+				return true;
+			}
+		;
+
+		if (fApplicationRemoved())
+			co_return {};
+
+		// The other attempt sent notifications with its own update ID before it recorded its attempt. CloudManager keeps the update state of the
+		// last update ID of an application, so a notification of the superseded self-update here would replace the state of the other attempt.
+		// An attempt that starts during startup and hasn't recorded its attempt yet when the self-update's result arrives only shows in
+		// CloudManager behind that result: updates of the self-update source during its startup aren't a normal path.
+		if (_pState->m_bPendingSelfUpdate && _pState->m_bSuperseded)
+		{
+			if (fRecordSupersededSelfUpdateFinished())
+			{
+				co_await fp_UpdateApplicationJson(_pState->m_pApplication);
+				co_return {};
+			}
+
+			DMibLogWithCategory
+				(
+					Malterlib/Cloud/AppManager
+					, Info
+					, "Not recording the result of self-update version {} of application '{}', since another update recorded its attempt"
+					, _pState->m_VersionID
+					, Application.m_Name
+				)
+			;
+
+			co_return {};
+		}
+
+		// Another update can replace the files of a pending self-update while startup is still delayed.
+		if
+		(
+			_Stage == EUpdateStage::EUpdateStage_Finished
+			&& _pState->m_bPendingSelfUpdate
+			&& (InstalledVersion != _pState->m_VersionID || InstalledVersionInfo.m_Time != _pState->m_VersionTime)
+		)
+		{
+			DMibLogWithCategory
+				(
+					Malterlib/Cloud/AppManager
+					, Info
+					, "Not recording self-update version {} of application '{}' as finished, since another update replaced it"
+					, _pState->m_VersionID
+					, Application.m_Name
+				)
+			;
+
+			co_return {};
+		}
+
+		// Another update that runs without having recorded an attempt, such as a dry run, owns the update stages of the application. It can end
+		// without a result, and startup already removed the pending record, so the result of the self-update is still recorded.
+		bool bOtherUpdateRunning = _pState->m_bPendingSelfUpdate && fOtherUpdateRunning();
+
 		CAppManagerInterface::CUpdateNotification Notification;
 		Notification.m_Application = Application.m_Name;
 		Notification.m_Message = _Message;
@@ -219,6 +334,7 @@ namespace NMib::NCloud::NAppManager
 		Notification.m_UpdateID = _pState->m_UniqueUpdateID;
 		Notification.m_bCoordinateWait = true;
 
+		if (!bOtherUpdateRunning)
 		{
 			auto &Application = *_pState->m_pApplication;
 
@@ -289,10 +405,32 @@ namespace NMib::NCloud::NAppManager
 
 		bool bUpdatedAppInfo = false;
 
+		// The notification carries the update ID of this attempt, so subscribers get it also while another update owns the update stages. Storing
+		// the notification fails only with a broken state database, and then the result isn't recorded, as on master.
 		Notification.m_bCoordinateWait = false;
 		co_await fp_SendUpdateNotifications(Notification);
+		bOtherUpdateRunning = _pState->m_bPendingSelfUpdate && fOtherUpdateRunning();
 
-		if (_Stage == EUpdateStage::EUpdateStage_Finished && (Application.m_LastInstalledVersion != InstalledVersion || Application.m_LastInstalledVersionInfo != InstalledVersionInfo))
+		if (fApplicationRemoved())
+			co_return {};
+
+		// An update can also record its attempt while the subscribers are notified.
+		if (_pState->m_bPendingSelfUpdate && _pState->m_bSuperseded && fRecordSupersededSelfUpdateFinished())
+		{
+			co_await fp_UpdateApplicationJson(_pState->m_pApplication);
+			co_return {};
+		}
+
+		if
+		(
+			_Stage == EUpdateStage::EUpdateStage_Finished
+			&&
+			(
+				Application.m_LastInstalledVersion != InstalledVersion
+				|| Application.m_LastInstalledVersionInfo != InstalledVersionInfo
+				|| (_pState->m_bPendingSelfUpdate && _pState->m_bSuperseded)
+			)
+		)
 		{
 			DMibLogWithCategory
 				(
@@ -307,7 +445,33 @@ namespace NMib::NCloud::NAppManager
 			co_return {};
 		}
 
-		if (_Stage != Application.m_UpdateStage)
+		// An update that recorded its attempt while startup finishes a self-update records its own attempt, stage and failure.
+		if (_Stage == EUpdateStage::EUpdateStage_Failed && _pState->m_bPendingSelfUpdate)
+		{
+			bool bOtherAttempt
+				= Application.m_LastTriedInstalledVersion != _pState->m_VersionID
+				|| Application.m_LastTriedInstalledVersionInfo.m_Time != _pState->m_VersionTime
+				|| Application.m_LastTriedInstalledVersionInfo.m_RetrySequence != _pState->m_VersionRetrySequence
+				|| _pState->m_bSuperseded
+			;
+
+			if (bOtherAttempt)
+			{
+				DMibLogWithCategory
+					(
+						Malterlib/Cloud/AppManager
+						, Info
+						, "Not recording the failure of self-update version {} of application '{}', since another update recorded its attempt"
+						, _pState->m_VersionID
+						, Application.m_Name
+					)
+				;
+
+				co_return {};
+			}
+		}
+
+		if (bOtherUpdateRunning || _Stage != Application.m_UpdateStage)
 		{
 			if (_Stage == EUpdateStage::EUpdateStage_Finished)
 			{
@@ -322,27 +486,51 @@ namespace NMib::NCloud::NAppManager
 			else if (_Stage == EUpdateStage::EUpdateStage_Failed)
 			{
 				bUpdatedAppInfo = true;
+				// Subscribers get the error in the Failed notification. Application info shows the failure from here on, after they returned.
 				_pState->m_bFailureRecorded = true;
-				if (Application.m_LastFailedInstalledVersionFailureStage != Application.m_UpdateStage)
-					Application.m_LastFailedInstalledVersionFailureStage = Application.m_UpdateStage;
-				if (Application.m_UpdateStage > EUpdateStage::EUpdateStage_DownloadVersion)
+
+				// A self-update that startup finishes failed launching the new version, but m_UpdateStage starts at None in this process. As on
+				// master, the startup of every application decides the result, since the new build can be what makes a launch fail.
+				//
+				// An update from a package that fails before it reads the version of the package hasn't tried a version, so the result of the
+				// last attempt stays, also a failure that holds automatic updates of that version.
+				if (_pState->m_VersionID.f_IsValid())
 				{
-					Application.m_LastFailedInstalledVersion = _pState->m_VersionID;
-					Application.m_LastFailedInstalledVersionTime = _pState->m_VersionTime;
-					Application.m_LastFailedInstalledVersionRetrySequence = _pState->m_VersionRetrySequence;
+					EUpdateStage FailureStage = _pState->m_bPendingSelfUpdate ? EUpdateStage::EUpdateStage_StartNewApp : Application.m_UpdateStage;
+					if (Application.m_LastFailedInstalledVersionFailureStage != FailureStage)
+						Application.m_LastFailedInstalledVersionFailureStage = FailureStage;
+					if (FailureStage > EUpdateStage::EUpdateStage_DownloadVersion)
+					{
+						Application.m_LastFailedInstalledVersion = _pState->m_VersionID;
+						Application.m_LastFailedInstalledVersionTime = _pState->m_VersionTime;
+						Application.m_LastFailedInstalledVersionRetrySequence = _pState->m_VersionRetrySequence;
+					}
+					if (!_pState->m_bSetLastTried)
+					{
+						Application.m_LastTriedInstalledVersion = _pState->m_VersionID;
+						Application.m_LastTriedInstalledVersionInfo.m_Time = _pState->m_VersionTime;
+						Application.m_LastTriedInstalledVersionInfo.m_RetrySequence = _pState->m_VersionRetrySequence;
+
+						// As when an update records its attempt before it fails, the result of a self-update that startup finishes must not replace
+						// the result of this attempt.
+						auto pPending = mp_pPendingSelfUpdate.f_Lock();
+						if (pPending && pPending.f_Get() != _pState.f_Get() && pPending->m_pApplication.f_Get() == _pState->m_pApplication.f_Get())
+							pPending->m_bSuperseded = true;
+					}
+					Application.m_LastTriedInstalledVersionError = _Message;
 				}
-				if (!_pState->m_bSetLastTried)
-				{
-					Application.m_LastTriedInstalledVersion = _pState->m_VersionID;
-					Application.m_LastTriedInstalledVersionInfo.m_Time = _pState->m_VersionTime;
-					Application.m_LastTriedInstalledVersionInfo.m_RetrySequence = _pState->m_VersionRetrySequence;
-				}
-				Application.m_LastTriedInstalledVersionError = _Message;
 
 				fp_SendAppChange_AddedOrChanged(*_pState->m_pApplication);
 			}
-			Application.m_UpdateStage = _Stage;
-			fp_OnAppUpdateInfoChange(_pState->m_pApplication);
+
+			// A self-update that startup finishes while another update of the application runs, like a dry run, leaves the stage to that update
+			// and tells coordinating AppManagers its result with that update's next stage. Coordinated updates aren't used in production, and a
+			// dry run during the startup of a self-update isn't a normal path.
+			if (!bOtherUpdateRunning)
+			{
+				Application.m_UpdateStage = _Stage;
+				fp_OnAppUpdateInfoChange(_pState->m_pApplication);
+			}
 		}
 
 		if (bUpdatedAppInfo)

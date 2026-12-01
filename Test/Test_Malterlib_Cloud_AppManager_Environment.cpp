@@ -924,10 +924,16 @@ void CAppManager_Environment_Tests::f_DoTests()
 			CStr ErrorScriptPath = TestDirectory / "OnError.sh";
 			CStr ErrorScriptStartedPath = TestDirectory / "OnError.Started";
 			CStr ErrorScriptReleasePath = TestDirectory / "OnError.Release";
+			CStr ErrorScriptReleasedPath = TestDirectory / "OnError.Released";
+
+			// The change notifications of the AppManager and the start of the error script change the state that the test waits for
+			TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+			co_await AppManagerTestHelper.f_SignalFileChanges(pChanges, "OnError.Started");
 
 			co_await
 				(
-					g_Dispatch / [TestDirectory, ScriptPath, PreviousVersionsPath, ErrorScriptPath, ErrorScriptStartedPath, ErrorScriptReleasePath]() -> TCFuture<void>
+					g_Dispatch / [TestDirectory, ScriptPath, PreviousVersionsPath, ErrorScriptPath, ErrorScriptStartedPath, ErrorScriptReleasePath, ErrorScriptReleasedPath]
+					() -> TCFuture<void>
 					{
 						co_await ECoroutineFlag_CaptureExceptions;
 
@@ -958,20 +964,22 @@ void CAppManager_Environment_Tests::f_DoTests()
 							)
 						;
 
-						// Hold the error script until the test observes the failure.
+						// Hold the error script until the test observes the failure. The script waits for the test to write a line to a FIFO that it
+						// keeps open for reading and writing, so the test can write to it once the script started.
 						CFile::fs_WriteStringToFile
 							(
 								ErrorScriptPath
 								, "#!/bin/bash\n"
-								"touch '{}'\n"
-								"for i in $(seq 1 6000); do\n"
-								"	if [ -f '{}' ]; then\n"
-								"		exit 0\n"
-								"	fi\n"
-								"	sleep 0.1\n"
-								"done\n"_f
-								<< ErrorScriptStartedPath
+								"if [ -f '{0}' ]; then\n"
+								"	exit 0\n"
+								"fi\n"
+								"mkfifo '{1}'\n"
+								"exec 3<>'{1}'\n"
+								"touch '{2}'\n"
+								"read -t 600 -u 3 Line\n"_f
+								<< ErrorScriptReleasedPath
 								<< ErrorScriptReleasePath
+								<< ErrorScriptStartedPath
 							)
 						;
 						co_return {};
@@ -986,7 +994,8 @@ void CAppManager_Environment_Tests::f_DoTests()
 				(
 					CAppManagerInterface::CSubscribeChangeNotifications
 					{
-						.m_fOnNotification = g_ActorFunctor / [pNotifiedFailedVersion, pAddNotifiedFailure](CAppManagerInterface::COnChangeNotificationParams _Params) -> TCFuture<void>
+						.m_fOnNotification = g_ActorFunctor / [pNotifiedFailedVersion, pAddNotifiedFailure, pChanges]
+						(CAppManagerInterface::COnChangeNotificationParams _Params) -> TCFuture<void>
 						{
 							for (auto &Change : _Params.m_Changes)
 							{
@@ -998,6 +1007,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 								if (!*pAddNotifiedFailure)
 									*pAddNotifiedFailure = Info.m_FailedVersion.f_IsValid();
 							}
+							pChanges->f_Changed();
 
 							co_return {};
 						}
@@ -1031,9 +1041,16 @@ void CAppManager_Environment_Tests::f_DoTests()
 			{
 				DMibTestPath("Add Notifies No Failure");
 
-				NTime::CStopwatch Stopwatch{true};
-				while (!*pAddNotifiedFailure && Stopwatch.f_GetTime() < g_Timeout)
-					co_await fg_Timeout(0.1);
+				co_await pChanges->f_WaitFor
+					(
+						"the change notification of the added application"
+						, g_Timeout
+						, [&]
+						{
+							return (bool)*pAddNotifiedFailure;
+						}
+					)
+				;
 
 				DMibAssertTrue((bool)*pAddNotifiedFailure);
 				DMibExpectFalse(**pAddNotifiedFailure);
@@ -1060,9 +1077,9 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 				NTime::CStopwatch Stopwatch{true};
 				bool bErrorScriptStarted = false;
-				while (!bErrorScriptStarted && Stopwatch.f_GetTime() < g_Timeout)
+				while (true)
 				{
-					co_await fg_Timeout(0.1);
+					umint Generation = pChanges->m_Generation;
 					bErrorScriptStarted = co_await
 						(
 							g_Dispatch / [ErrorScriptStartedPath]()
@@ -1071,32 +1088,41 @@ void CAppManager_Environment_Tests::f_DoTests()
 							}
 						)
 					;
+					if (bErrorScriptStarted || !co_await pChanges->f_WaitForChange(Generation, g_Timeout - Stopwatch.f_GetTime()))
+						break;
 				}
 				DMibAssertTrue(bErrorScriptStarted);
 
+				// The error script runs until it is released, so the failure is shown while it runs
 				CStr FailedVersion;
 				Stopwatch.f_Start();
-				while (FailedVersion != "master/1.0.1" && Stopwatch.f_GetTime() < 30.0)
+				while (true)
 				{
+					umint Generation = pChanges->m_Generation;
 					auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
 					if (auto pInstalled = Installed.f_FindEqual("RetriedUpdate"))
 						FailedVersion = CStr::fs_ToStr(pInstalled->m_FailedVersion.m_VersionID);
 
-					if (FailedVersion != "master/1.0.1")
-						co_await fg_Timeout(0.1);
+					if (FailedVersion == "master/1.0.1" || !co_await pChanges->f_WaitForChange(Generation, fp64(30.0) - Stopwatch.f_GetTime()))
+						break;
 				}
 				DMibExpect(FailedVersion, ==, "master/1.0.1");
 			}
 
-			co_await
+			// CFile locks the files it opens, which a FIFO doesn't support, so the line is written by bash, which the update scripts run in too
+			auto ReleaseResult = co_await CProcessLaunchActor::fs_LaunchSimple
 				(
-					g_Dispatch / [ErrorScriptReleasePath]()
-					{
-						CFile::fs_WriteStringToFile(ErrorScriptReleasePath, "", false);
-					}
+					CProcessLaunchActor::CSimpleLaunch
+					(
+						CProcessLaunch::fs_GetBashPath()
+						, {"-c", "touch '{}' && echo > '{}'"_f << ErrorScriptReleasedPath << ErrorScriptReleasePath}
+						, TestDirectory
+						, CProcessLaunchActor::ESimpleLaunchFlag_None
+					)
 				)
 				.f_Timeout(g_Timeout, "Timed out releasing the error script")
 			;
+			DMibAssert(ReleaseResult.m_ExitCode, ==, 0u);
 
 			uint32 StoppedUpdateExitCode = co_await fg_Move(StoppedUpdate);
 			DMibExpect(StoppedUpdateExitCode, !=, 0u);
@@ -1111,9 +1137,16 @@ void CAppManager_Environment_Tests::f_DoTests()
 			{
 				DMibTestPath("Change Notification Of Failure");
 
-				NTime::CStopwatch Stopwatch{true};
-				while (*pNotifiedFailedVersion != "master/1.0.1" && Stopwatch.f_GetTime() < g_Timeout)
-					co_await fg_Timeout(0.1);
+				co_await pChanges->f_WaitFor
+					(
+						"the change notification of the failure"
+						, g_Timeout
+						, [&]
+						{
+							return *pNotifiedFailedVersion == "master/1.0.1";
+						}
+					)
+				;
 
 				DMibExpect(*pNotifiedFailedVersion, ==, "master/1.0.1");
 			}

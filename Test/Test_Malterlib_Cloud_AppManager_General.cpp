@@ -800,16 +800,18 @@ void CAppManager_General_Tests::f_DoTests()
 			}
 		;
 
-		auto fWantVersionAfterPublishing = [&]
-			(CVersionManager::CVersionIDAndPlatform _VersionID, fp64 _SecondsBeforeInstalled, uint32 _RetrySequence = 0) -> TCUnsafeFuture<CAppManagerInterface::CVersionIDAndPlatform>
+		// Returns the version the AppManager wants once it saw the published version, also a rebuild of a published version ID
+		auto fWantVersionAfterPublishingAt = [&]
+			(CVersionManager::CVersionIDAndPlatform _VersionID, NTime::CTime _Time, uint32 _RetrySequence, CVersionManager::CStartUploadVersion::EFlag _Flags)
+			-> TCUnsafeFuture<CAppManagerInterface::CVersionIDAndPlatform>
 			{
 				CVersionManager::CVersionInformation VersionInfo;
-				VersionInfo.m_Time = InstalledTime - NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(_SecondsBeforeInstalled);
+				VersionInfo.m_Time = _Time;
 				VersionInfo.m_Configuration = "Release";
 				VersionInfo.m_RetrySequence = _RetrySequence;
 
 				auto &State = *AppManagerTestHelper.m_pState;
-				co_await State.m_VersionManagerHelper.f_Upload(State.m_VersionManager, "CopiedTimes", _VersionID, VersionInfo, State.m_TestAppArchive)
+				co_await State.m_VersionManagerHelper.f_Upload(State.m_VersionManager, "CopiedTimes", _VersionID, VersionInfo, State.m_TestAppArchive, _Flags)
 					.f_Timeout(gs_Timeout, "Timed out uploading version")
 				;
 
@@ -819,12 +821,26 @@ void CAppManager_General_Tests::f_DoTests()
 				{
 					umint Generation = pChanges->m_Generation;
 					auto Application = co_await fGetApplication();
-					if (Application.m_NewestUnconditionalVersion == _VersionID)
+					if (Application.m_NewestUnconditionalVersion == _VersionID && Application.m_NewestUnconditionalVersionInfo.m_Time == _Time)
 						co_return fg_Move(Application.m_WantVersion);
 
 					if (!co_await pChanges->f_WaitForChange(Generation, gs_Timeout - Stopwatch.f_GetTime()))
 						co_return DMibErrorInstance("Timed out waiting for the AppManager to see version '{}'"_f << _VersionID);
 				}
+			}
+		;
+
+		auto fWantVersionAfterPublishing = [&]
+			(CVersionManager::CVersionIDAndPlatform _VersionID, fp64 _SecondsBeforeInstalled, uint32 _RetrySequence = 0) -> TCUnsafeFuture<CAppManagerInterface::CVersionIDAndPlatform>
+			{
+				co_return co_await fWantVersionAfterPublishingAt
+					(
+						_VersionID
+						, InstalledTime - NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(_SecondsBeforeInstalled)
+						, _RetrySequence
+						, CVersionManager::CStartUploadVersion::EFlag_None
+					)
+				;
 			}
 		;
 
@@ -845,6 +861,12 @@ void CAppManager_General_Tests::f_DoTests()
 			auto HigherVersionID = fVersionID("master", 1, 1);
 			auto WantVersion = co_await fWantVersionAfterPublishing(HigherVersionID, 30.0);
 			DMibExpect(WantVersion, ==, HigherVersionID);
+		}
+
+		{
+			DMibTestPath("Lower ID Published After Higher ID");
+			auto WantVersion = co_await fWantVersionAfterPublishing(fVersionID("master", 0, 9), 10.0);
+			DMibExpect(WantVersion, ==, fVersionID("master", 1, 1));
 		}
 
 		{
@@ -886,6 +908,76 @@ void CAppManager_General_Tests::f_DoTests()
 			auto Application = co_await fGetApplication();
 			DMibExpect(Application.m_Version, ==, RetriedVersionID);
 			DMibExpect(Application.m_VersionInfo.m_RetrySequence, ==, 2u);
+		}
+
+		{
+			DMibTestPath("Rebuild Of The Installed ID Before A Lower ID");
+
+			auto Application = co_await fGetApplication();
+			DMibAssertTrue(Application.m_VersionInfo.m_Time.f_IsValid());
+
+			auto fAfterInstalled = [&](fp64 _Seconds)
+				{
+					return Application.m_VersionInfo.m_Time + NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(_Seconds);
+				}
+			;
+
+			auto RebuildWantVersion = co_await fWantVersionAfterPublishingAt(Application.m_Version, fAfterInstalled(5.0), 3, CVersionManager::CStartUploadVersion::EFlag_ForceOverwrite);
+			DMibExpect(RebuildWantVersion, ==, Application.m_Version);
+
+			// A lower ID published after the rebuild keeps the rebuild wanted
+			auto WantVersion = co_await fWantVersionAfterPublishingAt(fVersionID("master", 0, 8), fAfterInstalled(10.0), 0, CVersionManager::CStartUploadVersion::EFlag_None);
+			DMibExpect(WantVersion, ==, Application.m_Version);
+		}
+
+		{
+			DMibTestPath("Package Without Version Info");
+
+			CStr NoVersionInfoDirectory = AppManagerTestHelper.f_RootDirectory() / "CopiedTimesWithoutVersionInfo";
+			co_await
+				(
+					g_Dispatch / [NoVersionInfoDirectory]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CFile::fs_CreateDirectory(NoVersionInfoDirectory);
+						CFile::fs_WriteStringToFile(NoVersionInfoDirectory / "CopiedTimes", "Package without version info");
+						co_return {};
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out creating package")
+			;
+
+			auto Before = co_await fGetApplication();
+
+			auto AddWithoutVersionInfo = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", NoVersionInfoDirectory, "--name", "WithoutVersionInfo", "--auto-update=false"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(gs_Timeout, "Timed out adding application")
+			;
+			DMibExpect(AddWithoutVersionInfo.m_ExitCode, !=, 0u);
+			DMibExpectTrue(AddWithoutVersionInfo.f_GetCombinedOut().f_Find("has no VersionInfo.json") >= 0);
+
+			auto UpdateWithoutVersionInfo = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-update-from-file", "--name", "CopiedTimes", NoVersionInfoDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(gs_Timeout, "Timed out updating application")
+			;
+			DMibExpect(UpdateWithoutVersionInfo.m_ExitCode, !=, 0u);
+			DMibExpectTrue(UpdateWithoutVersionInfo.f_GetCombinedOut().f_Find("has no VersionInfo.json") >= 0);
+
+			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(gs_Timeout, "Timed out enumerating applications");
+			DMibExpectTrue(Installed.f_FindEqual("WithoutVersionInfo") == nullptr);
+
+			auto After = co_await fGetApplication();
+			DMibExpect(After.m_Version, ==, Before.m_Version);
+			DMibExpect(After.m_VersionInfo.m_Time, ==, Before.m_VersionInfo.m_Time);
 		}
 
 		auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple

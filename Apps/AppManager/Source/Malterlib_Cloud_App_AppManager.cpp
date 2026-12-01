@@ -488,6 +488,8 @@ namespace NMib::NCloud::NAppManager
 			if (auto *pValue = Pending.f_GetMember("UniqueUpdateID"))
 				PendingSelfUpdate.m_UniqueUpdateID = pValue->f_String();
 
+			// Startup consumes the record. A restart before startup records the result leaves the installed version unfinished, so automatic
+			// updates can install it again.
 			mp_State.m_StateDatabase.m_Data.f_RemoveMember("PendingSelfUpdateProcess");
 			bChangedDatabase = true;
 		}
@@ -575,6 +577,15 @@ namespace NMib::NCloud::NAppManager
 				if (auto pValue = ApplicationJson.f_GetMember("LastInstalledVersionInfo", EJsonType_Object))
 					Application.m_LastInstalledVersionInfo = CVersionManager::CVersionInformation::fs_FromJson(*pValue);
 
+				// An earlier AppManager records a self-update without a version from a package without version info and without a time for an
+				// explicit version. Both saved the build they installed as the installed version before the restart.
+				if (PendingSelfUpdate.m_Name == Name && (!PendingSelfUpdate.m_VersionID.f_IsValid() || !PendingSelfUpdate.m_VersionTime.f_IsValid()))
+				{
+					PendingSelfUpdate.m_VersionID = Application.m_LastInstalledVersion;
+					PendingSelfUpdate.m_VersionTime = Application.m_LastInstalledVersionInfo.m_Time;
+					PendingSelfUpdate.m_VersionRetrySequence = Application.m_LastInstalledVersionInfo.m_RetrySequence;
+				}
+
 				if (auto pValue = ApplicationJson.f_GetMember("LastInstalledVersionFinished", EJsonType_Object))
 					Application.m_LastInstalledVersionFinished = CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pValue);
 				else
@@ -619,7 +630,8 @@ namespace NMib::NCloud::NAppManager
 				// self-update, or a failure stage before state save or from startup through completion. Otherwise use the last finished version,
 				// including when a matching attempt has no recorded failure stage. A retry that failed before saving its files leaves the
 				// earlier attempt counted as migrated. Persisted state records only the last failure stage, so a post-update script that
-				// finishes after cancellation still counts as unfinished.
+				// finishes after cancellation still counts as unfinished. Without a recorded failure, the state can't tell whether an update that
+				// stopped after saving its files ran its post-update script, so the installed version counts as migrated.
 				bool bFailureOfInstalledVersion
 					= Application.m_LastTriedInstalledVersion == Application.m_LastInstalledVersion
 					&& Application.m_LastTriedInstalledVersionInfo.m_Time == Application.m_LastInstalledVersionInfo.m_Time

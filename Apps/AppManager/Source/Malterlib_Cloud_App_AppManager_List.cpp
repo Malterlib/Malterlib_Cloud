@@ -30,7 +30,9 @@ namespace NMib::NCloud::NAppManager
 		// Compare the last tried version with the last finished version because replacing files alone does not complete an update. Suppress the
 		// failed-version field while an attempt that recorded the last tried version is still running without a recorded failure. This also
 		// applies while startup finishes a self-update. Until an active attempt records the version it tries, the field can still describe an
-		// earlier attempt.
+		// earlier attempt. A self-update that startup finishes counts only until another update records its attempt, since that update records
+		// its own result. A failed attempt that isn't newer than the last finished version, like a downgrade after an unfinished one, isn't shown
+		// here; its update failure notification reports it.
 		auto fUpdateRunning = [&](TCWeakPointer<CUpdateApplicationState> const &_pUpdateWeak)
 			{
 				auto pUpdate = _pUpdateWeak.f_Lock();
@@ -38,7 +40,24 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		bool bUpdateRunning = fUpdateRunning(mp_pPendingSelfUpdate);
+		bool bUpdateRunning = false;
+		if (fUpdateRunning(mp_pPendingSelfUpdate))
+		{
+			auto pPending = mp_pPendingSelfUpdate.f_Lock();
+			bUpdateRunning
+				= !pPending->m_bSuperseded
+				&& pPending->m_VersionID == _Application.m_LastTriedInstalledVersion
+				&& pPending->m_VersionTime == _Application.m_LastTriedInstalledVersionInfo.m_Time
+				&& pPending->m_VersionRetrySequence == _Application.m_LastTriedInstalledVersionInfo.m_RetrySequence
+			;
+		}
+
+		// A self-update that finishes at the restart leaves the running updates while this process shuts down. The next process reports it.
+		if (auto *pPending = mp_State.m_StateDatabase.m_Data.f_GetMember("PendingSelfUpdateProcess"))
+		{
+			if (auto *pName = pPending->f_GetMember("Name"); pName && pName->f_IsString() && pName->f_String() == _Application.m_Name)
+				bUpdateRunning = true;
+		}
 		for (auto &pUpdateWeak : mp_RunningUpdates)
 		{
 			if (fUpdateRunning(pUpdateWeak))

@@ -187,6 +187,18 @@ namespace NMib::NCloud
 
 		[[maybe_unused]] auto Result = co_await fg_AllDone(Destroys);
 
+		{
+			TCFutureVector<void> FileChangeDestroys;
+			for (auto &Subscription : State.m_FileChangeSubscriptions)
+				Subscription->f_Destroy() > FileChangeDestroys;
+			State.m_FileChangeSubscriptions.f_Clear();
+
+			co_await fg_AllDone(FileChangeDestroys).f_Wrap() > fg_LogError("Test", "Failed to unsubscribe from file changes");
+		}
+
+		if (State.m_FileChangeNotificationActor)
+			co_await fg_Move(State.m_FileChangeNotificationActor).f_Destroy();
+
 		if (State.m_LaunchHelper)
 			co_await fg_Move(State.m_LaunchHelper).f_Destroy();
 
@@ -579,6 +591,42 @@ namespace NMib::NCloud
 			)
 			.f_Timeout(State.m_Timeout, "Timed out waiting for cloud manager launch")
 		;
+
+		co_return {};
+	}
+
+	// Calls f_Changed of _pChanges each time a file named _FileName below the root directory of the test changes, such as the state file of an
+	// AppManager
+	TCFuture<void> CAppManagerTestHelper::f_SignalFileChanges(TCSharedPointer<CTestStateChanges> _pChanges, CStr _FileName)
+	{
+		auto &State = *m_pState;
+
+		if (!State.m_FileChangeNotificationActor)
+			State.m_FileChangeNotificationActor = fg_Construct();
+
+		auto Subscription = co_await State.m_FileChangeNotificationActor
+			(
+				&CFileChangeNotificationActor::f_RegisterForChanges
+				, State.m_RootDirectory
+				, EFileChange_All
+				, g_ActorFunctor / [_pChanges, _FileName](TCVector<CFileChangeNotification::CNotification> _Changes) -> TCFuture<void>
+				{
+					for (auto &Change : _Changes)
+					{
+						if (Change.m_Path.f_Find(_FileName) >= 0 || Change.m_PathFrom.f_Find(_FileName) >= 0)
+						{
+							_pChanges->f_Changed();
+							break;
+						}
+					}
+
+					co_return {};
+				}
+				, CFileChangeNotificationActor::CCoalesceSettings{.m_Delay = 0.0}
+			)
+			.f_Timeout(State.m_Timeout, "Timed out watching files")
+		;
+		State.m_FileChangeSubscriptions.f_Insert(fg_Move(Subscription));
 
 		co_return {};
 	}

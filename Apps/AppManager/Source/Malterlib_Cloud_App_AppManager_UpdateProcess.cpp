@@ -99,6 +99,7 @@ namespace NMib::NCloud::NAppManager
 		pUpdateState->m_VersionTime = _Pending.m_VersionTime;
 		pUpdateState->m_VersionRetrySequence = _Pending.m_VersionRetrySequence;
 		pUpdateState->m_bSetLastTried = true;
+		pUpdateState->m_bPendingSelfUpdate = true;
 		pUpdateState->m_fOnInfo = [Name = (*pApplication)->m_Name](CStr const &_Info)
 			{
 				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Pending self update '{}': {}", Name, _Info);
@@ -119,6 +120,21 @@ namespace NMib::NCloud::NAppManager
 
 		fg_Move(mp_InitialStartupResultFuture) > [this, pUpdateState, fOnRecorded](TCAsyncResult<void> &&_Result)
 			{
+				// A shutdown that aborts startup says nothing about the new build. Startup consumed the record of the pending self-update, so the
+				// build stays unfinished, as when a second restart interrupts its completion.
+				if (!_Result && mp_State.m_bStoppingApp)
+				{
+					DMibLogWithCategory
+						(
+							Malterlib/Cloud/AppManager
+							, Info
+							, "Not recording the result of the pending self update, since the AppManager stopped during startup: {}"
+							, _Result.f_GetExceptionStr()
+						)
+					;
+					return;
+				}
+
 				if (!_Result)
 				{
 					CStr Error = fg_Format("Pending self update failed: {}", fsp_LimitErrorLogSize(_Result.f_GetExceptionStr(), 128));
@@ -185,12 +201,10 @@ namespace NMib::NCloud::NAppManager
 		co_await (fp_UpdateApplication_SaveApplicationState(_pState) % "Failed to save application state");
 		co_await (fp_UpdateApplication_PostUpdate(_pState) % "Failed post update");
 
-		{
-			auto &Application = *_pState->m_pApplication;
-			Application.m_LastMigratedVersion = Application.m_LastInstalledVersion;
-			Application.m_LastMigratedVersionInfo = Application.m_LastInstalledVersionInfo;
-			co_await (fp_UpdateApplicationJson(_pState->m_pApplication) % "Failed to save application state");
-		}
+		auto &Application = *_pState->m_pApplication;
+		Application.m_LastMigratedVersion = Application.m_LastInstalledVersion;
+		Application.m_LastMigratedVersionInfo = Application.m_LastInstalledVersionInfo;
+		co_await (fp_UpdateApplicationJson(_pState->m_pApplication) % "Failed to save application state");
 
 		auto pCanDestroy = mp_pCanDestroy;
 		if (!pCanDestroy)
@@ -408,10 +422,22 @@ namespace NMib::NCloud::NAppManager
 			State.m_pNewSettings = fg_Construct(NewSettings);
 		}
 
+		// An explicit version request starts without the time of the build. Completion checks compare the installed build with the one applied.
+		// An update that fails before this, like one whose settings don't validate, records its attempt without the time of the downloaded
+		// build, which the state load after a restart reads as the earliest time.
+		State.m_VersionTime = VersionInfo.m_Time;
+		State.m_VersionRetrySequence = VersionInfo.m_RetrySequence;
+
+		// As on master, recording the attempt sends no application change, so change subscribers see it with the next one, at the latest when the
+		// attempt saves its state or fails.
 		State.m_bSetLastTried = true;
 		Application.m_LastTriedInstalledVersion = State.m_VersionID;
 		Application.m_LastTriedInstalledVersionInfo = VersionInfo;
 		Application.m_LastTriedInstalledVersionError.f_Clear();
+
+		// The result of a self-update that startup finishes must not replace the result of this attempt, also after this attempt ends.
+		if (auto pPending = mp_pPendingSelfUpdate.f_Lock(); pPending && pPending->m_pApplication.f_Get() == &Application)
+			pPending->m_bSuperseded = true;
 
 		State.m_fUpdateVersionInfo = [pApplication = State.m_pApplication, VersionID = State.m_VersionID, VersionInfo]
 			{
