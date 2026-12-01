@@ -91,6 +91,7 @@ namespace NMib::NCloud::NAppManager
 		pUpdateState->m_VersionTime = _Pending.m_VersionTime;
 		pUpdateState->m_VersionRetrySequence = _Pending.m_VersionRetrySequence;
 		pUpdateState->m_bSetLastTried = true;
+		pUpdateState->m_bPendingSelfUpdate = true;
 		pUpdateState->m_fOnInfo = [Name = (*pApplication)->m_Name](CStr const &_Info)
 			{
 				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Pending self update '{}': {}", Name, _Info);
@@ -177,6 +178,8 @@ namespace NMib::NCloud::NAppManager
 		co_await (fp_UpdateApplication_SaveApplicationState(_pState) % "Failed to save application state");
 		co_await (fp_UpdateApplication_PostUpdate(_pState) % "Failed post update");
 
+		// A package without version info doesn't tell which version its scripts migrated to, so the last migrated version stays.
+		if (_pState->m_VersionID.f_IsValid())
 		{
 			auto &Application = *_pState->m_pApplication;
 			Application.m_LastMigratedVersion = Application.m_LastInstalledVersion;
@@ -396,10 +399,18 @@ namespace NMib::NCloud::NAppManager
 			State.m_pNewSettings = fg_Construct(NewSettings);
 		}
 
+		// An explicit version request starts without the time of the build. Completion checks compare the installed build with the one applied.
+		State.m_VersionTime = VersionInfo.m_Time;
+		State.m_VersionRetrySequence = VersionInfo.m_RetrySequence;
+
 		State.m_bSetLastTried = true;
 		Application.m_LastTriedInstalledVersion = State.m_VersionID;
 		Application.m_LastTriedInstalledVersionInfo = VersionInfo;
 		Application.m_LastTriedInstalledVersionError.f_Clear();
+
+		// The result of a self-update that startup finishes must not replace the result of this attempt, also after this attempt ends.
+		if (auto pPending = mp_pPendingSelfUpdate.f_Lock(); pPending && pPending->m_pApplication.f_Get() == &Application)
+			pPending->m_bSuperseded = true;
 
 		State.m_fUpdateVersionInfo = [pApplication = State.m_pApplication, VersionID = State.m_VersionID, VersionInfo]
 			{

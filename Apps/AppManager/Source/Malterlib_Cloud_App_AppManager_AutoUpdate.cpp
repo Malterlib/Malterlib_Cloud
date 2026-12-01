@@ -91,6 +91,33 @@ namespace NMib::NCloud::NAppManager
 		bool bSetUnconditional = false;
 		o_bNewestUnconditionalVersionChanged = false;
 
+		auto fMatchesBranchesAndTags = [&](CVersionManager::CVersionIDAndPlatform const &_VersionID, CVersionManager::CVersionInformation const &_VersionInfo)
+			{
+				if (!_AllowedBranches.f_IsEmpty() && !_AllowedBranches.f_FindEqual(_VersionID.m_VersionID.m_Branch))
+				{
+					bool bBranchAllowed = false;
+					for (auto &AllowedBranch : _AllowedBranches)
+					{
+						if (NStr::fg_StrMatchWildcard(_VersionID.m_VersionID.m_Branch.f_GetStr(), AllowedBranch.f_GetStr()) == EMatchWildcardResult_WholeStringMatchedAndPatternExhausted)
+						{
+							bBranchAllowed = true;
+							break;
+						}
+					}
+					if (!bBranchAllowed)
+						return false;
+				}
+
+				for (auto &RequiredTag : _RequiredTags)
+				{
+					if (!_VersionInfo.m_Tags.f_FindEqual(RequiredTag))
+						return false;
+				}
+
+				return true;
+			}
+		;
+
 		CVersionManager::CVersionIDAndPlatform VersionID;
 		for (iVersion.f_StartBackward(pVersionManagerApp->m_VersionsByTime); iVersion; --iVersion)
 		{
@@ -110,35 +137,9 @@ namespace NMib::NCloud::NAppManager
 				}
 			}
 
-			if (!_AllowedBranches.f_IsEmpty() && !_AllowedBranches.f_FindEqual(RemoteVersion.f_GetVersionID().m_VersionID.m_Branch))
-			{
-				bool bBranchAllowed = false;
-				for (auto &AllowedBranch : _AllowedBranches)
-				{
-					if
-					(
-						NStr::fg_StrMatchWildcard(RemoteVersion.f_GetVersionID().m_VersionID.m_Branch.f_GetStr(), AllowedBranch.f_GetStr())
-						== EMatchWildcardResult_WholeStringMatchedAndPatternExhausted
-					)
-					{
-						bBranchAllowed = true;
-						break;
-					}
-				}
-				if (!bBranchAllowed)
-					continue;
-			}
-			bool bFoundAllTags = true;
-			for (auto &RequiredTag : _RequiredTags)
-			{
-				if (!RemoteVersion.m_VersionInfo.m_Tags.f_FindEqual(RequiredTag))
-				{
-					bFoundAllTags = false;
-					break;
-				}
-			}
-			if (!bFoundAllTags)
+			if (!fMatchesBranchesAndTags(RemoteVersion.f_GetVersionID(), RemoteVersion.m_VersionInfo))
 				continue;
+
 			VersionID = RemoteVersion.f_GetVersionID();
 			o_VersionInfo = RemoteVersion.m_VersionInfo;
 			break;
@@ -177,9 +178,19 @@ namespace NMib::NCloud::NAppManager
 			return VersionID;
 
 		// Update selection uses the installed version recorded when application state is saved after file replacement. A candidate with the same
-		// version and timestamp is rejected as already installed once the update finishes.
+		// version and timestamp is rejected as already installed once the update finishes. A failed reinstall of the finished build from a local
+		// package keeps it counted as finished: the failure prevents launches, and the operator who ran it retries it.
 		bool bCurrentFinished = _pApplication->m_LastInstalledVersionFinished == CurrentVersionID && _pApplication->m_LastInstalledVersionInfoFinished.m_Time == CurrentVersionInfo.m_Time;
 
+		// A local package can get the timestamp of a copy that discarded its file times. Compare higher IDs on the same branch without using
+		// that time. Use the timestamp for the same ID and for different branches.
+		auto fIsHigherOnSameBranch = [&](CVersionManager::CVersionIDAndPlatform const &_VersionID)
+			{
+				return _VersionID.m_VersionID.m_Branch == CurrentVersionID.m_VersionID.m_Branch && _VersionID.m_VersionID > CurrentVersionID.m_VersionID;
+			}
+		;
+
+		CStr NotNewerError;
 		if
 		(
 			VersionID.m_VersionID.m_Branch == CurrentVersionID.m_VersionID.m_Branch
@@ -187,14 +198,54 @@ namespace NMib::NCloud::NAppManager
 		)
 		{
 			if (_RequiredTags.f_IsEmpty())
-				o_Error = "No newer version in the same branch as the currently installed version was found";
+				NotNewerError = "No newer version in the same branch as the currently installed version was found";
 			else
-				o_Error = "No newer version with the required tags and in the same branch as the currently installed version was found";
-			return {};
+				NotNewerError = "No newer version with the required tags and in the same branch as the currently installed version was found";
+		}
+		else if (!fIsHigherOnSameBranch(VersionID) && CurrentVersionInfo.m_Time.f_IsValid() && o_VersionInfo.m_Time < CurrentVersionInfo.m_Time)
+			NotNewerError = fg_Format("The selected version {} was older than the currently installed version", VersionID);
+
+		if (!NotNewerError.f_IsEmpty())
+		{
+			// Versions further back have older timestamps, so only a higher ID on the installed branch or the installed build that hasn't
+			// finished can still qualify. When the newest build is a lower ID on the installed branch, builds of other branches published before it
+			// stay unselected, as on master, until a newer build is published. The scan sees only the cached versions, which a subscription fills
+			// with the newest ones, so a higher ID on the installed branch that is older than all of them is found with the next build published.
+			auto fIsUnfinishedCurrent = [&](CVersionManager::CVersionIDAndPlatform const &_VersionID, CVersionManager::CVersionInformation const &_VersionInfo)
+				{
+					return !bCurrentFinished && _VersionID == CurrentVersionID && _VersionInfo.m_Time == CurrentVersionInfo.m_Time;
+				}
+			;
+
+			VersionID = {};
+			for (--iVersion; iVersion; --iVersion)
+			{
+				auto &RemoteVersion = *iVersion;
+
+				if (RemoteVersion.f_GetVersionID().m_Platform != _Platform)
+					continue;
+
+				if (!fIsHigherOnSameBranch(RemoteVersion.f_GetVersionID()) && !fIsUnfinishedCurrent(RemoteVersion.f_GetVersionID(), RemoteVersion.m_VersionInfo))
+					continue;
+
+				if (!fMatchesBranchesAndTags(RemoteVersion.f_GetVersionID(), RemoteVersion.m_VersionInfo))
+					continue;
+
+				VersionID = RemoteVersion.f_GetVersionID();
+				o_VersionInfo = RemoteVersion.m_VersionInfo;
+				break;
+			}
+
+			if (!VersionID.f_IsValid())
+			{
+				o_Error = fg_Move(NotNewerError);
+				return {};
+			}
 		}
 
 		// The builds of a branch are published in version order, so a failed version is the highest one available and a higher ID with an older
-		// timestamp is not passed over. A failed version holds automatic updates until a newer build is published.
+		// timestamp is not passed over. A failed version holds automatic updates until a newer build is published. Persisted state records only
+		// the last failure stage, as on master, so an attempt that a restart interrupts after an earlier failure counts as failed at that stage.
 		if
 		(
 			!(_Flags & EFindVersionFlag_RetryFailed)
@@ -206,16 +257,6 @@ namespace NMib::NCloud::NAppManager
 		)
 		{
 			o_Error = "Already tried and failed to install this version";
-			return {};
-		}
-
-		// A local package can get the timestamp of a copy that discarded its file times. Compare higher IDs on the same branch without using
-		// that time. Use the timestamp for the same ID and for different branches.
-		bool bHigherOnSameBranch = VersionID.m_VersionID.m_Branch == CurrentVersionID.m_VersionID.m_Branch && VersionID.m_VersionID > CurrentVersionID.m_VersionID;
-
-		if (!bHigherOnSameBranch && CurrentVersionInfo.m_Time.f_IsValid() && o_VersionInfo.m_Time < CurrentVersionInfo.m_Time)
-		{
-			o_Error = fg_Format("The selected version {} was older than the currently installed version", VersionID);
 			return {};
 		}
 

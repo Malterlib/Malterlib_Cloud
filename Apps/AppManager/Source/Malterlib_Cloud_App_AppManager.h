@@ -758,6 +758,8 @@ namespace NMib::NCloud::NAppManager
 			bool m_bCancel = false;
 			bool m_bCancelOnAppManagerStop = false;
 			bool m_bSetLastTried = false;
+			bool m_bPendingSelfUpdate = false;                         /// Reports a self-update that a previous AppManager process installed.
+			bool m_bSuperseded = false;                                /// Another update recorded its attempt while startup finishes this self-update.
 			bool m_bBypassCoordination = false;
 			bool m_bFailureRecorded = false;                           /// The failure is visible in application info while the error script still runs.
 		};
