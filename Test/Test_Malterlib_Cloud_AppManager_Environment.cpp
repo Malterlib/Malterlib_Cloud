@@ -422,7 +422,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 						CEJsonSorted VersionInfo;
 						VersionInfo["Application"] = "AppManager";
 						VersionInfo["Version"] = "master/1.0.0";
-						VersionInfo["Platform"] = "Windows-x64";
+						VersionInfo["Platform"] = "Linux-s390x";
 
 						CFile::fs_CreateDirectory(PackageDirectory);
 						CFile::fs_WriteStringToFile(PackageDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
@@ -435,14 +435,14 @@ void CAppManager_Environment_Tests::f_DoTests()
 			auto Result = co_await AppManagerTestHelper.f_LaunchSimple
 				(
 					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-arm64={}\"]"_f << PackageDirectory, PackageDirectory}
+					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-ppc64le={}\"]"_f << PackageDirectory, PackageDirectory}
 					, AppManagerInfo.m_RootDirectory
 				)
 				.f_Timeout(g_Timeout, "Timed out enabling self update")
 			;
 
 			DMibExpect(Result.m_ExitCode, !=, 0u);
-			DMibExpectTrue(Result.f_GetCombinedOut().f_Find("for agent platform 'Linux-arm64' is for platform 'Windows-x64'") >= 0);
+			DMibExpectTrue(Result.f_GetCombinedOut().f_Find("for agent platform 'Linux-ppc64le' is for platform 'Linux-s390x'") >= 0);
 
 			CStr NoVersionInfoDirectory = AppManagerTestHelper.f_RootDirectory() / "NoVersionInfoAgent";
 			auto BlockingActorCheckout = fg_BlockingActor();
@@ -459,18 +459,18 @@ void CAppManager_Environment_Tests::f_DoTests()
 			auto NoVersionInfoResult = co_await AppManagerTestHelper.f_LaunchSimple
 				(
 					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-arm64={}\"]"_f << NoVersionInfoDirectory, PackageDirectory}
+					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-ppc64le={}\"]"_f << NoVersionInfoDirectory, PackageDirectory}
 					, AppManagerInfo.m_RootDirectory
 				)
 				.f_Timeout(g_Timeout, "Timed out enabling self update")
 			;
 
 			DMibExpect(NoVersionInfoResult.m_ExitCode, !=, 0u);
-			DMibExpectTrue(NoVersionInfoResult.f_GetCombinedOut().f_Find("for agent platform 'Linux-arm64' has no readable version info") >= 0);
+			DMibExpectTrue(NoVersionInfoResult.f_GetCombinedOut().f_Find("for agent platform 'Linux-ppc64le' has no readable version info") >= 0);
 
 			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
-			DMibExpectTrue(Installed.f_FindEqual("SelfUpdate.Linux-arm64") == nullptr);
-			DMibExpectTrue(Installed.f_FindEqual("SelfUpdate.Windows-x64") == nullptr);
+			DMibExpectTrue(Installed.f_FindEqual("SelfUpdate.Linux-ppc64le") == nullptr);
+			DMibExpectTrue(Installed.f_FindEqual("SelfUpdate.Linux-s390x") == nullptr);
 		}
 
 		{
@@ -518,6 +518,17 @@ void CAppManager_Environment_Tests::f_DoTests()
 			;
 			DMibExpect(AddAgainResult.m_ExitCode, ==, 0u);
 			DMibExpectTrue(AddAgainResult.f_GetCombinedOut().f_Find("Application 'SelfUpdate.Linux-riscv64' is already installed") >= 0);
+
+			auto AddPackageAgainResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-enable-self-update", "--from-file", AgentDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out enabling self update")
+			;
+			DMibExpect(AddPackageAgainResult.m_ExitCode, ==, 0u);
+			DMibExpectTrue(AddPackageAgainResult.f_GetCombinedOut().f_Find("Application 'SelfUpdate.Linux-riscv64' is already installed") >= 0);
 
 			auto UpdateResult = co_await AppManagerTestHelper.f_LaunchSimple
 				(
