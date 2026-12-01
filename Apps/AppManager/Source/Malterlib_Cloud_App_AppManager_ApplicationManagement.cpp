@@ -408,9 +408,10 @@ namespace NMib::NCloud::NAppManager
 	}
 
 	// Returns the low port executables whose capabilities couldn't be set, with their digests, for a launch to grant once it has installed the OS
-	// dependencies. _FilesVersionInfo is the version info of the files in _ApplicationDir, which names the low port executables. _bReassignFiles
-	// gives the regular files of _Files the account of _Settings, for files that an install or update brings, a changed account or a forced update
-	// of the permissions; otherwise the files keep the owners an administrator can have given them
+	// dependencies. _FilesVersionInfo is the version info of the files in _ApplicationDir, which names the low port executables.
+	// _ReassignFileOwners selects with EApplicationSetting_RunAsUser and EApplicationSetting_RunAsGroup the parts of the account of _Settings
+	// that the regular files and the package directories of _Files get, for entries that an install or update brings, a changed account or a
+	// forced update of the permissions; otherwise those entries keep the owners an administrator can have given them
 	auto CAppManagerActor::fsp_UpdateApplicationFilePermissions
 		(
 			CStr const &_ApplicationDir
@@ -420,7 +421,7 @@ namespace NMib::NCloud::NAppManager
 			, TCVector<CStr> const &_Files
 			, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 			, TCFunction<void (CStr const &_Info)> const &_fLogInfo
-			, bool _bReassignFiles
+			, EApplicationSetting _ReassignFileOwners
 		)
 		-> TCMap<CStr, CStr>
 	{
@@ -434,43 +435,57 @@ namespace NMib::NCloud::NAppManager
 #else
 		CStr LinkDirectory = _Settings.m_ParentApplication.f_IsEmpty() ? _ApplicationDir : CFile::fs_GetPath(_ApplicationDir);
 
-		// Replace links at application home and temporary directories. If a parent account linked the child application's directory, only create
-		// missing directories there.
+		// An administrator can link the home or temporary directory to other storage, so keep a link there but don't change owners through it. The
+		// administrator who links them gives the run-as account access to the target, also after a run-as change. If a parent account linked the
+		// child application's directory, only create missing directories there.
 		bool bLinkedChild = LinkDirectory != _ApplicationDir && CFile::fs_FileExists(_ApplicationDir, EFileAttrib_Link);
+		TCSet<CStr> Directories;
 		for (auto pDirectory : {".home", ".tmp"})
 		{
+			if (CFile::fs_FileExists(_ApplicationDir / pDirectory, EFileAttrib_Link))
+				continue;
+
 			if (bLinkedChild)
 				CFile::fs_CreateDirectory(_ApplicationDir / pDirectory);
 			else
 				fg_AppManager_CreateApplicationDirectory(_ApplicationDir, pDirectory);
+
+			Directories[pDirectory];
 		}
 
 		CStr User = _pUniqueUserGroup->f_GetUser(_Settings.m_RunAsUser);
 		CStr Group = _pUniqueUserGroup->f_GetGroup(_Settings.m_RunAsGroup);
+		CStr ReassignUser = (_ReassignFileOwners & EApplicationSetting_RunAsUser) != EApplicationSetting_None ? User : CStr();
+		CStr ReassignGroup = (_ReassignFileOwners & EApplicationSetting_RunAsGroup) != EApplicationSetting_None ? Group : CStr();
+		bool bReassign = !ReassignUser.f_IsEmpty() || !ReassignGroup.f_IsEmpty();
 
-		TCSet<CStr> Directories;
-		Directories[".home"];
-		Directories[".tmp"];
+		TCSet<CStr> ReassignedEntries;
 		for (auto &File : _Files)
 		{
 			// Give new empty package directories and retained files the new account as needed. Unpacking can create directories as root and
-			// retained files can still belong to the old account.
+			// retained files can still belong to the old account. A package directory that an update keeps gets the account too, so other
+			// accounts get access through directories that the package doesn't list.
 			if (CFile::fs_FileExists(_ApplicationDir / File, EFileAttrib_Link))
 				Directories[CFile::fs_GetPath(File)];
 			else if (CFile::fs_FileExists(_ApplicationDir / File, EFileAttrib_File))
 			{
 				Directories[CFile::fs_GetPath(File)];
-				if (_bReassignFiles && fg_AppManager_ApplicationFileNeedsOwners(_ApplicationDir / File, User, Group))
-					Directories[File];
+				if (bReassign && fg_AppManager_ApplicationFileNeedsOwners(_ApplicationDir / File, ReassignUser, ReassignGroup))
+					ReassignedEntries[File];
 			}
-			else if (CFile::fs_FileExists(_ApplicationDir / File, EFileAttrib_Directory))
-				Directories[File];
+			else if (bReassign && CFile::fs_FileExists(_ApplicationDir / File, EFileAttrib_Directory))
+				ReassignedEntries[File];
 		}
 
 		fg_AppManager_SetApplicationDirectoryOwners(LinkDirectory, _ApplicationDir, Directories, User, Group);
+		if (!ReassignedEntries.f_IsEmpty())
+			fg_AppManager_SetApplicationDirectoryOwners(LinkDirectory, _ApplicationDir, ReassignedEntries, ReassignUser, ReassignGroup);
 #endif
 
 #ifdef DPlatformFamily_Linux
+		// Changing the owner of an executable clears its capabilities. An AppManager restart before setcap below leaves the executable without
+		// them until its permissions are updated again. Only declared low-port executables get capabilities back: capabilities set by hand on
+		// package files are lost here, as they are when an update replaces the files.
 		if (auto pLowPortExetutables = _FilesVersionInfo.m_ExtraInfo.f_GetMember("LowPortExecutables", EJsonType_Array))
 		{
 			for (auto &Executable : pLowPortExetutables->f_Array())

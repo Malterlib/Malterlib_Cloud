@@ -131,7 +131,7 @@ namespace NMib::NCloud::NAppManager
 								, _pApplication->m_Files
 								, pUniqueUserGroup
 								, fOnInfo
-								, false
+								, EApplicationSetting_None
 							)
 						;
 					}
@@ -414,7 +414,9 @@ namespace NMib::NCloud::NAppManager
 						]
 						() -> TCOptional<TCMap<CStr, CStr>>
 						{
-							// In environment-managed storage, the agent applies the account and ownership changes at the next launch.
+							// In environment-managed storage, the agent applies the account and ownership changes at the next launch. After a crash
+							// between file replacement and the state save, VersionInfo still describes the previous files; packages are trusted, so
+							// granting the previous version's low-port executables to the new files is accepted.
 							if (bRemoteStorage)
 								return {};
 
@@ -428,7 +430,9 @@ namespace NMib::NCloud::NAppManager
 									, pApplication->m_Files
 									, pUniqueUserGroup
 									, _fOnInfo
-									, _bForce || (ChangedSettings & (EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup)) != EApplicationSetting_None
+									, _bForce
+									? EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup
+									: ChangedSettings & (EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup)
 								)
 							;
 						}

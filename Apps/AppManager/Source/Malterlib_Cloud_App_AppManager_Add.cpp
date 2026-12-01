@@ -1028,7 +1028,7 @@ namespace NMib::NCloud::NAppManager
 								, pApplication->m_Files
 								, pUniqueUserGroup
 								, _fOnInfo
-								, true
+								, EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup
 							)
 						;
 
