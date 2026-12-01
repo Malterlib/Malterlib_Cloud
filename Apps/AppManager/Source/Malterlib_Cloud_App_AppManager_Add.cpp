@@ -96,6 +96,8 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
+		// With --from-file the package is read for its platform, also when the host source is installed. Agent platforms given as
+		// <Platform>=<Path> install from their files without --from-file, which extends an installation without a host package.
 		CStr DetectedPlatform;
 		if (bFromFile)
 		{
@@ -104,20 +106,8 @@ namespace NMib::NCloud::NAppManager
 			{
 				CStr FromLocalFile = CFile::fs_GetExpandedPath(CFile::fs_GetFullPath(Package, mp_State.m_RootDirectory));
 
-				// If the package platform cannot be read, use the package as the host self-update source. The operator is trusted to supply the
-				// right package.
-				auto PackageInfo = co_await fp_ReadPackageVersionInfo
-					(
-						FromLocalFile
-						, [](CStr const &_Info)
-						{
-						}
-					)
-					.f_Wrap()
-				;
-
-				if (PackageInfo && *PackageInfo)
-					DetectedPlatform = (**PackageInfo).m_VersionID.m_Platform;
+				auto PackageInfo = co_await (fp_ReadPackageVersionInfo(FromLocalFile) % "Failed to read version info from package");
+				DetectedPlatform = PackageInfo.m_VersionID.m_Platform;
 			}
 		}
 
@@ -147,7 +137,8 @@ namespace NMib::NCloud::NAppManager
 				if (bPackageIsAgent && AgentPlatform.m_LocalPath.f_IsEmpty() && AgentPlatform.m_Platform == DetectedPlatform)
 					continue;
 
-				// A second copy for the host platform could shadow the self-update source used as the host agent.
+				// A second copy for the host platform could shadow the self-update source used as the host agent. With only the host platform, the
+				// command adds the self-update source alone, which reports an existing one as a duplicate.
 				if (AgentPlatform.m_Platform == DMalterlibCloudPlatform)
 					continue;
 
@@ -174,35 +165,32 @@ namespace NMib::NCloud::NAppManager
 			if (AgentPlatform.m_LocalPath.f_IsEmpty())
 				continue;
 
-			auto PackageInfo = co_await fp_ReadPackageVersionInfo
+			auto PackageInfo = co_await
 				(
-					CFile::fs_GetExpandedPath(CFile::fs_GetFullPath(AgentPlatform.m_LocalPath, mp_State.m_RootDirectory))
-					, [_pCommandLine](CStr const &_Info)
-					{
-						*_pCommandLine += _Info + DMibNewLine;
-					}
+					fp_ReadPackageVersionInfo(CFile::fs_GetExpandedPath(CFile::fs_GetFullPath(AgentPlatform.m_LocalPath, mp_State.m_RootDirectory)))
+					% CStr("Failed to read the version info of the package '{}' for agent platform '{}'"_f << AgentPlatform.m_LocalPath << AgentPlatform.m_Platform)
 				)
 			;
 
-			// An agent distribution requires an installed platform and update source from the package metadata.
-			if (!PackageInfo)
-				co_return DMibErrorInstance("The package '{}' for agent platform '{}' has no readable version info"_f << AgentPlatform.m_LocalPath << AgentPlatform.m_Platform);
-
 			// The add reopens the input. The operator and the host file they supply are trusted.
-			if (PackageInfo->m_VersionID.m_Platform != AgentPlatform.m_Platform)
+			if (PackageInfo.m_VersionID.m_Platform != AgentPlatform.m_Platform)
 			{
 				co_return DMibErrorInstance
 					(
-						"The package '{}' for agent platform '{}' is for platform '{}'"_f << AgentPlatform.m_LocalPath << AgentPlatform.m_Platform << PackageInfo->m_VersionID.m_Platform
+						"The package '{}' for agent platform '{}' is for platform '{}'"_f << AgentPlatform.m_LocalPath << AgentPlatform.m_Platform << PackageInfo.m_VersionID.m_Platform
 					)
 				;
 			}
 		}
 
+		// The host source is found by the name the command gives, so an operator who named it differently gives that name again.
 		CStr MainName = bPackageIsAgent ? CStr("SelfUpdate.{}"_f << DetectedPlatform) : _Params["Name"].f_String();
 
 		// Keep existing self-update sources and agent distributions so the command can extend an installation or resume after interruption.
-		// Check that existing entries have the expected roles and platforms.
+		// An entry counts as installed once its add registered it, while it saves its state, and while a removal of it waits: administrators
+		// don't enable a distribution that they are removing or adding at the same time. Check that existing entries have the expected roles and
+		// platforms. Application names don't differ only in case, so the exact match
+		// also finds an application that uses the same directory on a case-insensitive filesystem.
 		auto fIsInstalled = [&](CStr const &_Name, CStr const &_AgentPlatform, CStr &o_Error)
 			{
 				auto *pApplication = mp_Applications.f_FindEqual(_Name);
@@ -227,7 +215,7 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		// Reporting which applications are installed requires access to each of them.
-		if (!AgentPlatforms.f_IsEmpty())
+		if (!AgentPlatforms.f_IsEmpty() || bPackageIsAgent)
 		{
 			auto Auditor = f_Auditor({}, CallingHostInfo);
 
@@ -277,7 +265,9 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		// Add agent distributions before the host source can trigger a self-update and restart the AppManager.
+		// Add agent distributions before the host source can trigger a self-update and restart the AppManager. The directory of an agent
+		// distribution that isn't installed holds only files of an earlier add of it, like one that a restart interrupted, so the add replaces
+		// them. Agent distributions keep the update group and source of the host's self-update, whose coordination their host takes part in.
 		for (auto &AgentPlatform : AgentPlatforms)
 		{
 			CStr InstalledError;
@@ -294,6 +284,7 @@ namespace NMib::NCloud::NAppManager
 			PlatformParams["VersionManagerPlatform"] = AgentPlatform.m_Platform;
 			PlatformParams["SelfUpdateSource"] = false;
 			PlatformParams["SettingsFromVersionInfo"] = false;
+			PlatformParams["ForceInstall"] = true;
 			fRemoveUpdateScripts(PlatformParams);
 
 			if (!AgentPlatform.m_LocalPath.f_IsEmpty())
@@ -307,7 +298,7 @@ namespace NMib::NCloud::NAppManager
 				co_return PlatformStatus;
 		}
 
-		if (!AgentPlatforms.f_IsEmpty())
+		if (!AgentPlatforms.f_IsEmpty() || bPackageIsAgent)
 		{
 			CStr InstalledError;
 			if (fIsInstalled(MainName, bPackageIsAgent ? DetectedPlatform : CStr(), InstalledError))
@@ -319,6 +310,8 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
+		// A restart that interrupts the add of the host source after unpacking leaves its files, which a retry replaces with --force-install, as
+		// on master.
 		uint32 Status;
 		if (bPackageIsAgent)
 		{
@@ -327,6 +320,7 @@ namespace NMib::NCloud::NAppManager
 			AgentParams["VersionManagerPlatform"] = DetectedPlatform;
 			AgentParams["SelfUpdateSource"] = false;
 			AgentParams["SettingsFromVersionInfo"] = false;
+			AgentParams["ForceInstall"] = true;
 			fRemoveUpdateScripts(AgentParams);
 
 			Status = co_await fp_CommandLine_AddApplication(fg_Move(AgentParams), _pCommandLine);
@@ -988,6 +982,10 @@ namespace NMib::NCloud::NAppManager
 									SourcePath = Files[0];
 							}
 							TCSet<CStr> AllowExist;
+							// Environments and VM images whose parent this application is keep their storage here, also after their removal kept it,
+							// so a forced install over that storage doesn't list it as package files that the next update deletes.
+							AllowExist[Directory / mcp_pEnvironmentStorageDirectory];
+							AllowExist[Directory / mcp_pVMImagesDirectory];
 							AllowExist[Directory + "/lost+found"];
 							AllowExist[Directory + "/.home"];
 							AllowExist[Directory + "/.tmp"];
@@ -1070,9 +1068,9 @@ namespace NMib::NCloud::NAppManager
 
 		fp_OnApplicationAdded(pApplication);
 
-		// Subscriptions can omit this agent distribution's platform, and a resubscription can finish before the application is published. List
-		// its platform explicitly after publication so automatic updates see its versions.
-		if (!_FromLocalFile.f_IsEmpty())
+		// Subscriptions can omit this agent distribution's platform, and a resubscription or a version manager that connects while the package
+		// is read or downloaded can send its versions before the application is published. List its platform explicitly after publication so
+		// automatic updates see its versions.
 		{
 			CStr AgentPlatform = pApplication->f_AgentDistributionPlatform();
 			CStr const &UpdateSource = pApplication->m_Settings.m_VersionManagerApplication;

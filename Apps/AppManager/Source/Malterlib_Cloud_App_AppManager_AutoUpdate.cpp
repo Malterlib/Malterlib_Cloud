@@ -242,6 +242,14 @@ namespace NMib::NCloud::NAppManager
 		if (mp_bPendingSelfUpdateInProgress || mp_State.m_bStoppingApp)
 			return;
 
+		// Other version managers can still be sending newer versions. The end of each delay checks again, and the next dependency pass checks
+		// when a delay ends without checking.
+		if (mp_nAutoUpdateDelays)
+		{
+			mp_bPendingAutoUpdate = true;
+			return;
+		}
+
 		bool bReschedule = false;
 		for (auto &pApplication : mp_Applications)
 		{

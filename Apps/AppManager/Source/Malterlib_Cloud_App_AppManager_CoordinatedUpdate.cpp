@@ -420,6 +420,10 @@ namespace NMib::NCloud::NAppManager
 
 		CRemoteApplicationWithTypeKey RemoteKey(*_pState->m_pApplication, _pState->m_bBypassCoordination);
 
+		// The agent distributions of all platforms share the update group and source of the host's self-update, but each platform has builds of
+		// its own, so a failure of another platform doesn't hold this one.
+		CStr AgentPlatform = _pState->m_pApplication->f_AgentDistributionPlatform();
+
 		TCSharedPointerSupportWeak<COnAppUpdateInfoChange> pOnAppUpdateInfoChange = fg_Construct();
 		mp_OnAppUpdateInfoChange[pOnAppUpdateInfoChange];
 
@@ -478,6 +482,9 @@ namespace NMib::NCloud::NAppManager
 						if (RemoteKey != CRemoteApplicationWithTypeKey(AppInfo.m_AppInfo, false))
 							continue;
 
+						if (!AgentPlatform.f_IsEmpty() && AppInfo.m_AppInfo.m_VersionID.m_Platform != AgentPlatform)
+							continue;
+
 						if (fg_IsSameVersion(AppInfo.m_AppInfo.m_VersionID, AppInfo.m_AppInfo.m_VersionTime, _pState->m_VersionID, _pState->m_VersionTime))
 							continue; // Already installed this version
 
@@ -505,6 +512,9 @@ namespace NMib::NCloud::NAppManager
 				{
 					auto &Application = *pApplication;
 					if (RemoteKey != CRemoteApplicationWithTypeKey(Application, _pState->m_bBypassCoordination && pApplication == _pState->m_pApplication))
+						continue;
+
+					if (!AgentPlatform.f_IsEmpty() && Application.m_LastInstalledVersionFinished.m_Platform != AgentPlatform)
 						continue;
 
 					if (fg_IsSameVersion(Application.m_LastInstalledVersionFinished, Application.m_LastInstalledVersionInfoFinished.m_Time, _pState->m_VersionID, _pState->m_VersionTime))
