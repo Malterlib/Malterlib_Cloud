@@ -191,7 +191,14 @@ that match an OS without one fail the installation. On Arch Linux, which support
 missing package upgrades the whole system. The dependencies of the AppManager's own distribution are the tools of the
 host monitor of its agents, so the host doesn't install them for a self update source, and an agent that can't install them still
 launches the applications of its environment. An installation inside a container or VM holds back environment
-stops, and the launches and scripts that wait for it, for at most an hour.
+stops, and the launches and scripts that wait for it, for at most an hour. A shutdown ends the
+installations that run, with their processes. The next installation runs only the repair of the package manager: on
+Debian and Ubuntu, when dpkg was interrupted, which `dpkg --audit` or the numbered entries of `/var/lib/dpkg/updates`
+show, `dpkg --configure -a` and then `apt-get -f install`, also when every declared package is installed, and the other package managers install the packages that are still missing. A package
+that a package manager counted as installed before its install script finished stays as it is, and a pacman that a
+shutdown ended leaves the lock of its database, which pacman refuses to run with, naming the lock, until an
+administrator removes it. The host monitor runs the same apt repair when dpkg was interrupted, also when its automatic
+update settings call for no update, and then runs only the repair.
 
 Agents in containers and VMs run their own host monitor, configured from the host's automatic update settings: they
 patch the environment's OS and ask the host to restart the environment when an update needs it. The host restarts it

@@ -435,6 +435,20 @@ void CAppManager_Environment_Tests::f_DoTests()
 				.f_Timeout(g_Timeout, "Timed out creating package")
 			;
 
+			// The AppManager tells its change subscribers when the status of the application changes
+			TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+			auto ChangeSubscription = co_await CAppManagerTestHelper::fs_SignalApplicationChanges(Interface, pChanges).f_Timeout(g_Timeout, "Timed out subscribing to application changes");
+			auto DestroyChangeSubscription = co_await fg_AsyncDestroy
+				(
+					[&]() -> TCFuture<void>
+					{
+						auto ToDestroy = fg_Move(ChangeSubscription);
+						co_await ToDestroy->f_Destroy();
+						co_return {};
+					}
+				)
+			;
+
 			auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
 				(
 					AppManagerInfo.m_RootDirectory / "AppManager"
@@ -449,14 +463,16 @@ void CAppManager_Environment_Tests::f_DoTests()
 			NTime::CStopwatch Stopwatch{true};
 			while (true)
 			{
+				umint Generation = pChanges->m_Generation;
 				auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
 				if (auto pApplication = Installed.f_FindEqual("DependenciesWithoutExecutable"))
 					Status = pApplication->m_Status;
 
-				if (Status == "No exe" || Status.f_Find("OS dependencies") >= 0 || Stopwatch.f_GetTime() > g_Timeout)
+				if (Status == "No exe" || Status.f_Find("OS dependencies") >= 0)
 					break;
 
-				co_await fg_Timeout(0.1);
+				if (!co_await pChanges->f_WaitForChange(Generation, g_Timeout - Stopwatch.f_GetTime()))
+					break;
 			}
 
 			DMibExpect(Status, ==, "No exe");

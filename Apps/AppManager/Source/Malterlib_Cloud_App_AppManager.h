@@ -898,6 +898,7 @@ namespace NMib::NCloud::NAppManager
 		void fp_ApplyPendingHostMonitorConfig();
 		static CStr fsp_GetOSDependenciesFingerprint(TCMap<CStr, TCVector<CStr>> const &_Dependencies);
 		TCFuture<void> fp_InstallOSDependencies(TCMap<CStr, TCVector<CStr>> _Dependencies);
+		TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fp_LaunchSimpleEndedAtShutdown(CProcessLaunchActor::CSimpleLaunch _Launch);
 		NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> fp_HostMonitorRebootNeededFunctor(NEncoding::CEJsonSorted const &_AutoUpdateConfig);
 
 		TCFuture<void> fp_StartApp(NEncoding::CEJsonSorted const _Params) override;
@@ -1552,6 +1553,8 @@ namespace NMib::NCloud::NAppManager
 		CActorSubscription mp_PatchingOSDependenciesSequence;                                         /// Holds the package-manager turn for the duration of automatic patching.
 		umint mp_HostMonitorGeneration = 0;                                                           /// In-flight callbacks from a replaced monitor abandon their results.
 		TCSet<CStr> mp_InstalledOSDependenciesFingerprints;                                           /// The set is scoped to this process.
+		TCMap<uint64, TCActor<CProcessLaunchActor>> mp_LaunchesEndedAtShutdown;                       /// Shutdown terminates the process trees of these launches.
+		uint64 mp_iLaunchEndedAtShutdown = 0;
 		CActorSubscription mp_MainDirectoryMonitorSubscription;
 		CActorSubscription mp_EnvironmentDataRootMonitorSubscription;                                 /// Monitors the environment-managed application storage volume when present.
 		CActorSubscription mp_MainConfigFileMonitorSubscription;
