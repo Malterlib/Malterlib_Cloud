@@ -1157,6 +1157,9 @@ void CAppManager_Environment_Tests::f_DoTests()
 							CFile::fs_WriteStringToFile(PackageDirectory / "RetriedUpdateVersionInfo.json", VersionInfo.f_ToString());
 						}
 
+						CFile::fs_CreateDirectory(TestDirectory / "Unversioned");
+						CFile::fs_WriteStringToFile(TestDirectory / "Unversioned/Recovery.txt", "Recovery");
+
 						// Fail the first update after it replaces its files so the retry has to migrate from the last completed version.
 						CFile::fs_WriteStringToFile
 							(
@@ -1333,6 +1336,20 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 			co_await ChangeSubscription->f_Destroy();
 
+			{
+				DMibTestPath("Unversioned Package Keeps The Last Migrated Version");
+
+				auto UnversionedResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-update-from-file", "--name", "RetriedUpdate", TestDirectory / "Unversioned"}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out updating application")
+				;
+				DMibExpect(UnversionedResult.m_ExitCode, ==, 0u);
+			}
+
 			uint32 RetriedUpdateExitCode = co_await fUpdate();
 			DMibExpect(RetriedUpdateExitCode, ==, 0u);
 
@@ -1350,6 +1367,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 					PreviousVersions
 					, ==
 					, "master/1.0.0\n"
+					"master/1.0.0\n"
 					"master/1.0.0\n"
 				)
 			;

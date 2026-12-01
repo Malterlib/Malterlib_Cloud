@@ -834,6 +834,12 @@ void CAppManager_General_Tests::f_DoTests()
 		}
 
 		{
+			DMibTestPath("Lower ID Published After Higher ID");
+			auto WantVersion = co_await fWantVersionAfterPublishing(fVersionID("master", 0, 9), 10.0);
+			DMibExpect(WantVersion, ==, fVersionID("master", 1, 1));
+		}
+
+		{
 			DMibTestPath("Package Of A Retried Offer");
 			auto RetriedVersionID = fVersionID("master", 1, 2);
 			auto WantVersion = co_await fWantVersionAfterPublishing(RetriedVersionID, 5.0, 2);

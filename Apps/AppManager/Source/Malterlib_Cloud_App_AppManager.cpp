@@ -480,6 +480,8 @@ namespace NMib::NCloud::NAppManager
 			if (auto *pValue = Pending.f_GetMember("UniqueUpdateID"))
 				PendingSelfUpdate.m_UniqueUpdateID = pValue->f_String();
 
+			// Startup consumes the record. A restart before startup records the result leaves the installed version unfinished, so automatic
+			// updates can install it again.
 			mp_State.m_StateDatabase.m_Data.f_RemoveMember("PendingSelfUpdateProcess");
 			bChangedDatabase = true;
 		}
@@ -611,17 +613,19 @@ namespace NMib::NCloud::NAppManager
 				// self-update, or a failure stage before state save or from startup through completion. Otherwise use the last finished version,
 				// including when a matching attempt has no recorded failure stage. A retry that failed before saving its files leaves the
 				// earlier attempt counted as migrated. Persisted state records only the last failure stage, so a post-update script that
-				// finishes after cancellation still counts as unfinished.
+				// finishes after cancellation still counts as unfinished. Without a recorded failure, the state can't tell whether an update that
+				// stopped after saving its files ran its post-update script, so the installed version counts as migrated.
 				bool bFailureOfInstalledVersion
 					= Application.m_LastTriedInstalledVersion == Application.m_LastInstalledVersion
 					&& Application.m_LastTriedInstalledVersionInfo.m_Time == Application.m_LastInstalledVersionInfo.m_Time
 					&& Application.m_LastTriedInstalledVersionInfo.m_RetrySequence == Application.m_LastInstalledVersionInfo.m_RetrySequence
 				;
-				// The self-update's post-update script runs before the restart that completes the update.
+				// The self-update's post-update script runs before the restart that completes the update. An explicit version update of an
+				// earlier AppManager records no version time.
 				bool bPendingSelfUpdateOfInstalledVersion
 					= PendingSelfUpdate.m_Name == Name
 					&& PendingSelfUpdate.m_VersionID == Application.m_LastInstalledVersion
-					&& PendingSelfUpdate.m_VersionTime == Application.m_LastInstalledVersionInfo.m_Time
+					&& (!PendingSelfUpdate.m_VersionTime.f_IsValid() || PendingSelfUpdate.m_VersionTime == Application.m_LastInstalledVersionInfo.m_Time)
 				;
 				bool bInstalledVersionMigrated
 					= !bFailureOfInstalledVersion
