@@ -1102,6 +1102,10 @@ namespace NMib::NCloud::NAppManager
 
 		mp_bStoppingApp = true;
 
+		// Package installs and image pulls end with their process trees, and later ones are refused.
+		for (auto &LaunchActor : mp_LaunchesEndedAtShutdown)
+			fg_TempCopy(LaunchActor)(&CProcessLaunchActor::f_TerminateProcessTree) > LogError.f_Warning("Failed to end a process launch at shutdown");
+
 		// Before a host reboot, arm a timer to initiate force-stop of container and VM guests if shutdown is still in progress at expiry.
 		CActorSubscription GuestLimitTimer;
 		TCFuture<void> GuestLimitForceStop;

@@ -305,7 +305,13 @@ namespace NMib::NCloud::NAppManager
 
 			co_await fp_EnsureEnvironmentStarted(pEnvironment);
 
-			co_await (fp_WaitForEnvironmentAgentConfiguration(pEnvironment) % "Cannot run update script: failed to configure the environment");
+			// Repeat if a settings change, such as a new OS dependency, queued another configuration while the wait was suspended. As at
+			// launch, a configuration that starts as the wait completes can't also fail before this coroutine resumes.
+			do
+			{
+				co_await (fp_WaitForEnvironmentAgentConfiguration(pEnvironment) % "Cannot run update script: failed to configure the environment");
+			}
+			while (pEnvironment->m_nPendingAgentConfigurations);
 
 			// The agent resolves application storage by name. A forced removal can let a new entry take that name.
 			if (_pApplication->m_bDeleted)
