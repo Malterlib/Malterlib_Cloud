@@ -600,8 +600,9 @@ namespace NMib::NCloud::NAppManager
 		if (!fp_UseOwnColimaSystem(_pEnvironment))
 			co_return {};
 
-		// Removal only needs a running VM, so defer dropping its shares until the next start.
-		if (_pEnvironment->m_bRemoving && mp_bColimaSystemReady)
+		// Removal only needs a running VM, so defer dropping its shares until the next start. A restart in progress keeps the ready flag set
+		// while the VM is stopped, so wait for it below.
+		if (_pEnvironment->m_bRemoving && mp_bColimaSystemReady && !mp_bColimaSystemStarting)
 			co_return {};
 
 		// A container that escapes to the Colima VM can reach every share. Share only read-only agent directories, backing-image directories and
@@ -646,7 +647,8 @@ namespace NMib::NCloud::NAppManager
 		ConfigFingerprint += "MemoryMB={}\n"_f << mp_ColimaMemoryMB;
 		ConfigFingerprint += "DiskGB={}\n"_f << mp_ColimaDiskGB;
 
-		if (mp_bColimaSystemReady && mp_ColimaConfigFingerprint == ConfigFingerprint)
+		// The fingerprint of a restart in progress is recorded only when it finishes, so wait for it below.
+		if (mp_bColimaSystemReady && !mp_bColimaSystemStarting && mp_ColimaConfigFingerprint == ConfigFingerprint)
 			co_return {};
 
 		if (mp_bColimaSystemStarting)
@@ -785,7 +787,8 @@ namespace NMib::NCloud::NAppManager
 			{
 				for (auto &pEnvironment : RestartEnvironments)
 				{
-					if (pEnvironment->m_bDeleted || pEnvironment->m_bStoppedManually)
+					// A removal or a container replacement after a pull decides itself whether the environment runs again.
+					if (pEnvironment->m_bDeleted || pEnvironment->m_bStoppedManually || pEnvironment->m_bRemoving || pEnvironment->m_bReplacingContainerAfterPull)
 						continue;
 
 					fp_EnsureEnvironmentStarted(pEnvironment) > [this, Name = pEnvironment->m_Name](TCAsyncResult<void> &&_Result)
@@ -806,7 +809,9 @@ namespace NMib::NCloud::NAppManager
 			bRunning = Status && Status->m_ExitCode == 0;
 		}
 
-		// Keep the current shares during removal to avoid restarting every other Colima environment.
+		// Keep the current shares during removal to avoid restarting every other Colima environment. A later start or pull of any Colima
+		// environment applies the shares that a removal left, so it can restart environments its caller has no access to; the caller only chooses
+		// when that restart happens.
 		if (bRunning && _pEnvironment->m_bRemoving)
 			ConfigFingerprint = Prepared.m_PreviousConfig;
 
@@ -829,7 +834,16 @@ namespace NMib::NCloud::NAppManager
 
 				for (auto &pEnvironment : RestartEnvironments)
 				{
-					co_await fp_WaitForEnvironmentIdle(pEnvironment);
+					// An environment restarted while this loop was suspended waits for this operation before it acquires the runtime, so stopping
+					// it would deadlock. The idle wait suspends too, so check again after it.
+					if (pEnvironment->m_bStarting && !pEnvironment->m_bStartEnsuredContainerSystem)
+						continue;
+
+					co_await fp_WaitForEnvironmentIdle(pEnvironment, fp64::fs_Inf(), true);
+
+					if (pEnvironment->m_bStarting && !pEnvironment->m_bStartEnsuredContainerSystem)
+						continue;
+
 					co_await fp_StopEnvironmentInternal(pEnvironment);
 				}
 
@@ -1385,6 +1399,7 @@ namespace NMib::NCloud::NAppManager
 			if (!bHasRoot)
 				co_return {};
 
+			// The cleanup runs the configured image. When the runtime can't get it, the removal fails and keeps the data for a retry.
 			CProcessLaunchActor::CSimpleLaunch SimpleLaunch
 				(
 					fp_BuildContainerCommandParams
@@ -1712,6 +1727,8 @@ namespace NMib::NCloud::NAppManager
 
 		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
 
+		// A failed inspection counts as a missing container. The removal that follows fails as well unless the runtime recovers in between, and
+		// recreating the container discards only its file system outside the storage.
 		co_return Result && Result->m_ExitCode == 0;
 	}
 

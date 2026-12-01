@@ -1838,6 +1838,23 @@ namespace NMib::NCloud::NAppManager
 		if (!pFindEnvironment)
 			co_return Auditor.f_Exception(fg_Format("No such environment '{}'", _Name));
 
+		// Like adding one, removing a Colima environment changes the shared Colima VM's mounts, and the next start restarts the environments
+		// running in it to drop its directories.
+		if (fp_UseOwnColimaSystem(*pFindEnvironment))
+		{
+			co_await fp_CheckEnvironmentRestartAccess
+				(
+					fp_RunningColimaEnvironmentNames(_Name)
+					, "Restart environments to stop sharing the directories of a colima environment in AppManager"
+					, _CallingHostInfo
+				)
+			;
+
+			pFindEnvironment = mp_Environments.f_FindEqual(_Name);
+			if (!pFindEnvironment)
+				co_return Auditor.f_Exception(fg_Format("No such environment '{}'", _Name));
+		}
+
 		for (auto &pApplication : mp_Applications)
 		{
 			if (pApplication->m_Settings.m_LaunchEnvironment == _Name)
@@ -2282,7 +2299,8 @@ namespace NMib::NCloud::NAppManager
 
 		co_await (fp_EnsureContainerSystem(pEnvironment) % "Failed to start the container system" % Auditor);
 
-		// A failed image pull must leave the existing container in place.
+		// A failed image pull must leave the existing container in place. An image changed in the settings during the pull recreates the container
+		// at its next start anyway, so the replacement doesn't check that the pulled image is still the configured one.
 		co_await (fp_PullEnvironmentContainerImage(pEnvironment) % "Failed to pull environment image" % Auditor);
 
 		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
@@ -2458,7 +2476,9 @@ namespace NMib::NCloud::NAppManager
 	// and VM environments, count work waiting only for the guest until the earlier of that deadline and the limit measured from this wait's
 	// start. The cutoff applies even to work that starts during this wait, including standalone scripts, and leaves the underlying deferrals
 	// intact. Active file applies retain their own timeouts.
-	TCFuture<void> CAppManagerActor::fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd)
+	// With _bOnlyWhileHoldingContainerSystem, the wait ends when the environment is neither started nor starting past the shared container
+	// system, since nothing of it runs in the shared VM then and its applications' launches wait for the Colima restart that waits here.
+	TCFuture<void> CAppManagerActor::fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd, bool _bOnlyWhileHoldingContainerSystem)
 	{
 		auto CheckDestroy = co_await f_CheckDestroyedOnResume();
 
@@ -2470,6 +2490,9 @@ namespace NMib::NCloud::NAppManager
 		while (true)
 		{
 			if (_pEnvironment->m_bDeleted)
+				co_return {};
+
+			if (_bOnlyWhileHoldingContainerSystem && !(_pEnvironment->m_bStarting ? _pEnvironment->m_bStartEnsuredContainerSystem : _pEnvironment->m_bStarted))
 				co_return {};
 
 			fp64 Now = CAppManagerGuestDeferral::fs_Now();
@@ -3750,7 +3773,17 @@ namespace NMib::NCloud::NAppManager
 
 	// Bind-mounting closed encrypted storage exposes the unencrypted mount point. Require all configured mounts to be ready before starting. A
 	// stopped container with a different mount list will be recreated from its new fingerprint.
-	bool CAppManagerActor::fp_EnvironmentMountsReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity)
+	// _pOpeningEncryption is a root application whose launch opens its encryption before it starts the environment. The mounts in its storage
+	// and in the storage of its children don't wait, and the start of the environment checks the mounts again. Extra mounts into the storage of
+	// another encrypted root application are not supported: such an environment waits until that application is launched.
+	auto CAppManagerActor::fp_EnvironmentMountsReady
+		(
+			CEnvironment const &_Environment
+			, CStr &o_Error
+			, CAppManagerInterface::EStatusSeverity &o_Severity
+			, CApplication const *_pOpeningEncryption
+		)
+		-> bool
 	{
 		if (_Environment.m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Container)
 			return true;
@@ -3759,6 +3792,10 @@ namespace NMib::NCloud::NAppManager
 		{
 			auto &Application = *pApplication;
 			if (!Application.f_NeedsEncryption() || (Application.f_EncryptionOpened() && !Application.f_EncryptionClosing()))
+				continue;
+
+			CApplication const *pRootApplication = Application.f_IsChildApp() ? Application.m_pParentApplication : &Application;
+			if (_pOpeningEncryption && pRootApplication == _pOpeningEncryption)
 				continue;
 
 			CStr Directory = Application.f_GetDirectory();
@@ -4545,7 +4582,8 @@ namespace NMib::NCloud::NAppManager
 				}
 
 				// An encryption close detects an overlapping start only after its mounts are recorded. Recheck storage after recording the
-				// mounts and launch without suspending again.
+				// mounts and launch without suspending again. The check reads the extra mounts of the settings: an administrator doesn't remove
+				// an extra mount and close its storage while the environment starts.
 				{
 					CStr Error;
 					CAppManagerInterface::EStatusSeverity Severity;

@@ -21,6 +21,19 @@ namespace NMib::NCloud::NAppManager
 		return Return;
 	}
 
+	// Whether the next launch of this application opens its encryption: a root application with encrypted storage that isn't closing and isn't
+	// prevented from launching.
+	bool CAppManagerActor::CApplication::f_LaunchOpensEncryption() const
+	{
+		return !f_IsChildApp()
+			&& !m_Settings.m_EncryptionStorage.f_IsEmpty()
+			&& !m_bClosingEncryption
+			&& !m_bPreventLaunch_User
+			&& !m_bPreventLaunch_Update
+			&& !m_bPreventLaunch_DelayAfterFailure
+		;
+	}
+
 	bool CAppManagerActor::CApplication::f_DependenciesSatisfied(CStr &o_State, CAppManagerInterface::EStatusSeverity &o_Severity, bool &o_bNeedsEncryption) const
 	{
 		if (m_bPreventLaunch_User)
@@ -54,14 +67,15 @@ namespace NMib::NCloud::NAppManager
 				return false;
 			}
 
-			// The environment cannot start until its storage is available. Opening the encryption updates the dependencies.
+			// The environment cannot start until its storage and mounts are available. Opening an encryption updates the dependencies.
 			CStr StorageError;
 			CAppManagerInterface::EStatusSeverity StorageSeverity;
 
 			// The launch of a root application opens its encryption before it starts the environment, and nothing else opens it after a restart,
-			// so the launch must not wait for storage under that encryption. A closing encryption must finish closing first.
+			// so the launch must not wait for storage or mounts under that encryption. A closing encryption must finish closing first.
+			bool bLaunchOpensEncryption = f_LaunchOpensEncryption();
 			bool bLaunchOpensStorage = false;
-			if (pEnvironment && !f_IsChildApp() && !m_Settings.m_EncryptionStorage.f_IsEmpty() && !m_bClosingEncryption)
+			if (pEnvironment && bLaunchOpensEncryption)
 			{
 				auto pEnvironmentParent = m_pThis->fp_GetEnvironmentParentApplication(**pEnvironment);
 				CApplication const *pStorageApplication = pEnvironmentParent.f_Get();
@@ -71,7 +85,15 @@ namespace NMib::NCloud::NAppManager
 				bLaunchOpensStorage = pStorageApplication == this;
 			}
 
-			if (pEnvironment && !bLaunchOpensStorage && !m_pThis->fp_EnvironmentStorageReady(**pEnvironment, StorageError, StorageSeverity))
+			if
+			(
+				pEnvironment
+				&&
+				(
+					(!bLaunchOpensStorage && !m_pThis->fp_EnvironmentStorageReady(**pEnvironment, StorageError, StorageSeverity))
+					|| !m_pThis->fp_EnvironmentMountsReady(**pEnvironment, StorageError, StorageSeverity, bLaunchOpensEncryption ? this : nullptr)
+				)
+			)
 			{
 				o_State = fg_Format("Waiting for the storage of environment '{}': {}", m_Settings.m_LaunchEnvironment, StorageError);
 				o_Severity = StorageSeverity;
