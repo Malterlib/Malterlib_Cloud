@@ -26,10 +26,13 @@ namespace NMib::NCloud
 
 #include "Malterlib_Cloud_HostMonitor_Database.h"
 
+namespace NMib::NProcess
+{
+	struct CProcessLaunchActor;
+}
+
 namespace NMib::NCloud
 {
-	TCFuture<void> fg_RunApt(CStr _Application, TCVector<CStr> _Params);
-
 	struct CHostMonitor::CInternal : public CActorInternal
 	{
 		enum ESensorType
@@ -103,6 +106,7 @@ namespace NMib::NCloud
 
 		TCFuture<CActorSubscription> f_MonitorPath(CMonitorPathOptions _Options, bool _bUpdateDiskSpace);
 		TCFuture<void> f_Cleanup();
+		void f_EndPatching();
 
 		TCFuture<void> f_PeriodicUpdate();
 		TCFuture<void> f_PeriodicUpdate_Diskspace(bool _bCanSkip);
@@ -111,11 +115,15 @@ namespace NMib::NCloud
 		TCFuture<bool> f_PeriodicUpdate_Patch_OsVersion();
 		TCFuture<bool> f_PeriodicUpdate_Patch_ExpectedOsVersion();
 		TCFuture<bool> f_PeriodicUpdate_Patch_PatchStatus();
+		TCFuture<void> f_PeriodicUpdate_Patch_SaveState();
 		TCFuture<void> f_PeriodicUpdate_Memory(bool _bCanSkip);
 
 		TCFuture<bool> f_Patch_RebootNeeded();
 		TCFuture<CPatchesNeeded> f_Patch_PatchesNeeded(bool _bRefreshPackageIndexes);
 		TCFuture<void> f_Patch_InstallPatches();
+		TCFuture<void> f_Patch_RepairDpkg();
+		TCFuture<bool> f_Patch_DpkgRecoveryNeeded();
+		TCFuture<CStr> f_RunApt(CStr _Application, TCVector<CStr> _Params);
 
 		CExceptionPointer f_ConfigFile_CheckFilePrerequisites(CMonitoredConfigFile * &o_pConfigFile, CStr const &_ConfigID, CStr const &_FileName);
 
@@ -158,7 +166,10 @@ namespace NMib::NCloud
 		TCOptional<CDistributedAppSensorReporter::CSensorReporter> m_OsVersionStatusReporter;
 		TCOptional<CDistributedAppSensorReporter::CSensorReporter> m_OsPatchStatusReporter;
 		TCOptional<CStopwatch> m_PatchStopwatch;
-		bool m_bPatchesInstalledWithExternalKernel = false; // The installed patches require an environment restart to take effect.
+		bool m_bPatchesInstalledWithExternalKernel = false;                             // The installed patches require an environment restart to take effect.
+		TCMap<uint64, TCActor<NProcess::CProcessLaunchActor>> m_PackageManagerLaunches; // The end of the patching terminates the process trees of these launches
+		uint64 m_iPackageManagerLaunch = 0;
+		bool m_bPatchingEnded = false;
 		CCloudManager::CExpectedVersions m_ExpectedOsVersions;
 		CDistributedAppSensorReporter::CVersion m_CurrentOsVersion;
 

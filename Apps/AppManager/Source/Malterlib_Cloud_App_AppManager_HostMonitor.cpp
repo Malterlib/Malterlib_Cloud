@@ -72,6 +72,21 @@ namespace NMib::NCloud::NAppManager
 						co_return DMibErrorInstance("The host monitor was replaced");
 					}
 
+					// Settings that a newer configuration from the host supersedes don't start patching, which would hold the replacement until it
+					// ended. The newer configuration replaces the monitor or confirms its settings.
+					if (mp_iHostMonitorConfigRequest != mp_iHostMonitorConfigRequestOfMonitor)
+					{
+						co_await Sequence->f_Destroy();
+						co_return DMibErrorInstance("A newer host monitor configuration is pending");
+					}
+
+					// Shutdown ends the patching, so patching doesn't start once the shutdown of the distributed app began
+					if (mp_State.m_bStoppingApp || mp_bStoppingApp)
+					{
+						co_await Sequence->f_Destroy();
+						co_return DMibErrorInstance("The AppManager is shutting down");
+					}
+
 					mp_PatchingOSDependenciesSequence = fg_Move(Sequence);
 				}
 				else if (mp_PatchingOSDependenciesSequence)
@@ -96,6 +111,16 @@ namespace NMib::NCloud::NAppManager
 					fp_ApplyPendingHostMonitorConfig();
 
 				auto Result = co_await fp_ReportEnvironmentBusyToHost().f_Wrap();
+
+				// A configuration that arrives while the host admits patching waits for the patching to end, so settings that it superseded meanwhile
+				// don't start it either
+				if (Result && _bPatching && mp_iHostMonitorConfigRequest != mp_iHostMonitorConfigRequestOfMonitor)
+				{
+					// An exception can only be set on an empty result
+					Result.f_Clear();
+					Result.f_SetException(DMibErrorInstance("A newer host monitor configuration is pending"));
+				}
+
 				if (!Result && _bPatching && Generation == mp_HostMonitorGeneration)
 				{
 					mp_bEnvironmentPatching = false;
@@ -111,13 +136,32 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
+		// The settings that admitted patching can be superseded while the host monitor probes dpkg, which it does after the admission, under the
+		// package manager turn, and while it repairs dpkg and refreshes the indexes before an upgrade. The end of the patching applies the newer
+		// configuration. A shutdown that begins meanwhile ends the patching, so no new repair or upgrade starts after it.
+		Config.m_fCheckPatchingAdmitted = g_ActorFunctor / [this, Generation = mp_HostMonitorGeneration]() -> TCFuture<void>
+			{
+				if (Generation != mp_HostMonitorGeneration)
+					co_return DMibErrorInstance("The host monitor was replaced");
+
+				if (mp_iHostMonitorConfigRequest != mp_iHostMonitorConfigRequestOfMonitor)
+					co_return DMibErrorInstance("A newer host monitor configuration is pending");
+
+				if (mp_State.m_bStoppingApp || mp_bStoppingApp)
+					co_return DMibErrorInstance("The AppManager is shutting down");
+
+				co_return {};
+			}
+		;
+
 		if (mp_bEnvironmentAgent)
 		{
 			// A container uses the kernel of its host or outer VM, so skip the kernel reboot check.
 			Config.m_bKernelManagedExternally = mp_bEnvironmentContainer;
 
 			// Treat missing apt-check as unknown in containers and guests configured to install patches automatically. The agent's Ubuntu
-			// dependencies supply it. Local agents receive no automatic patch settings.
+			// dependencies supply it. Local agents receive no automatic patch settings. A monitor-only guest without apt-check reports its
+			// patches like a host without it.
 			Config.m_bPatchCheckRequired
 				= mp_bEnvironmentContainer
 				|| fg_IsSet(Config.m_AutomaticUpdateFlags, CHostMonitor::EAutomaticUpdatesFlag::mc_NormalUpdates)
@@ -131,8 +175,14 @@ namespace NMib::NCloud::NAppManager
 			;
 
 			// Containers lack a timer to refresh package indexes. The patch check needs fresh indexes even in monitor-only mode. Report pending
-			// patches as unknown when the required check is unavailable or the index refresh fails.
+			// patches as unknown when the required check is unavailable or the index refresh fails. A read-only container can't refresh its
+			// indexes and is patched by replacing its image, so its pending patches are unknown.
 			Config.m_bRefreshPackageIndexes = mp_bEnvironmentContainer;
+
+			// A Local agent shares the package manager of the host, whose AppManager repairs it under its own package manager turn. The root of a
+			// read-only container is its image unchanged, which nothing in the container can leave with an interrupted installation, so it never
+			// needs a repair.
+			Config.m_bRepairPackageManager = !mp_bEnvironmentLocal;
 		}
 
 #ifndef DPlatformFamily_Linux
@@ -207,12 +257,17 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	TCFuture<void> CAppManagerActor::fp_ConfigureHostMonitorFromHost(CStr _AutoUpdateConfig)
+	TCFuture<void> CAppManagerActor::fp_ConfigureHostMonitorFromHost(CStr _AutoUpdateConfig, uint64 _iRequest)
 	{
 		auto SequenceSubscription = co_await mp_HostMonitorConfigureSequencer.f_Sequence();
 
+		// A configuration that waited for patching to end can get its turn after a newer one, which then applies
+		if (_iRequest != mp_iHostMonitorConfigRequest)
+			co_return {};
+
 		if (mp_HostMonitor && _AutoUpdateConfig == mp_AppliedHostMonitorConfig)
 		{
+			mp_iHostMonitorConfigRequestOfMonitor = _iRequest;
 			mp_PendingHostMonitorConfig.f_Clear();
 			co_return {};
 		}
@@ -222,6 +277,7 @@ namespace NMib::NCloud::NAppManager
 		{
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Restarting the host monitor with a changed configuration from the environment host once its patching ends");
 			mp_PendingHostMonitorConfig = fg_Move(_AutoUpdateConfig);
+			mp_iPendingHostMonitorConfigRequest = _iRequest;
 			co_return {};
 		}
 
@@ -247,7 +303,8 @@ namespace NMib::NCloud::NAppManager
 			mp_EnvironmentDataRootMonitorSubscription = {};
 			mp_MainConfigFileMonitorSubscription = {};
 
-			// The old restart timer reflects settings that no longer apply.
+			// The old restart timer reflects settings that no longer apply. A container restart that only the old monitor still needs is dropped:
+			// configuration changes are rare, and the next upgrade that changes files requests it again.
 			if (mp_RebootScheduleTimerSubscrption)
 			{
 				co_await fg_Exchange(mp_RebootScheduleTimerSubscrption, nullptr)->f_Destroy().f_Wrap()
@@ -257,8 +314,16 @@ namespace NMib::NCloud::NAppManager
 			mp_bRebootScheduled = false;
 
 			co_await fg_Move(mp_HostMonitor).f_Destroy().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to destroy the host monitor");
+
+			// A newer configuration that came during the teardown starts the replacement with its own settings once this returns
+			if (_iRequest != mp_iHostMonitorConfigRequest)
+				co_return {};
 		}
 
+		// The monitor can patch during its initialization, so its settings are recorded with its request before it starts. A configuration
+		// received meanwhile is compared with them and gets a new request unless it equals them.
+		mp_iHostMonitorConfigRequestOfMonitor = _iRequest;
+		mp_AppliedHostMonitorConfig = _AutoUpdateConfig;
 		auto InitResult = co_await fp_InitHostMonitor(fg_Move(Config)).f_Wrap();
 		if (!InitResult)
 		{
@@ -268,8 +333,6 @@ namespace NMib::NCloud::NAppManager
 
 			co_return InitResult.f_GetException();
 		}
-
-		mp_AppliedHostMonitorConfig = _AutoUpdateConfig;
 
 		DMibLogWithCategory
 			(
@@ -291,7 +354,9 @@ namespace NMib::NCloud::NAppManager
 		CStr Config = fg_Move(*mp_PendingHostMonitorConfig);
 		mp_PendingHostMonitorConfig.f_Clear();
 
-		fp_ConfigureHostMonitorFromHost(fg_Move(Config)) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to configure the host monitor from the environment host");
+		fp_ConfigureHostMonitorFromHost(fg_Move(Config), mp_iPendingHostMonitorConfigRequest)
+			> fg_LogError("Malterlib/Cloud/AppManager", "Failed to configure the host monitor from the environment host")
+		;
 	}
 
 	void CAppManagerActor::fp_BuildCommandLine_HostMonitor(CDistributedAppCommandLineSpecification &o_CommandLine)

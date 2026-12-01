@@ -7,6 +7,8 @@
 
 namespace NMib::NCloud
 {
+	// Activity that resumes within the limit after the previous activity finished continues its budget, so a guest can't extend its deferral
+	// by toggling its reports. Work that starts late in a budget gets the rest of it.
 	void CAppManagerGuestDeferral::f_Update(bool _bActive, fp64 _Now)
 	{
 		if (_bActive == m_bActive)

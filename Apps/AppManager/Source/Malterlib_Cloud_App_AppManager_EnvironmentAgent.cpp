@@ -193,6 +193,8 @@ namespace NMib::NCloud::NAppManager
 	}
 	DMibDistributedStreamImplement(CAppManagerEnvironmentInterface::CApplicationStateChange);
 
+	// An agent can run an older build than its host until it updates, so a change to a released layout raises the EProtocolVersion_Min of
+	// the interface or streams the new fields only for a newer protocol version.
 	template <typename tf_CStream>
 	void CAppManagerEnvironmentInterface::CAgentConfig::f_Stream(tf_CStream &_Stream)
 	{
@@ -1587,7 +1589,18 @@ namespace NMib::NCloud::NAppManager
 		if (!pThis->mp_bEnvironmentAgent)
 			co_return DMibErrorInstance("Not running as an environment agent");
 
-		// The monitor can run without the agent's OS dependencies. Leave a failed installation retryable by the next configuration.
+		// Configurations overlap while they install packages, so a configuration that a newer one overtook must not apply its older monitor
+		// settings. The host sends them in order on one connection. The request number of the monitor is taken on receipt too, so monitor
+		// settings that patching deferred don't apply once a newer configuration arrived. A configuration with the monitor settings in use, and
+		// none newer pending, keeps the request number, so a change of only the OS dependencies doesn't end a patch pass that is admitted.
+		umint ConfigurationSequence = ++pThis->mp_AgentConfigurationSequence;
+		bool bMonitorSettingsInUse
+			= pThis->mp_HostMonitor && pThis->mp_iHostMonitorConfigRequest == pThis->mp_iHostMonitorConfigRequestOfMonitor && _Config.m_AutoUpdateConfig == pThis->mp_AppliedHostMonitorConfig
+		;
+		uint64 iRequest = bMonitorSettingsInUse ? pThis->mp_iHostMonitorConfigRequest : ++pThis->mp_iHostMonitorConfigRequest;
+
+		// The monitor can run without the agent's OS dependencies. Leave a failed installation retryable by the next configuration. Launches
+		// wait for the configuration while it installs them, which a standard setup finishes well within the configuration's hour.
 		if (!_Config.m_AgentOSDependencies.f_IsEmpty())
 		{
 			CStr Fingerprint = fsp_GetOSDependenciesFingerprint(_Config.m_AgentOSDependencies);
@@ -1612,8 +1625,11 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		// Applications can run without the monitor. A later configuration can retry failed setup.
-		if (auto Result = co_await pThis->fp_ConfigureHostMonitorFromHost(fg_Move(_Config.m_AutoUpdateConfig)).f_Wrap(); !Result)
-			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to configure the host monitor of the environment agent: {}", Result.f_GetExceptionStr());
+		if (ConfigurationSequence == pThis->mp_AgentConfigurationSequence)
+		{
+			if (auto Result = co_await pThis->fp_ConfigureHostMonitorFromHost(fg_Move(_Config.m_AutoUpdateConfig), iRequest).f_Wrap(); !Result)
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to configure the host monitor of the environment agent: {}", Result.f_GetExceptionStr());
+		}
 
 		// The host loses the update state on disconnect, so report it again on configuration after reconnect.
 		if (pThis->mp_bEnvironmentPatching || pThis->mp_nEnvironmentOSDependencyInstalls)
@@ -1753,7 +1769,9 @@ namespace NMib::NCloud::NAppManager
 	}
 
 	// An admitted update defers host reboot until completion or disconnection. For container and VM agents, the guest deadline also ends the
-	// deferral. Refuse new updates once environment stop, host reboot or AppManager shutdown has begun.
+	// deferral. Refuse new updates once environment stop or host reboot has begun, or AppManager shutdown has finished waiting for application
+	// updates and installs. Until then, shutdown admits them because an update or install it waits for can launch in the guest and need an
+	// installation.
 	TCFuture<void> CAppManagerActor::CAppManagerEnvironmentHostInterfaceImplementation::f_ReportEnvironmentUpdateState(bool _bUpdating, CStr _Description)
 	{
 		auto pThis = m_pThis;
@@ -1762,12 +1780,13 @@ namespace NMib::NCloud::NAppManager
 		if (!pEnvironment)
 			co_return DErrorInstance("Environment agent not associated with your host");
 
-		// A stop waiting for startup to abort may not yet have set m_bStopping or closed update admission.
+		// A stop waiting for startup to abort may not yet have set m_bStopping or closed update admission. A guest that is already busy keeps
+		// admission for work queued behind its current work, within its guest deferral.
 		if
 		(
 			_bUpdating
 			&& pEnvironment->m_AgentUpdateInProgress.f_IsEmpty()
-			&& (pEnvironment->m_bStopping || pEnvironment->m_bStartAbortRequested || pEnvironment->m_nUpdateAdmissionClosed || pThis->mp_bRebooting || pThis->mp_bStoppingApp)
+			&& (pEnvironment->m_bStopping || pEnvironment->m_bStartAbortRequested || pEnvironment->m_nUpdateAdmissionClosed || pThis->mp_bRebooting)
 		)
 		{
 			co_return DErrorInstance("The environment is stopping");
@@ -1780,7 +1799,8 @@ namespace NMib::NCloud::NAppManager
 		else
 			pEnvironment->f_SetAgentUpdateInProgress({});
 
-		// The guest can report at any rate, so log only state changes.
+		// The guest can report at any rate, so log only state changes. Its application status reports also reach host storage at the rate it
+		// sends them, so limiting the rate of one kind of report would not bound what a compromised guest writes.
 		if (pEnvironment->m_AgentUpdateInProgress == PreviousState)
 			co_return {};
 
@@ -1798,7 +1818,8 @@ namespace NMib::NCloud::NAppManager
 	}
 
 	// Schedules a restart for when the environment is idle. The reply acknowledges scheduling. The restart first stops dependent applications
-	// wherever they run, so an administrator who configures those dependencies ties their uptime to environment restarts.
+	// wherever they run, so an administrator who configures those dependencies ties their uptime to environment restarts. The guest applies its
+	// reboot schedule and loop guard itself; the host doesn't, since a guest can restart or stop its own OS at any time anyway.
 	TCFuture<void> CAppManagerActor::CAppManagerEnvironmentHostInterfaceImplementation::f_RequestEnvironmentRestart(CStr _Reason)
 	{
 		auto pThis = m_pThis;

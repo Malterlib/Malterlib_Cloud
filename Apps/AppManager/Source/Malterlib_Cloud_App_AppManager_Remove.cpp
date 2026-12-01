@@ -3,6 +3,7 @@
 
 #include <Mib/Encoding/JsonShortcuts>
 #include <Mib/Concurrency/AsyncDestroy>
+#include <Mib/Concurrency/LogError>
 #include <Mib/Cryptography/RandomID>
 #include "Malterlib_Cloud_App_AppManager.h"
 
@@ -45,6 +46,28 @@ namespace NMib::NCloud::NAppManager
 
 		auto pApplicationPtr = *pApplication;
 
+		// A removal of environment storage can start a manually stopped environment. The stop waits for guest work, up to the guest deadline, so
+		// it runs in the background of the AppManager once the removal ended, also when the removal fails, and the removal returns its result
+		// without waiting for it.
+		TCSharedPointer<CEnvironment> pStopEnvironmentAfterRemoval;
+		auto StopEnvironmentAfterRemoval = co_await fg_AsyncDestroy
+			(
+				[pThis, &pStopEnvironmentAfterRemoval]() -> TCFuture<void>
+				{
+					auto pEnvironment = fg_Move(pStopEnvironmentAfterRemoval);
+
+					if (pEnvironment)
+					{
+						pThis->fp_StopEnvironmentAfterStorageRemoval(fg_Move(pEnvironment))
+							> fg_LogError("Malterlib/Cloud/AppManager", "Failed to stop the environment after removing the application storage")
+						;
+					}
+
+					co_return {};
+				}
+			)
+		;
+
 		CActorSubscription InProgressScope;
 		if (!_bForce)
 			InProgressScope = co_await (pThis->fp_SetInProgressWithWait(pApplicationPtr, "Remove") % Auditor);
@@ -85,6 +108,8 @@ namespace NMib::NCloud::NAppManager
 		// --force-install if retained files other than staging and reserved directories are present.
 		if (_bDeleteApplicationData)
 		{
+			pStopEnvironmentAfterRemoval = pRemoteStorageEnvironment;
+
 			auto RemoveStorageResult = co_await pThis->fp_RemoveApplicationEnvironmentStorage(pApplicationPtr).f_Wrap();
 			if (!RemoveStorageResult && !_bForce)
 			{

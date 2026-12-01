@@ -125,7 +125,7 @@ namespace NMib::NCloud
 				}
 
 				// Use strict error mode because a repository refresh can otherwise warn and leave stale or missing indexes.
-				auto RefreshResult = co_await fg_RunApt("apt-get", {"-o", "APT::Update::Error-Mode=any", "update"}).f_Wrap();
+				auto RefreshResult = co_await f_RunApt("apt-get", {"-o", "APT::Update::Error-Mode=any", "update"}).f_Wrap();
 
 				if (Turn)
 					co_await fg_Exchange(Turn, nullptr)->f_Destroy().f_Wrap() > fg_LogError("Malterlib/Cloud/HostMonitor", "Failed to end the turn of the package manager");
@@ -188,38 +188,85 @@ namespace NMib::NCloud
 			}
 		;
 
+		// An interrupted dpkg is repaired also when the automatic update settings don't call for an upgrade, which then doesn't run.
+		bool bDpkgRecoveryNeeded = m_Config.m_bRepairPackageManager && co_await f_Patch_DpkgRecoveryNeeded();
+
 		auto PatchesNeeded = fPatchesNeeded(co_await f_Patch_PatchesNeeded(m_Config.m_bRefreshPackageIndexes).f_Wrap());
 
 		// Patch flags decide whether an upgrade starts. The actual dist-upgrade includes all packages.
-		if
-		(
-			(PatchesNeeded.m_nSecurityPatches && fg_IsSet(m_Config.m_AutomaticUpdateFlags, EAutomaticUpdatesFlag::mc_SecurityUpdates))
-			|| (PatchesNeeded.m_nNormalPatches && fg_IsSet(m_Config.m_AutomaticUpdateFlags, EAutomaticUpdatesFlag::mc_NormalUpdates))
-		)
+		auto fUpgradeCalledFor = [&](CPatchesNeeded const &_PatchesNeeded)
+			{
+				return (_PatchesNeeded.m_nSecurityPatches && fg_IsSet(m_Config.m_AutomaticUpdateFlags, EAutomaticUpdatesFlag::mc_SecurityUpdates))
+					|| (_PatchesNeeded.m_nNormalPatches && fg_IsSet(m_Config.m_AutomaticUpdateFlags, EAutomaticUpdatesFlag::mc_NormalUpdates))
+				;
+			}
+		;
+
+		bool bUpgrade = fUpgradeCalledFor(PatchesNeeded);
+
+		// A repair alone reads the counts again, which a failed refresh can have left unknown, so an upgrade that those counts call for runs in
+		// a second pass instead of at the next check. The second pass upgrades, which ends the loop.
+		while (bUpgrade || bDpkgRecoveryNeeded)
 		{
-			bool bInstall = true;
 			if (m_Config.m_fOnPatchingChanged)
 			{
 				auto StartResult = co_await m_Config.m_fOnPatchingChanged(true).f_Wrap();
 				if (!StartResult)
 				{
 					DMibLogWithCategory(Malterlib/Cloud/HostMonitor, Warning, "Skipped installing patches automatically: {}", StartResult.f_GetExceptionStr());
-					bInstall = false;
+					break;
 				}
 			}
 
-			if (bInstall)
+			// The check before the package manager turn can see the update journal of an OS dependency installation that held the turn,
+			// which dpkg writes during ordinary changes, and can miss a dpkg run that was interrupted after it, which the upgrade repairs.
+			// So the repair follows the check under the turn. The repair decides on the restart after it.
+			bDpkgRecoveryNeeded = m_Config.m_bRepairPackageManager && co_await f_Patch_DpkgRecoveryNeeded();
+
+			// The settings can be superseded while the probe runs, and settings that a newer configuration superseded don't change packages
+			bool bStillAdmitted = true;
+			if ((bUpgrade || bDpkgRecoveryNeeded) && m_Config.m_fCheckPatchingAdmitted)
 			{
-				auto InstallResult = co_await f_Patch_InstallPatches().f_Wrap();
+				auto CheckResult = co_await m_Config.m_fCheckPatchingAdmitted().f_Wrap();
+				if (!CheckResult)
+				{
+					DMibLogWithCategory(Malterlib/Cloud/HostMonitor, Warning, "Skipped installing patches automatically: {}", CheckResult.f_GetExceptionStr());
+					bStillAdmitted = false;
+				}
+			}
+
+			// A repair or upgrade that a reboot or shutdown interrupts leaves dpkg interrupted, which the next check repairs, so neither a
+			// reboot that an administrator forces nor an automatic or scheduled reboot waits for it
+			if (bStillAdmitted && (bUpgrade || bDpkgRecoveryNeeded))
+			{
+				auto InstallResult = co_await (bUpgrade ? f_Patch_InstallPatches() : f_Patch_RepairDpkg()).f_Wrap();
 				if (!InstallResult)
 					DMibLogWithCategory(Malterlib/Cloud/HostMonitor, Error, "Failed to install patches automatically (OS patch status): {}", InstallResult.f_GetExceptionStr());
-
-				if (m_Config.m_fOnPatchingChanged)
-					co_await m_Config.m_fOnPatchingChanged(false).f_Wrap() > LogError("Failed to report patching end (OS patch status)");
-
-				PatchesNeeded = fPatchesNeeded(co_await f_Patch_PatchesNeeded(false).f_Wrap());
 			}
+
+			if (m_Config.m_fOnPatchingChanged)
+				co_await m_Config.m_fOnPatchingChanged(false).f_Wrap() > LogError("Failed to report patching end (OS patch status)");
+
+			if (m_bPatchingEnded)
+				co_return DMibErrorInstance("The patching of the host monitor has ended");
+
+			// The repair alone doesn't refresh the indexes in the strict mode of the patch check, so counts that a failed refresh left unknown
+			// are read after another refresh.
+			bool bRefreshAgain = !bUpgrade && !PatchesNeeded.m_Unavailable.f_IsEmpty() && m_Config.m_bRefreshPackageIndexes;
+			PatchesNeeded = fPatchesNeeded(co_await f_Patch_PatchesNeeded(bRefreshAgain).f_Wrap());
+
+			if (bUpgrade || !bStillAdmitted)
+				break;
+
+			bUpgrade = fUpgradeCalledFor(PatchesNeeded);
+			if (!bUpgrade)
+				break;
 		}
+
+		// A repair that failed or didn't run, like one that a package manager run of an administrator held off, leaves the installation
+		// interrupted, which the sensor reports.
+		if (bDpkgRecoveryNeeded)
+			bDpkgRecoveryNeeded = co_await f_Patch_DpkgRecoveryNeeded();
 
 		bool bRebootRequired = co_await f_Patch_RebootNeeded() || m_bPatchesInstalledWithExternalKernel;
 
@@ -306,6 +353,12 @@ namespace NMib::NCloud
 		{
 			Status.m_Severity = fg_Max(Status.m_Severity, CDistributedAppSensorReporter::EStatusSeverity_Warning);
 			fg_AddStrSep(Status.m_Description, "Pending patches unknown: {}"_f << PatchesNeeded.m_Unavailable, "\n");
+		}
+
+		if (bDpkgRecoveryNeeded)
+		{
+			Status.m_Severity = fg_Max(Status.m_Severity, CDistributedAppSensorReporter::EStatusSeverity_Warning);
+			fg_AddStrSep(Status.m_Description, "An interrupted package installation isn't repaired", "\n");
 		}
 
 		if (PatchesNeeded.m_nNormalPatches)
