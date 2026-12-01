@@ -2623,22 +2623,22 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 			CStr PublicSource = RootDirectory / "PublicSource";
 			CFile::fs_CreateDirectory(PublicSource / "Data");
-			CFile::fs_CreateDirectory(PublicSource / "Recreated");
+			CFile::fs_CreateDirectory(PublicSource / "EmptyData");
 			CFile::fs_SetAttributes(PublicSource / "Data", EFileAttrib_UnixAttributesValid | c_Public);
-			CFile::fs_SetAttributes(PublicSource / "Recreated", EFileAttrib_UnixAttributesValid | c_Public);
+			CFile::fs_SetAttributes(PublicSource / "EmptyData", EFileAttrib_UnixAttributesValid | c_Public);
 
 			CFile::fs_CreateDirectory(ApplicationDirectory / "Data");
 			CFile::fs_WriteStringToFile(ApplicationDirectory / "Data/Database", "Data", false);
 			CFile::fs_SetAttributes(ApplicationDirectory / "Data", EFileAttrib_UnixAttributesValid | c_Private);
-			CFile::fs_CreateDirectory(ApplicationDirectory / "Recreated");
-			CFile::fs_SetAttributes(ApplicationDirectory / "Recreated", EFileAttrib_UnixAttributesValid | c_Private);
+			CFile::fs_CreateDirectory(ApplicationDirectory / "EmptyData");
+			CFile::fs_SetAttributes(ApplicationDirectory / "EmptyData", EFileAttrib_UnixAttributesValid | c_Private);
 
-			auto Installed = fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, PublicSource, {"Data", "Recreated"}, {"Data", "Recreated"});
-			DMibExpect(Installed, ==, fg_CreateVector<CStr>("Data", "Recreated"));
+			auto Installed = fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, PublicSource, {"Data", "EmptyData"}, {"Data", "EmptyData"});
+			DMibExpect(Installed, ==, fg_CreateVector<CStr>("Data", "EmptyData"));
 
 			DMibExpect(CFile::fs_GetAttributes(ApplicationDirectory / "Data") & EFileAttrib_AllUnixPermissions, ==, c_Private);
 			DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Data/Database"), ==, "Data");
-			DMibExpect(CFile::fs_GetAttributes(ApplicationDirectory / "Recreated") & EFileAttrib_AllUnixPermissions, ==, c_Public);
+			DMibExpect(CFile::fs_GetAttributes(ApplicationDirectory / "EmptyData") & EFileAttrib_AllUnixPermissions, ==, c_Private);
 		}
 #	endif
 
@@ -2717,6 +2717,66 @@ void CAppManager_Environment_Tests::f_DoTests()
 			auto Installed = fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, RemovedSource, {}, {"Removed/File.txt"});
 			DMibExpect(Installed.f_GetLen(), ==, 0u);
 			DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Removed"), ==, "Application");
+		}
+
+		{
+			DMibTestPath("Staged Directory Replaced By Link");
+
+			CStr LinkSource = RootDirectory / "StagedLinkSource";
+			CFile::fs_CreateDirectory(LinkSource);
+			CFile::fs_CreateDirectory(OutsideDirectory / "Shared");
+			CFile::fs_WriteStringToFile(OutsideDirectory / "Shared/Other.txt", "Shared", false);
+			CFile::fs_CreateSymbolicLink(OutsideDirectory / "Shared", LinkSource / "Assets", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+
+			auto Installed = fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, LinkSource, {}, {"Assets", "Assets/Default.txt", "Assets/Other.txt"});
+			DMibExpect(Installed, ==, fg_CreateVector<CStr>("Assets"));
+			DMibExpectTrue(CFile::fs_FileExists(ApplicationDirectory / "Assets", EFileAttrib_Link));
+			DMibExpect(CFile::fs_ReadStringFromFile(OutsideDirectory / "Shared/Other.txt"), ==, "Shared");
+			DMibExpectFalse(CFile::fs_FileExists(OutsideDirectory / "Shared/Default.txt"));
+
+			{
+				DMibTestPath("Over An Old Directory With Application Files");
+
+				CStr OldDirectorySource = RootDirectory / "StagedLinkOverOldDirectorySource";
+				CFile::fs_CreateDirectory(OldDirectorySource);
+				CFile::fs_CreateSymbolicLink(OutsideDirectory / "Shared", OldDirectorySource / "Resources", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+				CFile::fs_CreateDirectory(ApplicationDirectory / "Resources");
+				CFile::fs_WriteStringToFile(ApplicationDirectory / "Resources/Default.txt", "Old", false);
+				CFile::fs_WriteStringToFile(ApplicationDirectory / "Resources/Cache", "Application", false);
+				CFile::fs_CreateDirectory(ApplicationDirectory / "Resources/Plugins");
+				CFile::fs_WriteStringToFile(ApplicationDirectory / "Resources/Plugins/Plugin.txt", "Old", false);
+				CFile::fs_WriteStringToFile(ApplicationDirectory / "Resources/Plugins/Cache", "Application", false);
+
+				// Package listings put a directory after its entries.
+				NContainer::TCVector<CStr> Files = {"Resources/Default.txt", "Resources/Plugins/Plugin.txt", "Resources/Plugins", "Resources"};
+				DMibExpectException
+					(
+						fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, OldDirectorySource, Files, Files)
+						, DMibErrorInstance("The application directory 'Resources' is where the update has a file")
+					)
+				;
+				DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Resources/Default.txt"), ==, "Old");
+
+				CFile::fs_DeleteFile(ApplicationDirectory / "Resources/Cache");
+
+				{
+					DMibTestPath("Nested");
+
+					DMibExpectException
+						(
+							fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, OldDirectorySource, Files, Files)
+							, DMibErrorInstance("The application directory 'Resources' is where the update has a file")
+						)
+					;
+					DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Resources/Plugins/Plugin.txt"), ==, "Old");
+				}
+
+				CFile::fs_DeleteFile(ApplicationDirectory / "Resources/Plugins/Cache");
+
+				DMibExpect(fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, OldDirectorySource, Files, Files), ==, fg_CreateVector<CStr>("Resources"));
+				DMibExpectTrue(CFile::fs_FileExists(ApplicationDirectory / "Resources", EFileAttrib_Link));
+				DMibExpect(CFile::fs_ReadStringFromFile(OutsideDirectory / "Shared/Other.txt"), ==, "Shared");
+			}
 		}
 
 		{
