@@ -10,6 +10,17 @@ namespace NMib::NCloud
 {
 	NConcurrency::TCActor<NConcurrency::CDistributedAppActor> fg_ConstructApp_AppManager();
 
+	auto fg_AppManager_UpdateRunAsUserPassword
+		(
+			NStr::CStr const &_RunAsUser
+			, bool _bAccountExists
+			, NStr::CStrSecure const &_SuppliedPassword
+			, NStr::CStrSecure const &_ApplicationPassword
+			, NContainer::TCMap<NStr::CStr, NStr::CStrSecure> &o_GeneratedPasswords
+		)
+		-> NStr::CStrSecure
+	;
+
 	auto fg_AppManager_RegisterInProcessFactory
 		(
 			NStr::CStr const &_ExecutablePath

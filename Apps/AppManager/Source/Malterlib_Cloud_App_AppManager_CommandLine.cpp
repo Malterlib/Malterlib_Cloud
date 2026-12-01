@@ -133,6 +133,16 @@ namespace NMib::NCloud::NAppManager
 				"This password is automatically set when a user is created. If you change it you can use this function to change the password used to launch the application."
 			}
 		;
+		auto UpdateOption_RunAsUserPassword = "RunAsUserPassword?"_o=
+			{
+				"Names"_o= _o["--run-as-user-password"]
+				, "Type"_o= ""
+				, "Description"_o= "The password of the run as user that the settings of the new version switch the application to.\n"
+				"When given, it is the password of the account: an update that creates a missing account gives it this password. Without it, an update "
+				"creates a missing account with a password of its own, and takes the password of an existing account from another application that "
+				"runs as the account."
+			}
+		;
 #endif
 		auto SettingsOption_RunAsGroup = "RunAsGroup?"_o=
 			{
@@ -811,6 +821,9 @@ namespace NMib::NCloud::NAppManager
 							, "Type"_o= true
 							, "Description"_o= "Update settings with settings from the package. Defaults to true."
 						}
+#ifdef DPlatformFamily_Windows
+						, UpdateOption_RunAsUserPassword
+#endif
 					}
 					, "Parameters"_o=
 					{
@@ -853,6 +866,9 @@ namespace NMib::NCloud::NAppManager
 							, "Default"_o= false
 							, "Description"_o= "Update settings with settings from downloaded app."
 						}
+#ifdef DPlatformFamily_Windows
+						, UpdateOption_RunAsUserPassword
+#endif
 						, "RequiredTags?"_o=
 						{
 							"Names"_o= _o["--require-tags"]

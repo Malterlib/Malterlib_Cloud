@@ -800,11 +800,13 @@ void CAppManager_General_Tests::f_DoTests()
 			}
 		;
 
-		auto fWantVersionAfterPublishing = [&](CVersionManager::CVersionIDAndPlatform _VersionID, fp64 _SecondsBeforeInstalled) -> TCUnsafeFuture<CAppManagerInterface::CVersionIDAndPlatform>
+		auto fWantVersionAfterPublishing = [&]
+			(CVersionManager::CVersionIDAndPlatform _VersionID, fp64 _SecondsBeforeInstalled, uint32 _RetrySequence = 0) -> TCUnsafeFuture<CAppManagerInterface::CVersionIDAndPlatform>
 			{
 				CVersionManager::CVersionInformation VersionInfo;
 				VersionInfo.m_Time = InstalledTime - NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(_SecondsBeforeInstalled);
 				VersionInfo.m_Configuration = "Release";
+				VersionInfo.m_RetrySequence = _RetrySequence;
 
 				auto &State = *AppManagerTestHelper.m_pState;
 				co_await State.m_VersionManagerHelper.f_Upload(State.m_VersionManager, "CopiedTimes", _VersionID, VersionInfo, State.m_TestAppArchive)
@@ -845,6 +847,47 @@ void CAppManager_General_Tests::f_DoTests()
 			DMibExpect(WantVersion, ==, HigherVersionID);
 		}
 
+		{
+			DMibTestPath("Package Of A Retried Offer");
+			auto RetriedVersionID = fVersionID("master", 1, 2);
+			auto WantVersion = co_await fWantVersionAfterPublishing(RetriedVersionID, 5.0, 2);
+			DMibExpect(WantVersion, ==, RetriedVersionID);
+
+			CStr RetriedPackageDirectory = AppManagerTestHelper.f_RootDirectory() / "CopiedTimesRetriedPackage";
+			co_await
+				(
+					g_Dispatch / [RetriedPackageDirectory, Platform]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "CopiedTimes";
+						VersionInfo["Version"] = "master/1.0.2";
+						VersionInfo["Platform"] = Platform;
+
+						CFile::fs_CreateDirectory(RetriedPackageDirectory);
+						CFile::fs_WriteStringToFile(RetriedPackageDirectory / "CopiedTimesVersionInfo.json", VersionInfo.f_ToString());
+						co_return {};
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out creating package")
+			;
+
+			auto UpdateResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-update-from-file", "--name", "CopiedTimes", RetriedPackageDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(gs_Timeout, "Timed out updating application")
+			;
+			DMibAssert(UpdateResult.m_ExitCode, ==, 0u);
+
+			auto Application = co_await fGetApplication();
+			DMibExpect(Application.m_Version, ==, RetriedVersionID);
+			DMibExpect(Application.m_VersionInfo.m_RetrySequence, ==, 2u);
+		}
+
 		auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
 			(
 				AppManagerInfo.m_RootDirectory / "AppManager"
@@ -856,6 +899,91 @@ void CAppManager_General_Tests::f_DoTests()
 		DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
 
 		co_return {};
+	};
+
+	DMibTestSuite("Update Run-As User Password")
+	{
+		CStrSecure const SuppliedPassword = "SuppliedPassword";
+		CStrSecure const ApplicationPassword = "ApplicationPassword";
+		CStrSecure const GeneratedPassword = "GeneratedPassword";
+
+		{
+			DMibTestPath("Missing Account Shares A Generated Password");
+
+			TCMap<CStr, CStrSecure> GeneratedPasswords;
+			CStrSecure Password = fg_AppManager_UpdateRunAsUserPassword("NewUser", false, {}, {}, GeneratedPasswords);
+			DMibExpectFalse(Password.f_IsEmpty());
+
+			auto *pGenerated = GeneratedPasswords.f_FindEqual("NewUser");
+			DMibAssertTrue(pGenerated != nullptr);
+			DMibExpect(*pGenerated, ==, Password);
+
+			DMibExpect(fg_AppManager_UpdateRunAsUserPassword("NewUser", false, {}, {}, GeneratedPasswords), ==, Password);
+			DMibExpect(fg_AppManager_UpdateRunAsUserPassword("NewUser", true, {}, {}, GeneratedPasswords), ==, Password);
+		}
+
+		{
+			DMibTestPath("Missing Account Of An Application");
+
+			TCMap<CStr, CStrSecure> GeneratedPasswords;
+			GeneratedPasswords["User"] = GeneratedPassword;
+			DMibExpect(fg_AppManager_UpdateRunAsUserPassword("User", false, {}, ApplicationPassword, GeneratedPasswords), ==, ApplicationPassword);
+		}
+
+		{
+			DMibTestPath("Existing Account With Supplied Password");
+
+			TCMap<CStr, CStrSecure> GeneratedPasswords;
+			GeneratedPasswords["User"] = GeneratedPassword;
+			DMibExpect(fg_AppManager_UpdateRunAsUserPassword("User", true, SuppliedPassword, ApplicationPassword, GeneratedPasswords), ==, SuppliedPassword);
+			DMibExpectTrue(GeneratedPasswords.f_FindEqual("User") == nullptr);
+		}
+
+		{
+			DMibTestPath("New Account With Supplied Password Replaces A Stale Generated Password");
+
+			// An update that generated a password was cancelled before it created the account, and the next one created it with a supplied
+			// password, so a retry without a password doesn't take the generated one
+			TCMap<CStr, CStrSecure> GeneratedPasswords;
+			GeneratedPasswords["NewUser"] = GeneratedPassword;
+			DMibExpect(fg_AppManager_UpdateRunAsUserPassword("NewUser", false, SuppliedPassword, {}, GeneratedPasswords), ==, SuppliedPassword);
+			DMibExpectTrue(GeneratedPasswords.f_FindEqual("NewUser") == nullptr);
+			DMibExpect(fg_AppManager_UpdateRunAsUserPassword("NewUser", true, {}, {}, GeneratedPasswords), ==, CStrSecure());
+		}
+
+		{
+			DMibTestPath("New Account With Supplied Password");
+
+			TCMap<CStr, CStrSecure> GeneratedPasswords;
+			DMibExpect(fg_AppManager_UpdateRunAsUserPassword("NewUser", false, SuppliedPassword, {}, GeneratedPasswords), ==, SuppliedPassword);
+			DMibExpectTrue(GeneratedPasswords.f_IsEmpty());
+		}
+
+		{
+			DMibTestPath("Existing Account Of An Application Replaces A Stale Generated Password");
+
+			TCMap<CStr, CStrSecure> GeneratedPasswords;
+			GeneratedPasswords["User"] = GeneratedPassword;
+			DMibExpect(fg_AppManager_UpdateRunAsUserPassword("User", true, {}, ApplicationPassword, GeneratedPasswords), ==, ApplicationPassword);
+			DMibExpectTrue(GeneratedPasswords.f_FindEqual("User") == nullptr);
+			DMibExpect(fg_AppManager_UpdateRunAsUserPassword("User", true, {}, {}, GeneratedPasswords), ==, CStrSecure());
+		}
+
+		{
+			DMibTestPath("Existing Account Created By Another Update");
+
+			TCMap<CStr, CStrSecure> GeneratedPasswords;
+			GeneratedPasswords["User"] = GeneratedPassword;
+			DMibExpect(fg_AppManager_UpdateRunAsUserPassword("User", true, {}, {}, GeneratedPasswords), ==, GeneratedPassword);
+		}
+
+		{
+			DMibTestPath("Existing Account Without Password");
+
+			TCMap<CStr, CStrSecure> GeneratedPasswords;
+			GeneratedPasswords["OtherUser"] = GeneratedPassword;
+			DMibExpect(fg_AppManager_UpdateRunAsUserPassword("User", true, {}, {}, GeneratedPasswords), ==, CStrSecure());
+		}
 	};
 }
 
