@@ -175,7 +175,8 @@ namespace NMib::NCloud::NAppManager
 			}
 
 			// A copied package can have different file times from the uploaded build. Preserve the recorded installed time for the same version
-			// so the copy's file times do not change its ordering.
+			// so the copy's file times do not change its ordering. A build replaced under the same version ID is identified by that ID, so a
+			// package of the replacement keeps the installed time too.
 			auto &Installed = *State.m_pApplication;
 			if (PackageInfo->m_VersionID == Installed.m_LastInstalledVersion && Installed.m_LastInstalledVersionInfo.m_Time.f_IsValid())
 				PackageInfo->m_VersionInfo.m_Time = Installed.m_LastInstalledVersionInfo.m_Time;
@@ -293,8 +294,9 @@ namespace NMib::NCloud::NAppManager
 
 #ifdef DPlatformFamily_Windows
 			// Generate a password whenever the new run-as account does not exist. An update cannot change an existing account's password. Obtain
-			// it from the package or another application using the account, and refuse the update if neither supplies it, even if a failed
-			// update created the account.
+			// it from the package, this process's generated passwords or another application using the account, and refuse the update if none
+			// supplies it, as after a restart following a failed update that created the account. Packages keep the spelling of their run-as
+			// account, so names compare as they are spelled.
 			if (!NewSettings.m_RunAsUser.f_IsEmpty() && NewSettings.m_RunAsUser != Application.m_Settings.m_RunAsUser)
 			{
 				bool bAccountExists = false;
@@ -305,8 +307,24 @@ namespace NMib::NCloud::NAppManager
 					bAccountExists = NSys::fg_UserManagement_UserExists(mp_pUniqueUserGroup->f_GetUser(NewSettings.m_RunAsUser), UserID);
 				}
 
+				// Updates of applications that switch to the same new account at the same time share a password, and so does a retry in this
+				// process after an update that created the account failed. When both create the account at once, one fails and its retry
+				// finds the account with the shared password. An add generates its own password, so an administrator doesn't add an
+				// application for an account while an update switches another application to it.
+				auto *pGeneratedPassword = mp_GeneratedRunAsPasswords.f_FindEqual(NewSettings.m_RunAsUser);
+
 				if (!bAccountExists)
-					NewSettings.m_RunAsUserPassword = fg_HighEntropyRandomID("23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz&=*!@~^") + "2Dg&";
+				{
+					if (!pGeneratedPassword)
+					{
+						pGeneratedPassword = &mp_GeneratedRunAsPasswords[NewSettings.m_RunAsUser];
+						*pGeneratedPassword = fg_HighEntropyRandomID("23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz&=*!@~^") + "2Dg&";
+					}
+
+					NewSettings.m_RunAsUserPassword = *pGeneratedPassword;
+				}
+				else if (!(NewChangedSettings & EApplicationSetting_RunAsUserPassword) && pGeneratedPassword)
+					NewSettings.m_RunAsUserPassword = *pGeneratedPassword;
 				else if (!(NewChangedSettings & EApplicationSetting_RunAsUserPassword))
 				{
 					NewSettings.m_RunAsUserPassword.f_Clear();
@@ -681,6 +699,8 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
+		// The pre-update script runs as the installed account while the staged files already belong to the new run-as account, as for updates
+		// from a version manager. It prepares the installed version and must not rely on reading staged files of another account.
 		co_await fp_RunUpdateScript
 			(
 				State.m_pApplication
@@ -859,9 +879,14 @@ namespace NMib::NCloud::NAppManager
 			State.m_fUpdateVersionInfo();
 			bSettingsChange = true;
 
-			// Version manager subscriptions can filter out a platform that was never installed before this local update.
+			// Version manager subscriptions can filter out a platform that was never installed before this local update. The resubscription
+			// starts with a full resend, which lists the versions of agent distribution platforms. Like the resubscription after an add, the resend
+			// holds the newest versions across all platforms, and a pending update it leaves out returns with the next version notification.
 			if (mp_KnownPlatforms(State.m_pApplication->m_LastInstalledVersion.m_Platform).f_WasCreated())
 				fp_VersionManagerResubscribeAll() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to resubscribe to version managers");
+
+			// A wanted version that this update installed stays wanted until the next selection pass, as after a downloaded update, and that pass
+			// rejects it as installed.
 		}
 
 		if (bSettingsChange)

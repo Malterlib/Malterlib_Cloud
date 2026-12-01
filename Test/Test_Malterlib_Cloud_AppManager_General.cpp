@@ -786,11 +786,13 @@ void CAppManager_General_Tests::f_DoTests()
 			}
 		;
 
-		auto fWantVersionAfterPublishing = [&](CVersionManager::CVersionIDAndPlatform _VersionID, fp64 _SecondsBeforeInstalled) -> TCUnsafeFuture<CAppManagerInterface::CVersionIDAndPlatform>
+		auto fWantVersionAfterPublishing = [&]
+			(CVersionManager::CVersionIDAndPlatform _VersionID, fp64 _SecondsBeforeInstalled, uint32 _RetrySequence = 0) -> TCUnsafeFuture<CAppManagerInterface::CVersionIDAndPlatform>
 			{
 				CVersionManager::CVersionInformation VersionInfo;
 				VersionInfo.m_Time = InstalledTime - NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(_SecondsBeforeInstalled);
 				VersionInfo.m_Configuration = "Release";
+				VersionInfo.m_RetrySequence = _RetrySequence;
 
 				auto &State = *AppManagerTestHelper.m_pState;
 				co_await State.m_VersionManagerHelper.f_Upload(State.m_VersionManager, "CopiedTimes", _VersionID, VersionInfo, State.m_TestAppArchive)
@@ -829,6 +831,47 @@ void CAppManager_General_Tests::f_DoTests()
 			auto HigherVersionID = fVersionID("master", 1, 1);
 			auto WantVersion = co_await fWantVersionAfterPublishing(HigherVersionID, 30.0);
 			DMibExpect(WantVersion, ==, HigherVersionID);
+		}
+
+		{
+			DMibTestPath("Package Of A Retried Offer");
+			auto RetriedVersionID = fVersionID("master", 1, 2);
+			auto WantVersion = co_await fWantVersionAfterPublishing(RetriedVersionID, 5.0, 2);
+			DMibExpect(WantVersion, ==, RetriedVersionID);
+
+			CStr RetriedPackageDirectory = AppManagerTestHelper.f_RootDirectory() / "CopiedTimesRetriedPackage";
+			co_await
+				(
+					g_Dispatch / [RetriedPackageDirectory, Platform]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "CopiedTimes";
+						VersionInfo["Version"] = "master/1.0.2";
+						VersionInfo["Platform"] = Platform;
+
+						CFile::fs_CreateDirectory(RetriedPackageDirectory);
+						CFile::fs_WriteStringToFile(RetriedPackageDirectory / "CopiedTimesVersionInfo.json", VersionInfo.f_ToString());
+						co_return {};
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out creating package")
+			;
+
+			auto UpdateResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-update-from-file", "--name", "CopiedTimes", RetriedPackageDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(gs_Timeout, "Timed out updating application")
+			;
+			DMibAssert(UpdateResult.m_ExitCode, ==, 0u);
+
+			auto Application = co_await fGetApplication();
+			DMibExpect(Application.m_Version, ==, RetriedVersionID);
+			DMibExpect(Application.m_VersionInfo.m_RetrySequence, ==, 2u);
 		}
 
 		auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
