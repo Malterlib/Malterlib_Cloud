@@ -301,6 +301,12 @@ namespace NMib::NCloud::NAppManager
 			NewSettings.m_RunAsUserPassword = fg_HighEntropyRandomID("23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz&=*!@~^") + "2Dg&";
 			ChangedSettings |= EApplicationSetting_RunAsUserPassword;
 		}
+
+		// The account gets this password if the change creates it, or the administrator changed the account's password, so a password that an
+		// update generated for the account no longer applies to it. The password is forgotten also when the change fails afterwards: a failed
+		// update that created the account, followed by a failed settings change that selects it, needs --run-as-user-password.
+		if (!NewSettings.m_RunAsUser.f_IsEmpty() && (ChangedSettings & EApplicationSetting_RunAsUserPassword))
+			mp_GeneratedRunAsPasswords.f_Remove(NewSettings.m_RunAsUser);
 #endif
 
 		if (ChangedSettings & EApplicationSetting_EncryptionStorage)

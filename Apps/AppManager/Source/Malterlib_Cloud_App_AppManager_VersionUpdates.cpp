@@ -90,6 +90,8 @@ namespace NMib::NCloud::NAppManager
 
 		CVersionManager::CSubscribeToUpdates SubscriptionParams;
 		SubscriptionParams.m_Application = CStr(); // All applications we have access to
+		// The initial versions are the newest of each application across the subscribed platforms. Later versions of every platform arrive as
+		// notifications.
 		SubscriptionParams.m_nInitial = 20;
 		SubscriptionParams.m_Platforms = mp_KnownPlatforms;
 		SubscriptionParams.m_fOnNewVersions = g_ActorFunctor / [this, Actor = _VersionManager.f_Weak(), AllowDestroy = g_AllowWrongThreadDestroy]

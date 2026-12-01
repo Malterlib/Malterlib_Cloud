@@ -72,6 +72,10 @@ namespace NMib::NCloud::NAppManager
 		CAppManagerInterface::CApplicationUpdate Update;
 		Update.m_bBypassCoordination = true;
 
+		CStrSecure RunAsUserPassword;
+		if (auto *pValue = _Params.f_GetMember("RunAsUserPassword"))
+			RunAsUserPassword = pValue->f_String();
+
 		if (auto *pValue = _Params.f_GetMember("Package"))
 		{
 			Package = pValue->f_String();
@@ -108,6 +112,10 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
+		// The password is for the run-as user of the settings that the update applies, so it has no effect without them
+		if (_Params.f_GetMember("RunAsUserPassword") && !Update.m_bUpdateSettings)
+			co_return DMibErrorInstance("--run-as-user-password needs --update-settings, since the update keeps the settings of the application");
+
 		auto Result = co_await fp_UpdateApplication
 			(
 				Name
@@ -120,6 +128,8 @@ namespace NMib::NCloud::NAppManager
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Update application '{}': {}", Name, _Info);
 				}
 				, fg_GetCallingHostInfo()
+				, true
+				, fg_Move(RunAsUserPassword)
 			)
 			.f_Wrap()
 		;
@@ -136,6 +146,7 @@ namespace NMib::NCloud::NAppManager
 			, TCFunction<void (CStr const &_Info)> _fOnInfo
 			, CCallingHostInfo _CallingHostInfo
 			, bool _bCheckPermissions
+			, CStrSecure _RunAsUserPassword
 		)
 		-> TCFuture<void>
 	{
@@ -295,6 +306,7 @@ namespace NMib::NCloud::NAppManager
 		pState->m_bBypassCoordination = _Update.m_bBypassCoordination;
 		pState->m_Auditor = Auditor;
 		pState->m_bUpdateSettings = bUpdateSettings;
+		pState->m_RunAsUserPassword = fg_Move(_RunAsUserPassword);
 		pState->m_pStopwatch = pStopwatch;
 		pState->m_StartUpdateTime = NTime::CTime::fs_NowUTC();
 		if (!bDownloadVersion)

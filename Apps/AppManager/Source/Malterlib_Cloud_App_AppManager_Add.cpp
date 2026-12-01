@@ -629,8 +629,6 @@ namespace NMib::NCloud::NAppManager
 
 		auto Directory = pApplication->f_GetDirectory();
 
-		co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, _bForceOverwrite) % Auditor);
-
 		auto fApplyVersion = [&](CVersionManager::CVersionIDAndPlatform const &_VersionID, CVersionManager::CVersionInformation const &_VersionInfo)
 			{
 				if (_bSettingsFromVersionInfo)
@@ -668,6 +666,43 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
+		// A local package is read, and its settings are applied and validated, before the encryption is set up, which a failed add would leave
+		// mounted.
+		if (!_FromLocalFile.f_IsEmpty())
+		{
+			auto PackageInfo = co_await (fp_ReadPackageVersionInfo(_FromLocalFile, _Settings.m_UpdateTags) % "Failed to read version info from package" % Auditor);
+
+			{
+				auto CaptureScope = co_await (g_CaptureExceptions % "Failed to apply version info from package" % Auditor);
+				fApplyVersion(PackageInfo.m_VersionID, PackageInfo.m_VersionInfo);
+			}
+
+			// Without package settings, leave the update source unset to prevent the version manager from replacing the local package. An agent
+			// distribution always uses the source in its metadata.
+			bool bTakeUpdateSource = _bSettingsFromVersionInfo || !pApplication->f_AgentDistributionPlatform().f_IsEmpty();
+
+			// A version manager application named by the package requires the same access as one named by the caller.
+			if (bTakeUpdateSource && PackageInfo.m_Application != _Settings.m_VersionManagerApplication)
+			{
+				NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> VersionPermissions;
+				VersionPermissions["Version"] = {{"AppManager/VersionAppAll", fg_Format("AppManager/VersionApp/{}", PackageInfo.m_Application)}};
+
+				NContainer::TCMap<NStr::CStr, bool> HasVersionPermissions = co_await
+					(
+						mp_Permissions.f_HasPermissions("Add application to AppManager", VersionPermissions, _CallingHostInfo) % "Permission denied adding application" % Auditor
+					)
+				;
+
+				if (!HasVersionPermissions["Version"])
+					co_return Auditor.f_AccessDenied("(Application add, version application of the package)", VersionPermissions["Version"]);
+			}
+
+			if (bTakeUpdateSource)
+				pApplication->m_Settings.m_VersionManagerApplication = PackageInfo.m_Application;
+		}
+
+		co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, _bForceOverwrite) % Auditor);
+
 		TCSharedPointer<CStr> pDeletePath = fg_Construct();
 		CStr SourcePath;
 
@@ -689,49 +724,9 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		if (!_FromLocalFile.f_IsEmpty() || bNullApplication)
-		{
-			auto PackageInfo = co_await (fp_ReadPackageVersionInfo(_FromLocalFile, _fOnInfo) % "Failed to read version info from package" % Auditor);
-
-			if (PackageInfo)
-			{
-				bool bTakeUpdateSource = false;
-				try
-				{
-					fApplyVersion(PackageInfo->m_VersionID, PackageInfo->m_VersionInfo);
-
-					// Without package settings, leave the update source unset to prevent the version manager from replacing the local package.
-					// An agent distribution always uses the source in its metadata.
-					bTakeUpdateSource = _bSettingsFromVersionInfo || !pApplication->f_AgentDistributionPlatform().f_IsEmpty();
-				}
-				catch (CException const &_Exception)
-				{
-					_fOnInfo("Failed to apply version info from package: {}"_f << _Exception);
-				}
-
-				// A version manager application named by the package requires the same access as one named by the caller.
-				if (bTakeUpdateSource && PackageInfo->m_Application != _Settings.m_VersionManagerApplication && !PackageInfo->m_Application.f_IsEmpty())
-				{
-					NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> VersionPermissions;
-					VersionPermissions["Version"] = {{"AppManager/VersionAppAll", fg_Format("AppManager/VersionApp/{}", PackageInfo->m_Application)}};
-
-					NContainer::TCMap<NStr::CStr, bool> HasVersionPermissions = co_await
-						(
-							mp_Permissions.f_HasPermissions("Add application to AppManager", VersionPermissions, _CallingHostInfo) % "Permission denied adding application" % Auditor
-						)
-					;
-
-					if (!HasVersionPermissions["Version"])
-						co_return Auditor.f_AccessDenied("(Application add, version application of the package)", VersionPermissions["Version"]);
-				}
-
-				if (bTakeUpdateSource)
-					pApplication->m_Settings.m_VersionManagerApplication = PackageInfo->m_Application;
-			}
-
+		if (!_FromLocalFile.f_IsEmpty())
 			SourcePath = _FromLocalFile;
-		}
-		else
+		else if (!bNullApplication)
 		{
 			// Reserve the storage name before the download suspends. A concurrent add with different casing could share the download root on a
 			// case-insensitive filesystem and lose it if this add fails.
@@ -805,6 +800,12 @@ namespace NMib::NCloud::NAppManager
 #ifdef DPlatformFamily_Windows
 		if (!pApplication->m_Settings.m_RunAsUser.f_IsEmpty() && pApplication->m_Settings.m_RunAsUserPassword.f_IsEmpty())
 			pApplication->m_Settings.m_RunAsUserPassword = fg_HighEntropyRandomID("23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz&=*!@~^") + "2Dg&";
+
+		// The account gets this password if the add creates it, so a password that an update generated for an account it failed to create no
+		// longer applies to it. An add that then fails without creating the account still forgets the password, so the retry of a failed update
+		// that created the account needs --run-as-user-password; administrators don't add applications under the account of a failed update.
+		if (!pApplication->m_Settings.m_RunAsUser.f_IsEmpty())
+			mp_GeneratedRunAsPasswords.f_Remove(pApplication->m_Settings.m_RunAsUser);
 #endif
 		_fOnInfo("Unpacking application");
 
@@ -1104,11 +1105,9 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	// Reads metadata from a package. A directory containing only one .tar, .tar.gz or .tar.zst file is read as that archive. Returns no value
-	// for missing, unextractable or invalid metadata and reports extraction, listing and parse failures through _fOnInfo. A failed archive
-	// listing leaves the archive-derived timestamp unset, but a matching version from the version manager can still supply the returned time.
-	// Directory read errors fail the future.
-	auto CAppManagerActor::fp_ReadPackageVersionInfo(CStr _Package, TCFunction<void (CStr const &_Info)> _fOnInfo) -> TCFuture<TCOptional<CPackageVersionInfo>>
+	// Reads the metadata of a package. A directory containing only one .tar, .tar.gz or .tar.zst file is read as that archive. Fails for a package
+	// without a valid VersionInfo.json, so every application installed from a package has a version and a time.
+	auto CAppManagerActor::fp_ReadPackageVersionInfo(CStr _Package, TCSet<CStr> _UpdateTags) -> TCFuture<CPackageVersionInfo>
 	{
 		// Use the file type so metadata lookup agrees with unpacking, including when a directory has an archive suffix.
 		bool bArchive = false;
@@ -1182,14 +1181,11 @@ namespace NMib::NCloud::NAppManager
 			;
 
 			if (!LaunchResult)
-			{
-				_fOnInfo("Failed to extract version info from package: {}"_f << LaunchResult.f_GetExceptionStr());
-				co_return {};
-			}
+				co_return DMibErrorInstance("Failed to extract VersionInfo.json from the package: {}"_f << LaunchResult.f_GetExceptionStr());
 
 			if (!LaunchListResult)
-				_fOnInfo("Failed to extract version time from package: {}"_f << LaunchListResult.f_GetExceptionStr());
-			else
+				co_return DMibErrorInstance("Failed to read the time of the package: {}"_f << LaunchListResult.f_GetExceptionStr());
+
 			{
 				auto ListStr = (*LaunchListResult).f_GetStdOut();
 				CTime Newest;
@@ -1242,7 +1238,7 @@ namespace NMib::NCloud::NAppManager
 						g_Dispatch(BlockingActorCheckout) / [_Package]
 						{
 							if (!CFile::fs_FileExists(_Package, EFileAttrib_Directory))
-								return fg_Tuple(CStr{}, CTime{});
+								DMibError("The package '{}' is neither a directory nor an archive"_f << _Package);
 
 							CStr VersionInfoFile;
 
@@ -1252,8 +1248,10 @@ namespace NMib::NCloud::NAppManager
 							{
 								auto Files = CFile::fs_FindFiles(_Package / "*VersionInfo.json", EFileAttrib_File, false);
 
+								if (Files.f_IsEmpty())
+									DMibError("The package '{}' has no VersionInfo.json"_f << _Package);
 								if (Files.f_GetLen() != 1)
-									return fg_Tuple(CStr{}, CTime{});
+									DMibError("The package '{}' has more than one *VersionInfo.json"_f << _Package);
 
 								VersionInfoFile = Files[0];
 							}
@@ -1296,13 +1294,11 @@ namespace NMib::NCloud::NAppManager
 			VersionTime = Time;
 		}
 
-		if (VersionInfoContents.f_IsEmpty())
-			co_return {};
-
 		CPackageVersionInfo PackageInfo;
 
-		try
 		{
+			auto CaptureScope = co_await (g_CaptureExceptions % "Invalid VersionInfo.json in the package");
+
 			CEJsonSorted VersionInfoJson = CEJsonSorted::fs_FromString(VersionInfoContents);
 
 			CStr Application;
@@ -1345,18 +1341,70 @@ namespace NMib::NCloud::NAppManager
 			PackageInfo.m_VersionInfo.m_Time = VersionTime;
 			PackageInfo.m_Application = fg_Move(Application);
 		}
-		catch (CException const &_Exception)
-		{
-			_fOnInfo("Failed to parse version info from VersionInfo.json in package: {}"_f << _Exception);
-			co_return {};
-		}
 
-		// Prefer the version manager's time to the local package timestamp when the application, version ID and platform match a cached entry
-		// with a valid time. AppManager uses that time for local update selection.
+		// Prefer the version manager's time to the local package timestamp when the application, version ID and platform match a cached entry.
+		// AppManager uses that time for local update selection. A build replaced under the same version ID is identified by
+		// that ID, so a package of the replaced build gets the replacement's time. The tags and retry sequence of the offer make a failure of the
+		// package count for the update tags of the application and hold the offered build. Without an offer, the failure is reported only by the
+		// update that ran it. The caller has a package of the build, so its offered metadata needs no access to the version manager application.
+		// Version managers can offer the build with different tags and retry sequences. Automatic selection takes the newest offer with
+		// _UpdateTags, so the package takes that offer's metadata, which a failure of the package then holds.
+		// The offers of the version ID are found through the index by version ID, and the newest offer with _UpdateTags is taken, or the newest
+		// offer when none has them.
 		if (auto *pVersionManagerApplication = mp_VersionManagerApplications.f_FindEqual(PackageInfo.m_Application))
 		{
-			if (auto *pOffered = pVersionManagerApplication->m_Versions.f_FindEqual(PackageInfo.m_VersionID); pOffered && pOffered->m_VersionInfo.m_Time.f_IsValid())
+			CVersionManagerVersion::CCompareApplicationByTime CompareByTime;
+			CVersionManagerVersion const *pOffered = nullptr;
+			bool bOfferedHasTags = false;
+
+			// The search stops at the first offer it finds with the version ID, which can be any of them, so an offer with the version ID counts as
+			// greater than it, and the search finds the first one.
+			auto fCompareLowerBound = []<typename tf_CRight>(CVersionManagerVersion const &_Version, tf_CRight const &_Right) -> COrdering_Partial
+				{
+					if constexpr (NTraits::cIsSame<tf_CRight, CVersionManagerVersion>)
+						return CVersionManagerVersion::CCompareApplication()(_Version, _Right);
+					else
+					{
+						COrdering_Partial Result = _Version.f_GetVersionID() <=> _Right;
+						if (Result == 0)
+							return COrdering_Partial::greater;
+
+						return Result;
+					}
+				}
+			;
+
+			decltype(pVersionManagerApplication->m_Versions)::CIteratorConst iVersion;
+			iVersion.f_InitForSearch(pVersionManagerApplication->m_Versions);
+			for (iVersion.f_FindSmallestGreaterThanEqualForward(PackageInfo.m_VersionID, fCompareLowerBound); iVersion && iVersion->f_GetVersionID() == PackageInfo.m_VersionID; ++iVersion)
+			{
+				auto &RemoteVersion = *iVersion;
+
+				bool bHasTags = true;
+				for (auto &Tag : _UpdateTags)
+				{
+					if (!RemoteVersion.m_VersionInfo.m_Tags.f_FindEqual(Tag))
+					{
+						bHasTags = false;
+						break;
+					}
+				}
+
+				if (!pOffered || (bHasTags && !bOfferedHasTags) || (bHasTags == bOfferedHasTags && CompareByTime(RemoteVersion, *pOffered) > 0))
+				{
+					pOffered = &RemoteVersion;
+					bOfferedHasTags = bHasTags;
+				}
+			}
+
+			if (pOffered)
+			{
 				PackageInfo.m_VersionInfo.m_Time = pOffered->m_VersionInfo.m_Time;
+				PackageInfo.m_VersionInfo.m_Tags = pOffered->m_VersionInfo.m_Tags;
+				PackageInfo.m_VersionInfo.m_RetrySequence = pOffered->m_VersionInfo.m_RetrySequence;
+				PackageInfo.m_VersionInfo.m_nFiles = pOffered->m_VersionInfo.m_nFiles;
+				PackageInfo.m_VersionInfo.m_nBytes = pOffered->m_VersionInfo.m_nBytes;
+			}
 		}
 
 		co_return fg_Move(PackageInfo);
