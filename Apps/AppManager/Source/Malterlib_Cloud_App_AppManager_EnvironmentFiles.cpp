@@ -33,7 +33,8 @@ namespace NMib::NCloud
 	}
 
 	// Deletes the old entry itself, including a link, but leaves entries below a link and directories that are not empty. Windows treats every
-	// reparse point as a link.
+	// reparse point as a link. The installed list doesn't record whether an entry was a directory; applications don't put their own files at
+	// paths of their package's entries.
 	void fg_AppManager_DeleteApplicationFile(NStr::CStr const &_Directory, NStr::CStr const &_File)
 	{
 		using namespace NMib::NStr;
@@ -237,9 +238,38 @@ namespace NMib::NCloud
 			SourcePrefix = _SourceDirectory.f_Extract(_Directory.f_GetLen() + 1) + "/";
 		}
 
+		NContainer::TCSet<CStr> ListedFiles;
+		for (auto &File : _Files)
+			ListedFiles[File];
+
+		// An update script can also replace a listed staged directory with a link, which installs as that link, so the entries listed below it
+		// install nothing.
+		NContainer::TCVector<CStr> Files;
 		for (auto &File : _Files)
 		{
-			if (fg_AppManager_HasLinkedParent(LinkCheckRoot, SourcePrefix + File))
+			if (!fg_AppManager_HasLinkedParent(LinkCheckRoot, SourcePrefix + File))
+			{
+				Files.f_Insert(File);
+				continue;
+			}
+
+			bool bBelowListedLink = false;
+			if (!fg_AppManager_HasLinkedParent(LinkCheckRoot, SourcePrefix))
+			{
+				auto Components = File.f_Split("/");
+				CStr Path;
+				for (umint iComponent = 0; iComponent + 1 < Components.f_GetLen(); ++iComponent)
+				{
+					Path = Path.f_IsEmpty() ? Components[iComponent] : CStr(Path / Components[iComponent]);
+					if (CFile::fs_FileExists(_SourceDirectory / Path, EFileAttrib_Link))
+					{
+						bBelowListedLink = ListedFiles.f_FindEqual(Path) != nullptr;
+						break;
+					}
+				}
+			}
+
+			if (!bBelowListedLink)
 				DMibError(fg_Format("The unpacked application file '{}' is below a link", File));
 		}
 
@@ -252,14 +282,16 @@ namespace NMib::NCloud
 		// update scripts run install nothing.
 		auto fIsOldFileSpelledOtherwise = [&](CStr const &_DestinationPath)
 			{
-				// Ignore old paths below links because cleanup leaves them in place. The identity check assumes a match is another spelling of
-				// the tracked path. A separate hard link also matches and can leave the destination occupied after cleanup.
+				// Ignore old paths below links because cleanup leaves them in place, and old links, which are never another spelling of a regular
+				// file and which Windows would follow. The identity check assumes a match is another spelling of the tracked path. A separate
+				// hard link also matches and can leave the destination occupied after cleanup.
 				for (auto &OldFile : _OldFiles)
 				{
-					if (!CFile::fs_FileExists(_Directory / OldFile, EFileAttrib_File | EFileAttrib_Link) || fg_AppManager_HasLinkedParent(_Directory, OldFile))
+					CStr OldPath = _Directory / OldFile;
+					if (!CFile::fs_FileExists(OldPath, EFileAttrib_File) || CFile::fs_FileExists(OldPath, EFileAttrib_Link) || fg_AppManager_HasLinkedParent(_Directory, OldFile))
 						continue;
 
-					if (CFile::fs_GetUniqueIdentifierOnLink(_Directory / OldFile) == CFile::fs_GetUniqueIdentifierOnLink(_DestinationPath))
+					if (CFile::fs_GetUniqueIdentifierOnLink(OldPath) == CFile::fs_GetUniqueIdentifierOnLink(_DestinationPath))
 						return true;
 				}
 
@@ -267,12 +299,32 @@ namespace NMib::NCloud
 			}
 		;
 
-		for (auto &File : _Files)
+		auto fIsRealDirectory = [&](CStr const &_File)
+			{
+				CStr Path = _Directory / _File;
+				return CFile::fs_FileExists(Path, EFileAttrib_Directory) && !CFile::fs_FileExists(Path, EFileAttrib_Link) && !fg_AppManager_HasLinkedParent(_Directory, _File);
+			}
+		;
+
+		for (auto &File : Files)
 		{
 			CStr SourcePath = _SourceDirectory / File;
 			bool bDirectory = !CFile::fs_FileExists(SourcePath, EFileAttrib_File | EFileAttrib_Link) && CFile::fs_FileExists(SourcePath, EFileAttrib_Directory);
 			if (!bDirectory && !CFile::fs_FileExists(SourcePath, EFileAttrib_File | EFileAttrib_Link))
 				continue;
+
+			// A file or link replaces a directory by a rename, which fails unless the cleanup deleted the directory, so it must be an old entry
+			// that holds only old entries at any depth. Linked subdirectories are not entered because the cleanup deletes them as links. A package
+			// keeps the spelling of a directory that becomes a file, and its directories are writable by the AppManager.
+			if (!bDirectory && fIsRealDirectory(File))
+			{
+				bool bDeleted = OldFiles.f_FindEqual(File) != nullptr;
+				for (auto &Found : CFile::fs_FindFiles(_Directory / File / "*", EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link, true, false))
+					bDeleted = bDeleted && OldFiles.f_FindEqual(CFile::fs_MakePathRelative(Found, _Directory));
+
+				if (!bDeleted)
+					DMibError(fg_Format("The application directory '{}' is where the update has a file", File));
+			}
 
 			for (CStr Path = bDirectory ? File : CStr(CFile::fs_GetPath(File)); !Path.f_IsEmpty(); Path = CFile::fs_GetPath(Path))
 			{
@@ -285,16 +337,30 @@ namespace NMib::NCloud
 			}
 		}
 
+		NContainer::TCSet<CStr> NewDirectories;
+		for (auto &File : Files)
+		{
+			CStr SourcePath = _SourceDirectory / File;
+			if (!CFile::fs_FileExists(SourcePath, EFileAttrib_File | EFileAttrib_Link) && CFile::fs_FileExists(SourcePath, EFileAttrib_Directory))
+				NewDirectories[File];
+		}
+
+		// Keep an old directory that the new version also has, so that permissions the application gave it remain.
 		for (auto &File : _OldFiles)
+		{
+			if (NewDirectories.f_FindEqual(File) && fIsRealDirectory(File))
+				continue;
+
 			fg_AppManager_DeleteApplicationFile(_Directory, File);
+		}
 
 #ifndef DPlatformFamily_Windows
-		// Preserve permissions on a directory retained from the old version because the application may have restricted access to its data.
+		// Preserve permissions on a directory retained from the old version because the application may have restricted access to its data. The
+		// modes of the old package aren't recorded, so a mode that the new package changes for a retained directory doesn't apply.
 		NContainer::TCSet<CStr> KeptDirectories;
-		for (auto &File : _Files)
+		for (auto &File : Files)
 		{
-			CStr DestinationPath = _Directory / File;
-			if (CFile::fs_FileExists(DestinationPath, EFileAttrib_Directory) && !CFile::fs_FileExists(DestinationPath, EFileAttrib_Link) && !fg_AppManager_HasLinkedParent(_Directory, File))
+			if (fIsRealDirectory(File))
 				KeptDirectories[File];
 		}
 #endif
@@ -305,7 +371,7 @@ namespace NMib::NCloud
 #endif
 
 		NContainer::TCVector<CStr> Installed;
-		for (auto &File : _Files)
+		for (auto &File : Files)
 		{
 			CStr SourcePath = _SourceDirectory / File;
 			if (!CFile::fs_FileExists(SourcePath, EFileAttrib_File | EFileAttrib_Link))
