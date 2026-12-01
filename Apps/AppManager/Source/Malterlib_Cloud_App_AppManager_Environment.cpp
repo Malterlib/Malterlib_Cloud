@@ -3471,7 +3471,8 @@ namespace NMib::NCloud::NAppManager
 
 	TCSharedPointer<CAppManagerActor::CApplication> CAppManagerActor::fp_FindAgentApplication(CStr const &_AgentApplication)
 	{
-		// A SelfUpdate.<Platform> entry must be an agent distribution for that platform or the host's self-update source.
+		// A SelfUpdate.<Platform> entry must be an agent distribution for that platform or the host's self-update source. Administrators don't
+		// give that name to other applications.
 		auto *pFindApplication = mp_Applications.f_FindEqual(_AgentApplication);
 		if
 		(

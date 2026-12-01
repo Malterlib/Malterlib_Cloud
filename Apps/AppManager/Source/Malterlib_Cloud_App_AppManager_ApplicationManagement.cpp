@@ -66,6 +66,20 @@ namespace NMib::NCloud::NAppManager
 		)
 		-> CStr
 	{
+		// The allowed paths are matched by whole path components, so a package file such as .Environment.toml isn't taken for the .Environment
+		// directory.
+		auto fIsAllowedToExist = [&](CStr const &_Path)
+			{
+				for (auto &Allow : _AllowExist)
+				{
+					if (_Path == Allow || _Path.f_StartsWith(Allow + "/"))
+						return true;
+				}
+
+				return false;
+			}
+		;
+
 		CStr Return;
 		if (!_bForceInstall && CFile::fs_FileExists(_Destination))
 		{
@@ -76,6 +90,55 @@ namespace NMib::NCloud::NAppManager
 					DMibError(fg_Format("Application already exists at: '{}'. You have to manually delete it to resue the name", _Destination));
 			}
 		}
+		auto fDirectoryReplacementError = [&](CStr const &_Path) -> CStr
+			{
+				if (!CFile::fs_FileExists(_Path, EFileAttrib_Directory) || CFile::fs_FileExists(_Path, EFileAttrib_Link))
+					return {};
+
+				if (CFile::fs_FindFiles(_Path + "/*", EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link, false, false).f_IsEmpty())
+					return {};
+
+				return "The package has a file or link at '{}', where a directory with files exists. Move the directory away to install the package."_f << _Path;
+			}
+		;
+
+		// A forced install refuses a package that replaces a directory with files before it changes anything, so the refusal leaves the
+		// destination as it was.
+		if (_bForceInstall && CFile::fs_FileExists(_Source, EFileAttrib_Directory) && CFile::fs_FileExists(_Destination, EFileAttrib_Directory))
+		{
+			CFile::CFindFilesOptions SourceOptions(_Source + "/*", true);
+			SourceOptions.m_AttribMask = EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link;
+
+			umint SourcePrefixLen = _Source.f_GetLen() + 1;
+			for (auto &Found : CFile::fs_FindFiles(SourceOptions))
+			{
+				if ((Found.m_Attribs & EFileAttrib_Directory) && !(Found.m_Attribs & EFileAttrib_Link))
+					continue;
+
+				CStr DestinationPath = _Destination / Found.m_Path.f_Extract(SourcePrefixLen);
+				if (fIsAllowedToExist(DestinationPath))
+					continue;
+
+				// The parents of a package entry are directories in the package, so the copy replaces a link of the destination among them before it
+				// copies the entry, and what the link points to stays as it is
+				bool bBelowLink = false;
+				for (CStr Parent = CFile::fs_GetPath(DestinationPath); Parent.f_GetLen() > _Destination.f_GetLen(); Parent = CFile::fs_GetPath(Parent))
+				{
+					if (CFile::fs_FileExists(Parent, EFileAttrib_Link))
+					{
+						bBelowLink = true;
+						break;
+					}
+				}
+
+				if (bBelowLink)
+					continue;
+
+				if (CStr Error = fDirectoryReplacementError(DestinationPath); !Error.f_IsEmpty())
+					DMibError(Error);
+			}
+		}
+
 		if (CFile::fs_FileExists(_Source, EFileAttrib_Directory))
 		{
 			CFile::fs_DiffCopyFileOrDirectory
@@ -84,20 +147,50 @@ namespace NMib::NCloud::NAppManager
 					, _Destination
 					, [&](CFile::EDiffCopyChange _Change, NStr::CStr const &_Source, NStr::CStr const &_Destination, NStr::CStr const &_Link) -> CFile::EDiffCopyChangeAction
 					{
+						// A forced install keeps the files that only the destination has. Deletions with a source replace a destination entry of
+						// another type, or a link with another target, with the entry of the package.
 						if
 						(
 							_bForceInstall
+							&& _Source.f_IsEmpty()
 							&& (_Change == CFile::EDiffCopyChange_DirectoryDeleted || _Change == CFile::EDiffCopyChange_FileDeleted || _Change == CFile::EDiffCopyChange_LinkDeleted)
 						)
 						{
 							return CFile::EDiffCopyChangeAction_Skip;
 						}
 
-						for (auto &Allow : _AllowExist)
+						if (fIsAllowedToExist(_Destination))
+							return CFile::EDiffCopyChangeAction_Skip;
+
+#ifndef DPlatformFamily_Windows
+						// A file that a forced install finds with the bytes of the package keeps its attributes, so it gets the mode of the package, and
+						// a private file of the package stays private. The ownership pass below removes write access for others.
+						if (_Change == CFile::EDiffCopyChange_NoChange)
 						{
-							if (_Destination.f_StartsWith(Allow))
-								return CFile::EDiffCopyChangeAction_Skip;
+							constexpr EFileAttrib c_Permissions
+								= EFileAttrib_UserRead
+								| EFileAttrib_UserWrite
+								| EFileAttrib_UserExecute
+								| EFileAttrib_GroupRead
+								| EFileAttrib_GroupWrite
+								| EFileAttrib_GroupExecute
+								| EFileAttrib_EveryoneRead
+								| EFileAttrib_EveryoneWrite
+								| EFileAttrib_EveryoneExecute
+							;
+							CFile::fs_SetAttributes(_Destination, EFileAttrib_UnixAttributesValid | (CFile::fs_GetAttributes(_Source) & c_Permissions));
+							return CFile::EDiffCopyChangeAction_Perform;
 						}
+#endif
+
+						// Replacing a directory with a file or link of the package deletes it recursively, so only an empty directory is replaced. A
+						// directory with files, which a forced install can find kept from a removed application, fails the install instead.
+						if (_Change == CFile::EDiffCopyChange_DirectoryDeleted)
+						{
+							if (CStr Error = fDirectoryReplacementError(_Destination); !Error.f_IsEmpty())
+								DMibError(Error);
+						}
+
 						return CFile::EDiffCopyChangeAction_Perform;
 					}
 					, {}
@@ -155,19 +248,13 @@ namespace NMib::NCloud::NAppManager
 
 		CFile::fs_SetAttributes(_Destination, gc_RootAttributes);
 
+		// The package files are the files of the destination outside the allowed paths, so a forced install also lists the files it keeps from a
+		// removed application there, which the next update removes as package files. Applications keep the data that outlives updates in their
+		// home directory, .home, which is an allowed path.
 		umint PrefixLen = _Destination.f_GetLen() + 1;
 		for (auto &File : Files)
 		{
-			bool bFound = false;
-			for (auto &Allow : _AllowExist)
-			{
-				if (File.m_Path.f_StartsWith(Allow))
-				{
-					bFound = true;
-					break;
-				}
-			}
-			if (bFound)
+			if (fIsAllowedToExist(File.m_Path))
 				continue;
 
 			// Ownership and mode changes follow links. A package for another platform can contain targets available only on that platform.

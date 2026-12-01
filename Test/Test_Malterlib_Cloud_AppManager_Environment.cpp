@@ -409,408 +409,6 @@ void CAppManager_Environment_Tests::f_DoTests()
 		}
 
 		{
-			DMibTestPath("Agent Package For Another Platform");
-
-			CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / "WrongPlatformAgent";
-
-			co_await
-				(
-					g_Dispatch / [PackageDirectory]() -> TCFuture<void>
-					{
-						co_await ECoroutineFlag_CaptureExceptions;
-
-						CEJsonSorted VersionInfo;
-						VersionInfo["Application"] = "AppManager";
-						VersionInfo["Version"] = "master/1.0.0";
-						VersionInfo["Platform"] = "Windows-x64";
-
-						CFile::fs_CreateDirectory(PackageDirectory);
-						CFile::fs_WriteStringToFile(PackageDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
-						co_return {};
-					}
-				)
-				.f_Timeout(g_Timeout, "Timed out creating agent package")
-			;
-
-			auto Result = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-arm64={}\"]"_f << PackageDirectory, PackageDirectory}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out enabling self update")
-			;
-
-			DMibExpect(Result.m_ExitCode, !=, 0u);
-			DMibExpectTrue(Result.f_GetCombinedOut().f_Find("for agent platform 'Linux-arm64' is for platform 'Windows-x64'") >= 0);
-
-			CStr NoVersionInfoDirectory = AppManagerTestHelper.f_RootDirectory() / "NoVersionInfoAgent";
-			auto BlockingActorCheckout = fg_BlockingActor();
-			co_await
-				(
-					g_Dispatch(BlockingActorCheckout) / [NoVersionInfoDirectory]
-					{
-						CFile::fs_CreateDirectory(NoVersionInfoDirectory);
-					}
-				)
-				.f_Timeout(g_Timeout, "Timed out creating agent package")
-			;
-
-			auto NoVersionInfoResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-arm64={}\"]"_f << NoVersionInfoDirectory, PackageDirectory}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out enabling self update")
-			;
-
-			DMibExpect(NoVersionInfoResult.m_ExitCode, !=, 0u);
-			DMibExpectTrue(NoVersionInfoResult.f_GetCombinedOut().f_Find("for agent platform 'Linux-arm64' has no readable version info") >= 0);
-
-			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
-			DMibExpectTrue(Installed.f_FindEqual("SelfUpdate.Linux-arm64") == nullptr);
-			DMibExpectTrue(Installed.f_FindEqual("SelfUpdate.Windows-x64") == nullptr);
-		}
-
-		{
-			DMibTestPath("Agent Update For Another Platform");
-
-			CStr AgentDirectory = AppManagerTestHelper.f_RootDirectory() / "OtherPlatformAgent";
-			CStr WrongPlatformDirectory = AppManagerTestHelper.f_RootDirectory() / "WrongPlatformAgent";
-
-			co_await
-				(
-					g_Dispatch / [AgentDirectory]() -> TCFuture<void>
-					{
-						co_await ECoroutineFlag_CaptureExceptions;
-
-						CEJsonSorted VersionInfo;
-						VersionInfo["Application"] = "AppManager";
-						VersionInfo["Version"] = "master/1.0.0";
-						VersionInfo["Platform"] = "Linux-riscv64";
-
-						CFile::fs_CreateDirectory(AgentDirectory);
-						CFile::fs_WriteStringToFile(AgentDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
-						co_return {};
-					}
-				)
-				.f_Timeout(g_Timeout, "Timed out creating agent package")
-			;
-
-			auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-enable-self-update", "--from-file", AgentDirectory}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out enabling self update")
-			;
-			DMibAssert(AddResult.m_ExitCode, ==, 0u);
-
-			auto AddAgainResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-riscv64={}\"]"_f << AgentDirectory, AgentDirectory}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out enabling self update")
-			;
-			DMibExpect(AddAgainResult.m_ExitCode, ==, 0u);
-			DMibExpectTrue(AddAgainResult.f_GetCombinedOut().f_Find("Application 'SelfUpdate.Linux-riscv64' is already installed") >= 0);
-
-			auto UpdateResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-update-from-file", "--name", "SelfUpdate.Linux-riscv64", WrongPlatformDirectory}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out updating agent application")
-			;
-			DMibExpect(UpdateResult.m_ExitCode, !=, 0u);
-			DMibExpectTrue(UpdateResult.f_GetCombinedOut().f_Find("provides the agent for platform 'Linux-riscv64'") >= 0);
-
-			auto VersionManagerUpdateResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-update", "--name", "SelfUpdate.Linux-riscv64", "--platform", "Linux-x64"}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out updating agent application")
-			;
-			DMibExpect(VersionManagerUpdateResult.m_ExitCode, !=, 0u);
-			DMibExpectTrue(VersionManagerUpdateResult.f_GetCombinedOut().f_Find("provides the agent for platform 'Linux-riscv64'") >= 0);
-
-			CStr OtherApplicationDirectory = AppManagerTestHelper.f_RootDirectory() / "OtherApplicationAgent";
-
-			co_await
-				(
-					g_Dispatch / [OtherApplicationDirectory]() -> TCFuture<void>
-					{
-						co_await ECoroutineFlag_CaptureExceptions;
-
-						CEJsonSorted VersionInfo;
-						VersionInfo["Application"] = "OtherApplication";
-						VersionInfo["Version"] = "master/2.0.0";
-						VersionInfo["Platform"] = "Linux-riscv64";
-
-						CFile::fs_CreateDirectory(OtherApplicationDirectory);
-						CFile::fs_WriteStringToFile(OtherApplicationDirectory / "OtherApplicationVersionInfo.json", VersionInfo.f_ToString());
-						co_return {};
-					}
-				)
-				.f_Timeout(g_Timeout, "Timed out creating package")
-			;
-
-			auto OtherApplicationResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-update-from-file", "--name", "SelfUpdate.Linux-riscv64", OtherApplicationDirectory}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out updating agent application")
-			;
-			DMibExpect(OtherApplicationResult.m_ExitCode, !=, 0u);
-			DMibExpectTrue(OtherApplicationResult.f_GetCombinedOut().f_Find("The package is for application 'OtherApplication'") >= 0);
-
-			CStr OtherApplicationArchive = AppManagerTestHelper.f_RootDirectory() / "OtherApplicationAgent.tar";
-
-			// Run the blocking archive tool off the test actor so the test timeout can end the wait.
-			auto BlockingActorCheckout = fg_BlockingActor();
-			co_await
-				(
-					g_Dispatch(BlockingActorCheckout) / [OtherApplicationDirectory, OtherApplicationArchive, BsdTar = AppManagerInfo.m_RootDirectory / "bin/bsdtar"]()
-					{
-						CProcessLaunch::fs_LaunchTool(BsdTar, {"-cf", OtherApplicationArchive, "-C", OtherApplicationDirectory, "."});
-					}
-				)
-				.f_Timeout(g_Timeout, "Timed out creating archive package")
-			;
-
-			auto ArchiveResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-update-from-file", "--name", "SelfUpdate.Linux-riscv64", OtherApplicationArchive}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out updating agent application")
-			;
-			DMibExpect(ArchiveResult.m_ExitCode, !=, 0u);
-			DMibExpectTrue(ArchiveResult.f_GetCombinedOut().f_Find("The package is for application 'OtherApplication'") >= 0);
-
-			CStr NoVersionInfoDirectory = AppManagerTestHelper.f_RootDirectory() / "NoVersionInfoAgentUpdate";
-			co_await
-				(
-					g_Dispatch(BlockingActorCheckout) / [NoVersionInfoDirectory]
-					{
-						CFile::fs_CreateDirectory(NoVersionInfoDirectory);
-						CFile::fs_WriteStringToFile(NoVersionInfoDirectory / "AppManager", "Not an agent");
-					}
-				)
-				.f_Timeout(g_Timeout, "Timed out creating package")
-			;
-
-			auto NoVersionInfoResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-update-from-file", "--name", "SelfUpdate.Linux-riscv64", NoVersionInfoDirectory}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out updating agent application")
-			;
-			DMibExpect(NoVersionInfoResult.m_ExitCode, !=, 0u);
-			DMibExpectTrue(NoVersionInfoResult.f_GetCombinedOut().f_Find("has no readable version info") >= 0);
-
-			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
-			auto pAgent = Installed.f_FindEqual("SelfUpdate.Linux-riscv64");
-			DMibAssertTrue(pAgent != nullptr);
-			DMibExpect(pAgent->m_Version.m_Platform, ==, "Linux-riscv64");
-
-			auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-remove", "SelfUpdate.Linux-riscv64"}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out removing agent application")
-			;
-			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
-		}
-
-		{
-			DMibTestPath("Agent Application Name Taken");
-
-			CStr OrdinaryDirectory = AppManagerTestHelper.f_RootDirectory() / "OrdinaryAgentName";
-			CStr AgentDirectory = AppManagerTestHelper.f_RootDirectory() / "TakenNameAgent";
-
-			co_await
-				(
-					g_Dispatch / [OrdinaryDirectory, AgentDirectory]() -> TCFuture<void>
-					{
-						co_await ECoroutineFlag_CaptureExceptions;
-
-						CFile::fs_CreateDirectory(OrdinaryDirectory);
-						CFile::fs_WriteStringToFile(OrdinaryDirectory / "Data.txt", "Ordinary");
-
-						CEJsonSorted VersionInfo;
-						VersionInfo["Application"] = "AppManager";
-						VersionInfo["Version"] = "master/1.0.0";
-						VersionInfo["Platform"] = "Linux-mips64";
-
-						CFile::fs_CreateDirectory(AgentDirectory);
-						CFile::fs_WriteStringToFile(AgentDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
-						co_return {};
-					}
-				)
-				.f_Timeout(g_Timeout, "Timed out creating packages")
-			;
-
-			auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-add", "--from-file", OrdinaryDirectory, "--name", "SelfUpdate.Linux-mips64"}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out adding application")
-			;
-			DMibAssert(AddResult.m_ExitCode, ==, 0u);
-
-			auto EnableResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-mips64={}\"]"_f << AgentDirectory, AgentDirectory}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out enabling self update")
-			;
-			DMibExpect(EnableResult.m_ExitCode, !=, 0u);
-			DMibExpectTrue(EnableResult.f_GetCombinedOut().f_Find("isn't the agent distribution for platform 'Linux-mips64'") >= 0);
-
-			auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-remove", "SelfUpdate.Linux-mips64"}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out removing application")
-			;
-			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
-
-			// The first removal retains the directory, so use another platform for the agent to avoid reusing that path.
-			CStr HostNameAgentDirectory = AppManagerTestHelper.f_RootDirectory() / "HostNameTakenAgent";
-			auto BlockingActorCheckout = fg_BlockingActor();
-			co_await
-				(
-					g_Dispatch(BlockingActorCheckout) / [HostNameAgentDirectory]
-					{
-						CEJsonSorted VersionInfo;
-						VersionInfo["Application"] = "AppManager";
-						VersionInfo["Version"] = "master/1.0.0";
-						VersionInfo["Platform"] = "Linux-ppc64le";
-
-						CFile::fs_CreateDirectory(HostNameAgentDirectory);
-						CFile::fs_WriteStringToFile(HostNameAgentDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
-					}
-				)
-				.f_Timeout(g_Timeout, "Timed out creating package")
-			;
-
-			auto AddHostNameResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-add", "--from-file", OrdinaryDirectory, "--name", "SelfUpdate"}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out adding application")
-			;
-			DMibAssert(AddHostNameResult.m_ExitCode, ==, 0u);
-
-			auto EnableHostNameResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-ppc64le={}\"]"_f << HostNameAgentDirectory, OrdinaryDirectory}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out enabling self update")
-			;
-			DMibExpect(EnableHostNameResult.m_ExitCode, !=, 0u);
-			DMibExpectTrue(EnableHostNameResult.f_GetCombinedOut().f_Find("Application 'SelfUpdate' is installed, but isn't the self update source") >= 0);
-
-			for (auto &Name : {CStr("SelfUpdate"), CStr("SelfUpdate.Linux-ppc64le")})
-			{
-				DMibTestPath(Name);
-
-				auto RemoveHostNameResult = co_await AppManagerTestHelper.f_LaunchSimple
-					(
-						AppManagerInfo.m_RootDirectory / "AppManager"
-						, {"--application-remove", Name}
-						, AppManagerInfo.m_RootDirectory
-					)
-					.f_Timeout(g_Timeout, "Timed out removing application")
-				;
-				DMibExpect(RemoveHostNameResult.m_ExitCode, ==, 0u);
-			}
-		}
-
-#ifndef DPlatformFamily_Windows
-		{
-			DMibTestPath("Linked Non-Executable On Host");
-
-			CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / "LinkedNonExecutable";
-
-			co_await
-				(
-					g_Dispatch / [PackageDirectory]() -> TCFuture<void>
-					{
-						co_await ECoroutineFlag_CaptureExceptions;
-
-						CFile::fs_CreateDirectory(PackageDirectory);
-						CFile::fs_WriteStringToFile(PackageDirectory / "Data.txt", "Not executable");
-						CFile::fs_CreateSymbolicLink("Data.txt", PackageDirectory / "Executable", EFileAttrib_File, ESymbolicLinkFlag_None);
-						co_return {};
-					}
-				)
-				.f_Timeout(g_Timeout, "Timed out creating package")
-			;
-
-			auto Result = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-add", "--from-file", PackageDirectory, "--name", "LinkedNonExecutable", "--executable", "Executable"}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out adding application")
-			;
-
-			DMibExpect(Result.m_ExitCode, !=, 0u);
-			DMibExpectTrue(Result.f_GetCombinedOut().f_Find("does not exist or does not have the executable flag set") >= 0);
-
-			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
-			DMibExpectTrue(Installed.f_FindEqual("LinkedNonExecutable") == nullptr);
-
-			CAppManagerInterface::CEnvironmentSettings LocalSettings;
-			LocalSettings.m_Type = CAppManagerInterface::EEnvironmentType_Local;
-			LocalSettings.m_AutoStart = false;
-
-			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("LinkedLocalEnv", LocalSettings).f_Timeout(g_Timeout, "Timed out adding environment");
-
-			auto LocalResult = co_await AppManagerTestHelper.f_LaunchSimple
-				(
-					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-add", "--from-file", PackageDirectory, "--name", "LinkedNonExecutableLocal", "--executable", "Executable", "--launch-environment", "LinkedLocalEnv"}
-					, AppManagerInfo.m_RootDirectory
-				)
-				.f_Timeout(g_Timeout, "Timed out adding application")
-			;
-
-			DMibExpect(LocalResult.m_ExitCode, !=, 0u);
-			DMibExpectTrue(LocalResult.f_GetCombinedOut().f_Find("does not exist or does not have the executable flag set") >= 0);
-
-			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("LinkedLocalEnv").f_Timeout(g_Timeout, "Timed out removing environment");
-		}
-#endif
-
-		{
 			DMibTestPath("OS Dependencies Without Executable");
 
 			CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / "DependenciesWithoutExecutable";
@@ -1014,6 +612,8 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 							if (Version == "1.0.0")
 								VersionInfo["ExtraInfo"]["OSDependencies"]["NoSuchOS"] = _["curl"];
+							else
+								VersionInfo["ExtraInfo"]["Backup"]["IncludeWildcards"]["Data/^*"] = nullptr;
 
 							CFile::fs_CreateDirectory(PackageDirectory);
 							CFile::fs_WriteStringToFile(PackageDirectory / "UpdatedFilesVersionInfo.json", VersionInfo.f_ToString());
@@ -1072,6 +672,8 @@ void CAppManager_Environment_Tests::f_DoTests()
 				DMibAssertTrue(pBefore != nullptr);
 
 				DMibExpectTrue(pBefore->m_OSDependencies.f_IsEmpty());
+				// The include rules of a package don't replace the saved ones, which the add left empty
+				DMibExpectTrue(pBefore->m_Backup_IncludeWildcards.f_FindEqual("Data/^*") == nullptr);
 				NTime::CTime InstalledTime = pBefore->m_VersionInfo.m_Time;
 				DMibAssertTrue(InstalledTime.f_IsValid());
 
@@ -1115,6 +717,186 @@ void CAppManager_Environment_Tests::f_DoTests()
 				.f_Timeout(g_Timeout, "Timed out removing application")
 			;
 			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
+
+			{
+				DMibTestPath("Forced Install Keeps Environment Storage From Updates");
+
+				// The removal kept the host files, and the storage of an environment and a VM image whose parent the application was stays
+				CStr KeptDisk = ApplicationDirectory / ".Environment/KeptEnvironment/DataDisk.img";
+				CStr KeptImage = ApplicationDirectory / ".VMImages/KeptImage/Disk.img";
+
+				// A package file whose name starts like the storage directories is a package file of its own
+				CStr PackageFile = ".Environment.toml";
+				co_await
+					(
+						g_Dispatch / [KeptDisk, KeptImage, PackageFilePath = PackagesDirectory / "1.0.1" / PackageFile, ApplicationDirectory]
+						{
+							CFile::fs_CreateDirectory(CFile::fs_GetPath(KeptDisk));
+							CFile::fs_WriteStringToFile(KeptDisk, "Kept environment data");
+							CFile::fs_CreateDirectory(CFile::fs_GetPath(KeptImage));
+							CFile::fs_WriteStringToFile(KeptImage, "Kept image");
+							CFile::fs_WriteStringToFile(PackageFilePath, "Only in 1.0.1");
+
+#ifndef DPlatformFamily_Windows
+							// The kept files have a link that the package replaces with a link to another target
+							CFile::fs_CreateSymbolicLink("Data.txt", CFile::fs_GetPath(PackageFilePath) / "Selected", EFileAttrib_File, ESymbolicLinkFlag_None);
+							CFile::fs_WriteStringToFile(ApplicationDirectory / "Kept.txt", "Kept");
+							CFile::fs_CreateSymbolicLink("Kept.txt", ApplicationDirectory / "Selected", EFileAttrib_File, ESymbolicLinkFlag_None);
+#endif
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out creating environment storage")
+				;
+
+				auto ForcedAddResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-add", "--from-file", PackagesDirectory / "1.0.1", "--name", "UpdatedFiles", "--force-install"}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out adding application")
+				;
+				DMibAssert(ForcedAddResult.m_ExitCode, ==, 0u);
+
+				auto [bPackageFileInstalled, SelectedTarget] = co_await
+					(
+						g_Dispatch / [PackageFilePath = ApplicationDirectory / PackageFile, ApplicationDirectory]
+						{
+							CStr SelectedTarget;
+#ifndef DPlatformFamily_Windows
+							SelectedTarget = CFile::fs_ResolveSymbolicLink(ApplicationDirectory / "Selected");
+#endif
+							return fg_Tuple(CFile::fs_FileExists(PackageFilePath), SelectedTarget);
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out reading application files")
+				;
+				DMibExpectTrue(bPackageFileInstalled);
+#ifndef DPlatformFamily_Windows
+				DMibExpect(SelectedTarget, ==, "Data.txt");
+#endif
+
+				auto UpdateResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-update-from-file", "--name", "UpdatedFiles", PackagesDirectory / "1.0.2"}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out updating application")
+				;
+				DMibAssert(UpdateResult.m_ExitCode, ==, 0u);
+
+				auto [bDiskKept, bImageKept, bExtraExists, bPackageFileExists] = co_await
+					(
+						g_Dispatch / [KeptDisk, KeptImage, ApplicationDirectory, PackageFile]()
+						{
+							return fg_Tuple
+								(
+									CFile::fs_FileExists(KeptDisk)
+									, CFile::fs_FileExists(KeptImage)
+									, CFile::fs_FileExists(ApplicationDirectory / "Extra.txt")
+									, CFile::fs_FileExists(ApplicationDirectory / PackageFile)
+								)
+							;
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out reading application files")
+				;
+				DMibExpectTrue(bDiskKept);
+				DMibExpectTrue(bImageKept);
+				DMibExpectFalse(bExtraExists);
+				DMibExpectFalse(bPackageFileExists);
+
+				auto ForcedRemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-remove", "UpdatedFiles"}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out removing application")
+				;
+				DMibExpect(ForcedRemoveResult.m_ExitCode, ==, 0u);
+			}
+
+			{
+				DMibTestPath("Forced Install Keeps Retained Files In A Directory The Package Replaces");
+
+				// The removal kept the files of the application in a directory that packages have a file or a link to a directory at, and a file
+				// that a package has a directory at, which the refused install keeps
+				CStr KeptFile = ApplicationDirectory / "Config/Local.conf";
+				CStr KeptAssets = ApplicationDirectory / "Assets";
+				TCVector<CStr> Packages = {PackagesDirectory / "ConfigFile", PackagesDirectory / "ConfigFileAndAssetsDirectory"};
+#ifndef DPlatformFamily_Windows
+				Packages.f_Insert(PackagesDirectory / "ConfigLink");
+#endif
+
+				co_await
+					(
+						g_Dispatch / [KeptFile, KeptAssets, PackagesDirectory]
+						{
+							CFile::fs_CreateDirectory(CFile::fs_GetPath(KeptFile));
+							CFile::fs_WriteStringToFile(KeptFile, "Kept");
+							CFile::fs_WriteStringToFile(KeptAssets, "Kept");
+
+							CEJsonSorted VersionInfo;
+							VersionInfo["Application"] = "UpdatedFiles";
+							VersionInfo["Version"] = "master/1.0.3";
+							VersionInfo["Platform"] = "TestPlatform";
+
+							CFile::fs_CreateDirectory(PackagesDirectory / "ConfigFile");
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigFile/UpdatedFilesVersionInfo.json", VersionInfo.f_ToString());
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigFile/Config", "Package");
+
+							CFile::fs_CreateDirectory(PackagesDirectory / "ConfigFileAndAssetsDirectory/Assets");
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigFileAndAssetsDirectory/UpdatedFilesVersionInfo.json", VersionInfo.f_ToString());
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigFileAndAssetsDirectory/Config", "Package");
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigFileAndAssetsDirectory/Assets/Image.txt", "Package");
+
+#ifndef DPlatformFamily_Windows
+							CFile::fs_CreateDirectory(PackagesDirectory / "ConfigLink/Defaults");
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigLink/UpdatedFilesVersionInfo.json", VersionInfo.f_ToString());
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigLink/Defaults/Local.conf", "Package");
+							CFile::fs_CreateSymbolicLink("Defaults", PackagesDirectory / "ConfigLink/Config", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+#endif
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out creating packages")
+				;
+
+				for (auto &Package : Packages)
+				{
+					DMibTestPath(CFile::fs_GetFile(Package));
+
+					auto ForcedAddResult = co_await AppManagerTestHelper.f_LaunchSimple
+						(
+							AppManagerInfo.m_RootDirectory / "AppManager"
+							, {"--application-add", "--from-file", Package, "--name", "UpdatedFiles", "--force-install"}
+							, AppManagerInfo.m_RootDirectory
+						)
+						.f_Timeout(g_Timeout, "Timed out adding application")
+					;
+					DMibExpect(ForcedAddResult.m_ExitCode, !=, 0u);
+					DMibExpectTrue(ForcedAddResult.f_GetCombinedOut().f_Find("where a directory with files exists") >= 0);
+
+					auto KeptContents = co_await
+						(
+							g_Dispatch / [KeptFile, KeptAssets]() -> CStr
+							{
+								CStr Contents;
+								for (auto &Path : {KeptFile, KeptAssets})
+								{
+									if (CFile::fs_FileExists(Path, EFileAttrib_File))
+										Contents += CFile::fs_ReadStringFromFile(Path);
+								}
+
+								return Contents;
+							}
+						)
+						.f_Timeout(g_Timeout, "Timed out reading application files")
+					;
+					DMibExpect(KeptContents, ==, "KeptKept");
+				}
+			}
 		}
 
 		{
@@ -1551,6 +1333,457 @@ void CAppManager_Environment_Tests::f_DoTests()
 			auto Environments = co_await fGetEnvironments();
 			DMibExpectTrue(Environments.f_FindEqual("ContainerEnv") == nullptr);
 		}
+
+		co_return {};
+	};
+
+	DMibTestSuite("Agent Distributions") -> TCFuture<void>
+	{
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper("AppManagerEnvironmentAgentTests", Options, g_Timeout);
+
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		co_await AppManagerTestHelper.f_Setup(1);
+
+		auto &AppManagerInfo = *AppManagerTestHelper.m_pState->m_AppManagerInfos.f_FindAny();
+		auto &Interface = AppManagerInfo.m_Interface;
+
+		{
+			DMibTestPath("Agent Package For Another Platform");
+
+			CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / "WrongPlatformAgent";
+
+			co_await
+				(
+					g_Dispatch / [PackageDirectory]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "AppManager";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = "Linux-s390x";
+
+						CFile::fs_CreateDirectory(PackageDirectory);
+						CFile::fs_WriteStringToFile(PackageDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating agent package")
+			;
+
+			auto Result = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-ppc64le={}\"]"_f << PackageDirectory, PackageDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out enabling self update")
+			;
+
+			DMibExpect(Result.m_ExitCode, !=, 0u);
+			DMibExpectTrue(Result.f_GetCombinedOut().f_Find("for agent platform 'Linux-ppc64le' is for platform 'Linux-s390x'") >= 0);
+
+			CStr NoVersionInfoDirectory = AppManagerTestHelper.f_RootDirectory() / "NoVersionInfoAgent";
+			auto BlockingActorCheckout = fg_BlockingActor();
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [NoVersionInfoDirectory]
+					{
+						CFile::fs_CreateDirectory(NoVersionInfoDirectory);
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating agent package")
+			;
+
+			auto NoVersionInfoResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-ppc64le={}\"]"_f << NoVersionInfoDirectory, PackageDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out enabling self update")
+			;
+
+			DMibExpect(NoVersionInfoResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(NoVersionInfoResult.f_GetCombinedOut().f_Find("for agent platform 'Linux-ppc64le'") >= 0);
+			DMibExpectTrue(NoVersionInfoResult.f_GetCombinedOut().f_Find("has no VersionInfo.json") >= 0);
+
+			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			DMibExpectTrue(Installed.f_FindEqual("SelfUpdate.Linux-ppc64le") == nullptr);
+			DMibExpectTrue(Installed.f_FindEqual("SelfUpdate.Linux-s390x") == nullptr);
+		}
+
+		{
+			DMibTestPath("Agent Update For Another Platform");
+
+			CStr AgentDirectory = AppManagerTestHelper.f_RootDirectory() / "OtherPlatformAgent";
+			CStr WrongPlatformDirectory = AppManagerTestHelper.f_RootDirectory() / "WrongPlatformAgent";
+
+			co_await
+				(
+					g_Dispatch / [AgentDirectory]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "AppManager";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = "Linux-riscv64";
+
+						CFile::fs_CreateDirectory(AgentDirectory);
+						CFile::fs_WriteStringToFile(AgentDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating agent package")
+			;
+
+			auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-enable-self-update", "--from-file", AgentDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out enabling self update")
+			;
+			DMibAssert(AddResult.m_ExitCode, ==, 0u);
+
+			auto AddAgainResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-riscv64={}\"]"_f << AgentDirectory, AgentDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out enabling self update")
+			;
+			DMibExpect(AddAgainResult.m_ExitCode, ==, 0u);
+			DMibExpectTrue(AddAgainResult.f_GetCombinedOut().f_Find("Application 'SelfUpdate.Linux-riscv64' is already installed") >= 0);
+
+			auto AddPackageAgainResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-enable-self-update", "--from-file", AgentDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out enabling self update")
+			;
+			DMibExpect(AddPackageAgainResult.m_ExitCode, ==, 0u);
+			DMibExpectTrue(AddPackageAgainResult.f_GetCombinedOut().f_Find("Application 'SelfUpdate.Linux-riscv64' is already installed") >= 0);
+
+			auto UpdateResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-update-from-file", "--name", "SelfUpdate.Linux-riscv64", WrongPlatformDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out updating agent application")
+			;
+			DMibExpect(UpdateResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(UpdateResult.f_GetCombinedOut().f_Find("provides the agent for platform 'Linux-riscv64'") >= 0);
+
+			auto VersionManagerUpdateResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-update", "--name", "SelfUpdate.Linux-riscv64", "--platform", "Linux-x64"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out updating agent application")
+			;
+			DMibExpect(VersionManagerUpdateResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(VersionManagerUpdateResult.f_GetCombinedOut().f_Find("provides the agent for platform 'Linux-riscv64'") >= 0);
+
+			CStr OtherApplicationDirectory = AppManagerTestHelper.f_RootDirectory() / "OtherApplicationAgent";
+
+			co_await
+				(
+					g_Dispatch / [OtherApplicationDirectory]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "OtherApplication";
+						VersionInfo["Version"] = "master/2.0.0";
+						VersionInfo["Platform"] = "Linux-riscv64";
+
+						CFile::fs_CreateDirectory(OtherApplicationDirectory);
+						CFile::fs_WriteStringToFile(OtherApplicationDirectory / "OtherApplicationVersionInfo.json", VersionInfo.f_ToString());
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating package")
+			;
+
+			auto OtherApplicationResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-update-from-file", "--name", "SelfUpdate.Linux-riscv64", OtherApplicationDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out updating agent application")
+			;
+			DMibExpect(OtherApplicationResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(OtherApplicationResult.f_GetCombinedOut().f_Find("The package is for application 'OtherApplication'") >= 0);
+
+			CStr OtherApplicationArchive = AppManagerTestHelper.f_RootDirectory() / "OtherApplicationAgent.tar";
+
+			// Run the blocking archive tool off the test actor so the test timeout can end the wait.
+			auto BlockingActorCheckout = fg_BlockingActor();
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [OtherApplicationDirectory, OtherApplicationArchive, BsdTar = AppManagerInfo.m_RootDirectory / "bin/bsdtar"]()
+					{
+						CProcessLaunch::fs_LaunchTool(BsdTar, {"-cf", OtherApplicationArchive, "-C", OtherApplicationDirectory, "."});
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating archive package")
+			;
+
+			auto ArchiveResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-update-from-file", "--name", "SelfUpdate.Linux-riscv64", OtherApplicationArchive}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out updating agent application")
+			;
+			DMibExpect(ArchiveResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(ArchiveResult.f_GetCombinedOut().f_Find("The package is for application 'OtherApplication'") >= 0);
+
+			CStr NoVersionInfoDirectory = AppManagerTestHelper.f_RootDirectory() / "NoVersionInfoAgentUpdate";
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [NoVersionInfoDirectory]
+					{
+						CFile::fs_CreateDirectory(NoVersionInfoDirectory);
+						CFile::fs_WriteStringToFile(NoVersionInfoDirectory / "AppManager", "Not an agent");
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating package")
+			;
+
+			auto NoVersionInfoResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-update-from-file", "--name", "SelfUpdate.Linux-riscv64", NoVersionInfoDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out updating agent application")
+			;
+			DMibExpect(NoVersionInfoResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(NoVersionInfoResult.f_GetCombinedOut().f_Find("has no readable version info") >= 0);
+
+			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			auto pAgent = Installed.f_FindEqual("SelfUpdate.Linux-riscv64");
+			DMibAssertTrue(pAgent != nullptr);
+			DMibExpect(pAgent->m_Version.m_Platform, ==, "Linux-riscv64");
+
+			auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-remove", "SelfUpdate.Linux-riscv64"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing agent application")
+			;
+			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
+		}
+
+		{
+			DMibTestPath("Agent Application Name Taken");
+
+			CStr OrdinaryDirectory = AppManagerTestHelper.f_RootDirectory() / "OrdinaryAgentName";
+			CStr AgentDirectory = AppManagerTestHelper.f_RootDirectory() / "TakenNameAgent";
+
+			co_await
+				(
+					g_Dispatch / [OrdinaryDirectory, AgentDirectory, HostPlatform = AppManagerTestHelper.m_pState->m_PackageInfo.m_VersionID.m_Platform]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted OrdinaryVersionInfo;
+						OrdinaryVersionInfo["Application"] = "OrdinaryAgentName";
+						OrdinaryVersionInfo["Version"] = "master/1.0.0";
+						OrdinaryVersionInfo["Platform"] = HostPlatform;
+
+						CFile::fs_CreateDirectory(OrdinaryDirectory);
+						CFile::fs_WriteStringToFile(OrdinaryDirectory / "Data.txt", "Ordinary");
+						CFile::fs_WriteStringToFile(OrdinaryDirectory / "OrdinaryAgentNameVersionInfo.json", OrdinaryVersionInfo.f_ToString());
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "AppManager";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = "Linux-mips64";
+
+						CFile::fs_CreateDirectory(AgentDirectory);
+						CFile::fs_WriteStringToFile(AgentDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating packages")
+			;
+
+			auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", OrdinaryDirectory, "--name", "SelfUpdate.Linux-mips64"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+			DMibAssert(AddResult.m_ExitCode, ==, 0u);
+
+			auto EnableResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-mips64={}\"]"_f << AgentDirectory, AgentDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out enabling self update")
+			;
+			DMibExpect(EnableResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(EnableResult.f_GetCombinedOut().f_Find("isn't the agent distribution for platform 'Linux-mips64'") >= 0);
+
+			auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-remove", "SelfUpdate.Linux-mips64"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing application")
+			;
+			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
+
+			// The first removal retains the directory, so use another platform for the agent to avoid reusing that path.
+			CStr HostNameAgentDirectory = AppManagerTestHelper.f_RootDirectory() / "HostNameTakenAgent";
+			auto BlockingActorCheckout = fg_BlockingActor();
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [HostNameAgentDirectory]
+					{
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "AppManager";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = "Linux-ppc64le";
+
+						CFile::fs_CreateDirectory(HostNameAgentDirectory);
+						CFile::fs_WriteStringToFile(HostNameAgentDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating package")
+			;
+
+			auto AddHostNameResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", OrdinaryDirectory, "--name", "SelfUpdate"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+			DMibAssert(AddHostNameResult.m_ExitCode, ==, 0u);
+
+			auto EnableHostNameResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-enable-self-update", "--from-file", "--agent-platforms", "[\"Linux-ppc64le={}\"]"_f << HostNameAgentDirectory, OrdinaryDirectory}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out enabling self update")
+			;
+			DMibExpect(EnableHostNameResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(EnableHostNameResult.f_GetCombinedOut().f_Find("Application 'SelfUpdate' is installed, but isn't the self update source") >= 0);
+
+			for (auto &Name : {CStr("SelfUpdate"), CStr("SelfUpdate.Linux-ppc64le")})
+			{
+				DMibTestPath(Name);
+
+				auto RemoveHostNameResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-remove", Name}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out removing application")
+				;
+				DMibExpect(RemoveHostNameResult.m_ExitCode, ==, 0u);
+			}
+		}
+
+#ifndef DPlatformFamily_Windows
+		{
+			DMibTestPath("Linked Non-Executable On Host");
+
+			CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / "LinkedNonExecutable";
+
+			co_await
+				(
+					g_Dispatch / [PackageDirectory, HostPlatform = AppManagerTestHelper.m_pState->m_PackageInfo.m_VersionID.m_Platform]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "LinkedNonExecutable";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = HostPlatform;
+
+						CFile::fs_CreateDirectory(PackageDirectory);
+						CFile::fs_WriteStringToFile(PackageDirectory / "LinkedNonExecutableVersionInfo.json", VersionInfo.f_ToString());
+						CFile::fs_WriteStringToFile(PackageDirectory / "Data.txt", "Not executable");
+						CFile::fs_CreateSymbolicLink("Data.txt", PackageDirectory / "Executable", EFileAttrib_File, ESymbolicLinkFlag_None);
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating package")
+			;
+
+			auto Result = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", PackageDirectory, "--name", "LinkedNonExecutable", "--executable", "Executable"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+
+			DMibExpect(Result.m_ExitCode, !=, 0u);
+			DMibExpectTrue(Result.f_GetCombinedOut().f_Find("does not exist or does not have the executable flag set") >= 0);
+
+			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			DMibExpectTrue(Installed.f_FindEqual("LinkedNonExecutable") == nullptr);
+
+			CAppManagerInterface::CEnvironmentSettings LocalSettings;
+			LocalSettings.m_Type = CAppManagerInterface::EEnvironmentType_Local;
+			LocalSettings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("LinkedLocalEnv", LocalSettings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			auto LocalResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", PackageDirectory, "--name", "LinkedNonExecutableLocal", "--executable", "Executable", "--launch-environment", "LinkedLocalEnv"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+
+			DMibExpect(LocalResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(LocalResult.f_GetCombinedOut().f_Find("does not exist or does not have the executable flag set") >= 0);
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("LinkedLocalEnv").f_Timeout(g_Timeout, "Timed out removing environment");
+		}
+#endif
 
 		co_return {};
 	};

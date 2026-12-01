@@ -116,9 +116,14 @@ namespace NMib::NCloud::NAppManager
 				}
 
 				// A full resend clears this manager's cached versions. Query agent distribution platforms again because the subscription can
-				// omit them.
+				// omit them. Startup waits for the initial notification, so list in the background and check for updates when the listings
+				// finish, but not before the delay that lets other managers send their versions. An agent distribution whose update source
+				// changes is listed at the next full resend, and before that new versions reach it as notifications.
+				TCSharedPointer<bool> pAutoUpdateDelayPassed;
+				TCSharedPointer<bool> pListingsPending;
 				if (_NewVersions.m_bFullResend)
 				{
+					pAutoUpdateDelayPassed = fg_Construct(false);
 					auto VersionManager = Manager.f_GetManager();
 
 					TCMap<CStr, TCSet<CStr>> AgentPlatforms;
@@ -129,20 +134,57 @@ namespace NMib::NCloud::NAppManager
 							AgentPlatforms[pApplication->m_Settings.m_VersionManagerApplication][Platform];
 					}
 
+					TCFutureVector<void> ListResults;
 					for (auto &Platforms : AgentPlatforms)
 					{
 						for (auto &Platform : Platforms)
-							co_await fp_VersionManagerListPlatformVersionsFrom(VersionManager, AgentPlatforms.fs_GetKey(Platforms), Platform);
+							fp_VersionManagerListPlatformVersionsFrom(VersionManager, AgentPlatforms.fs_GetKey(Platforms), Platform) > ListResults;
+					}
+
+					// Automatic updates select a version once the listings are done too, so that they don't install a build that a listing still
+					// to come supersedes. A manual update selects from the versions known when it runs. Only this resend's listings hold the
+					// check: a check that an add of an agent distribution runs meanwhile can install an older build, and the check that ends these
+					// listings then installs the newer one.
+					if (!ListResults.f_IsEmpty())
+					{
+						pListingsPending = fg_Construct(true);
+						fg_AllDone(ListResults) > [this, pAutoUpdateDelayPassed, pListingsPending](TCAsyncResult<void> &&_Result)
+							{
+								if (!_Result)
+									DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to list the versions of agent platforms: {}", _Result.f_GetExceptionStr());
+
+								*pListingsPending = false;
+
+								// The check after the delay covers listings that finish before it.
+								if (*pAutoUpdateDelayPassed)
+									fp_AutoUpdate_Update();
+							}
+						;
 					}
 				}
 
 				if (_NewVersions.m_bFullResend && mp_AutoUpdateDelay >= 0.01)
 				{
 					DMibLog(Debug, "Delaying after first version notification: {}", mp_AutoUpdateDelay);
+					++mp_nAutoUpdateDelays;
+					auto DelayScope = g_OnScopeExitActor / [this]
+						{
+							--mp_nAutoUpdateDelays;
+						}
+					;
 					co_await fg_Timeout(mp_AutoUpdateDelay); // Wait for other managers to send their versions
+
+					// The scope only ends a delay whose coroutine is destroyed. It queues the decrement, which the check below would still
+					// see as a running delay.
+					DelayScope->f_Clear();
+					--mp_nAutoUpdateDelays;
 				}
 
-				fp_AutoUpdate_Update();
+				if (pAutoUpdateDelayPassed)
+					*pAutoUpdateDelayPassed = true;
+
+				if (!pListingsPending || !*pListingsPending)
+					fp_AutoUpdate_Update();
 
 				co_return {};
 			}
@@ -218,6 +260,18 @@ namespace NMib::NCloud::NAppManager
 
 		DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to list the versions of '{}' from a version manager: {}", _Application, Result.f_GetExceptionStr());
 
+		pState = mp_VersionManagers.f_FindEqual(_Manager);
+		if (!pState || pState->m_SubscribeSequence != SubscribeSequence)
+			co_return {};
+
+		// A full resend lists again while an earlier retry can still be waiting. Access denied can't be told apart from other failures, so a
+		// denied listing is retried too.
+		auto &RetrySequence = pState->m_ListRetrySequences[_Application][_Platform];
+		if (RetrySequence == SubscribeSequence)
+			co_return {};
+
+		RetrySequence = SubscribeSequence;
+
 		fp_VersionManagerRetryListPlatformVersions(_Manager, _Application, _Platform, SubscribeSequence)
 			> fg_LogError("Malterlib/Cloud/AppManager", "Failed to list the versions of an agent platform again")
 		;
@@ -234,12 +288,35 @@ namespace NMib::NCloud::NAppManager
 			co_await fg_Timeout(60.0);
 
 			auto *pState = mp_VersionManagers.f_FindEqual(_Manager);
-			if (!pState || pState->m_SubscribeSequence != _SubscribeSequence)
+			if (!pState)
 				co_return {};
+
+			// Stop once no installed application uses the platform, as after the removal of an agent distribution or a failed add. An add that
+			// still downloads doesn't count, so the retry can stop before it registers; builds of the platform then reach it as notifications or
+			// with the next full resend.
+			bool bPlatformUsed = false;
+			for (auto &pApplication : mp_Applications)
+			{
+				if (pApplication->m_Settings.m_VersionManagerApplication == _Application && pApplication->m_LastInstalledVersion.m_Platform == _Platform)
+				{
+					bPlatformUsed = true;
+					break;
+				}
+			}
+
+			if (pState->m_SubscribeSequence != _SubscribeSequence || !bPlatformUsed)
+			{
+				fp_VersionManagerRemoveListRetry(*pState, _Application, _Platform, _SubscribeSequence);
+				co_return {};
+			}
 
 			auto Result = co_await fp_VersionManagerTryListPlatformVersionsFrom(_Manager, _Application, _Platform).f_Wrap();
 			if (Result)
+			{
+				if (auto *pListedState = mp_VersionManagers.f_FindEqual(_Manager))
+					fp_VersionManagerRemoveListRetry(*pListedState, _Application, _Platform, _SubscribeSequence);
 				break;
+			}
 
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to list the versions of '{}' from a version manager again: {}", _Application, Result.f_GetExceptionStr());
 		}
@@ -249,11 +326,28 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+	void CAppManagerActor::fp_VersionManagerRemoveListRetry(CVersionManagerState &o_State, CStr const &_Application, CStr const &_Platform, umint _SubscribeSequence)
+	{
+		auto *pPlatforms = o_State.m_ListRetrySequences.f_FindEqual(_Application);
+		if (!pPlatforms)
+			return;
+
+		auto *pSequence = pPlatforms->f_FindEqual(_Platform);
+		if (!pSequence || *pSequence != _SubscribeSequence)
+			return;
+
+		pPlatforms->f_Remove(pSequence);
+		if (pPlatforms->f_IsEmpty())
+			o_State.m_ListRetrySequences.f_Remove(pPlatforms);
+	}
+
 	TCFuture<void> CAppManagerActor::fp_VersionManagerTryListPlatformVersionsFrom(TCDistributedActor<CVersionManager> _Manager, CStr _Application, CStr _Platform)
 	{
 		CVersionManager::CListVersions Params;
 		Params.m_ForApplication = _Application;
 
+		// The listing holds the whole version history of the application, as for the version listing of the cloud client, and must fit in one
+		// reply.
 		auto Result = co_await _Manager.f_CallActor(&CVersionManager::f_ListVersions)(fg_Move(Params)).f_Timeout(60.0, "Timed out listing the versions of the application");
 
 		auto *pState = mp_VersionManagers.f_FindEqual(_Manager);
@@ -264,11 +358,30 @@ namespace NMib::NCloud::NAppManager
 		if (!pVersions)
 			co_return {};
 
+		// Version managers don't notify removed versions, so like the versions from the subscription, a listing only adds them and removed ones
+		// stay cached until the next subscription. A reply to a listing of an earlier subscription is added too: its builds were offered by the
+		// same manager, and a withdrawn one among them stays cached as a withdrawn build does without a new subscription.
 		for (auto &VersionInfo : *pVersions)
 		{
 			auto &VersionID = pVersions->fs_GetKey(VersionInfo);
 			if (VersionID.m_Platform != _Platform)
 				continue;
+
+			// Update selection orders versions by time.
+			if (!VersionInfo.m_Time.f_IsValid())
+			{
+				DMibLogWithCategory
+					(
+						Malterlib/Cloud/AppManager
+						, Warning
+						, "<{}> Skipping version {} of application '{}', which has no valid time"
+						, pState->m_HostInfo.m_HostInfo
+						, VersionID
+						, _Application
+					)
+				;
+				continue;
+			}
 
 			auto &Version = *(pState->m_Versions[_Application](VersionID, pState));
 			Version.f_SetApplication(nullptr);
