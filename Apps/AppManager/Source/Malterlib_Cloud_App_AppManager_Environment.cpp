@@ -4816,7 +4816,8 @@ namespace NMib::NCloud::NAppManager
 		;
 	}
 
-	// Waits for any pending configuration, retrying a failed configuration first when no request is pending.
+	// Waits for any pending configuration, retrying a failed configuration first when no request is pending. A failed configuration fails its
+	// waiters also when a settings change queues another one before they resume, within one actor queue turn.
 	TCFuture<void> CAppManagerActor::fp_WaitForEnvironmentAgentConfiguration(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
 		if (!_pEnvironment->m_AgentConfigurationError.f_IsEmpty() && !_pEnvironment->m_nPendingAgentConfigurations)
@@ -5587,6 +5588,8 @@ namespace NMib::NCloud::NAppManager
 
 			// Wait for agent configuration at the last suspension before launch. Repeat if a settings change, such as a new OS dependency,
 			// queued another configuration while the wait was suspended.
+			// The wait's result resumes this coroutine through the actor queue. A configuration that starts as the wait completes can't also
+			// fail before that, since its reply needs a guest round trip.
 			auto ConfigureResult = co_await fp_WaitForEnvironmentAgentConfiguration(_pEnvironment).f_Wrap();
 			while (ConfigureResult && _pEnvironment->m_nPendingAgentConfigurations)
 				ConfigureResult = co_await fp_WaitForEnvironmentAgentConfiguration(_pEnvironment).f_Wrap();

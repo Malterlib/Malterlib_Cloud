@@ -198,9 +198,10 @@ namespace NMib::NCloud
 			// apt fails immediately on a held lock by default. Its lock timeout does not cover the apt-get update list lock, so retry that lock
 			// separately. Mark installed packages and providers of virtual names as manual so autoremove keeps them. A failed mark only warns.
 			// Use the second status character to identify installed packages. A qualified package name matches its installed architecture, with
-			// all packages also matching the native architecture. A bare name matches native, all or non-Multi-Arch: same packages. A virtual
-			// name can be bare or qualified with the provider's architecture, using the native architecture for all providers. Check missing
-			// names and architectures explicitly because apt-get can interpret an unknown name as a pattern.
+			// all packages also matching the native architecture. A bare name, real or virtual, matches native, all or Multi-Arch: foreign
+			// packages, as a bare dependency does. A virtual name can also be qualified with the provider's architecture, using the native
+			// architecture for all providers. Check missing names and architectures explicitly because apt-get can interpret an unknown name as a
+			// pattern. Declarations qualify a name only with a concrete architecture that the package exists for, not with an alias like native.
 			return fg_Format
 				(
 					"set -e\n"
@@ -261,11 +262,12 @@ namespace NMib::NCloud
 					" Package = ($1 == Native || $1 == \"all\") ? $3 : ($3 \":\" $1);"
 					" print $3 \":\" $1 \" \" Package;"
 					" if ($1 == \"all\") print $3 \":\" Native \" \" Package;"
-					" if ($1 == Native || $1 == \"all\" || $2 != \"same\") print $3 \" \" Package;"
+					" Bare = ($1 == Native || $1 == \"all\" || $2 == \"foreign\");"
+					" if (Bare) print $3 \" \" Package;"
 					" Count = split($4, Provides, \",\");"
 					" for (i = 1; i <= Count; ++i) {"
 					" Name = Provides[i]; sub(/\\(.*/, \"\", Name); gsub(/ /, \"\", Name);"
-					" if (Name != \"\") { print Name \" \" Package; print Name \":\" ($1 == \"all\" ? Native : $1) \" \" Package }"
+					" if (Name != \"\") { if (Bare) print Name \" \" Package; print Name \":\" ($1 == \"all\" ? Native : $1) \" \" Package }"
 					" }"
 					" }"
 					, PackageList
@@ -295,7 +297,9 @@ namespace NMib::NCloud
 			;
 		}
 
-		// Alpine images can omit repository indexes. --no-cache fetches them without persisting them.
+		// Alpine images can omit repository indexes. --no-cache fetches them without persisting them. As with the other package managers, a
+		// package that is present counts as installed, also when another package pulled it in; the administrator of the guest doesn't remove
+		// packages that the declared dependencies of its applications need.
 		if (fUsesManager("alpine"))
 		{
 			return fg_Format
@@ -313,15 +317,17 @@ namespace NMib::NCloud
 
 		if (fUsesManager("arch"))
 		{
-			// Arch does not support refreshing package databases without upgrading the system.
+			// Arch does not support refreshing package databases without upgrading the system. pacman -T also accepts a dependency that an
+			// installed package provides, like java-runtime, and lists the unsatisfied ones with exit code 127. Install only those: the sync
+			// databases don't have locally built packages, and a provided name would install a second provider.
 			return fg_Format
 				(
 					"set -e\n"
-					"if pacman -Q {} >/dev/null 2>&1; then\n"
+					"Missing=\"$(pacman -T {} || [ $? -eq 127 ])\"\n"
+					"if [ -z \"$Missing\" ]; then\n"
 					"	exit 0\n"
 					"fi\n"
-					"pacman -Syu --noconfirm --needed {}\n"
-					, PackageList
+					"pacman -Syu --noconfirm --needed $Missing\n"
 					, PackageList
 				)
 			;
@@ -329,6 +335,7 @@ namespace NMib::NCloud
 
 		if (fUsesManager("suse") || fUsesManager("opensuse") || fUsesManager("opensuse-leap") || fUsesManager("opensuse-tumbleweed") || fUsesManager("sles"))
 		{
+			// zypper also updates the listed packages that are already installed, to versions that patching would install too.
 			return fg_Format
 				(
 					"set -e\n"
@@ -344,7 +351,9 @@ namespace NMib::NCloud
 
 		if (_Identity.m_ID == "macos")
 		{
-			// Homebrew refuses root. A root AppManager runs it as the owner of the brew executable.
+			// Homebrew refuses root. A root AppManager runs it as the owner of the brew executable. Check for installed formulae first, as on Linux,
+			// and keep Homebrew from updating itself or upgrading installed formulae, which other applications and the administrator use. The check
+			// matches formulae by name: the administrator doesn't install a formula of the same name from another tap.
 			return fg_Format
 				(
 					"set -e\n"
@@ -363,10 +372,14 @@ namespace NMib::NCloud
 					"fi\n"
 					"if [ \"$(id -u)\" = \"0\" ]; then\n"
 					"	BrewUser=\"$(stat -L -f %Su \"$BrewExecutable\")\"\n"
-					"	sudo -u \"$BrewUser\" -H \"$BrewExecutable\" install {}\n"
+					"	set -- sudo -u \"$BrewUser\" -H env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 \"$BrewExecutable\"\n"
 					"else\n"
-					"	\"$BrewExecutable\" install {}\n"
+					"	set -- env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 \"$BrewExecutable\"\n"
 					"fi\n"
+					"if \"$@\" list --versions {} >/dev/null 2>&1; then\n"
+					"	exit 0\n"
+					"fi\n"
+					"\"$@\" install {}\n"
 					, PackageList
 					, PackageList
 				)
@@ -424,8 +437,15 @@ namespace NMib::NCloud::NAppManager
 		if (!Error.f_IsEmpty())
 			co_return DMibErrorInstance(fg_Move(Error));
 
+		// No selector matches this OS. Remember it so later launches don't wait for the package manager again.
 		if (Script.f_IsEmpty())
+		{
+			mp_InstalledOSDependenciesFingerprints[Fingerprint];
 			co_return {};
+		}
+
+		// An installation queued behind another can start while the AppManager stops. Shutdown waits for it, and refusing it would fail the
+		// launch of an update that shutdown waits for and record its version as failed.
 
 		// Wait for host admission before starting an installation that could be interrupted by a stop or reboot and leave packages broken.
 		if (mp_bEnvironmentAgent && !mp_EnvironmentHostActor)
