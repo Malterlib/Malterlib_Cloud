@@ -197,6 +197,8 @@ namespace NMib::NCloud
 		{
 			// apt fails immediately on a held lock by default. Its lock timeout does not cover the apt-get update list lock, so retry that lock
 			// separately. Mark installed packages and providers of virtual names as manual so autoremove keeps them. A failed mark only warns.
+			// Automatic patching in the same AppManager, which runs autoremove, waits for these installations, so only another apt run, like an
+			// administrator's or the host's patching while a Local agent installs, can remove a package between the query and the mark.
 			// Use the second status character to identify installed packages. A qualified package name matches its installed architecture, with
 			// all packages also matching the native architecture. A bare name, real or virtual, matches native, all or Multi-Arch: foreign
 			// packages, as a bare dependency does. A virtual name can also be qualified with the provider's architecture, using the native

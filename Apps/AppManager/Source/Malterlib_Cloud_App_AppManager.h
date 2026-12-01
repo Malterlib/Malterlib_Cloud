@@ -235,6 +235,7 @@ namespace NMib::NCloud::NAppManager
 			bool f_IsStarted() const;
 			bool f_AgentUpdateDefers() const;
 			bool f_AgentConfigurationDefers() const;
+			bool f_AgentUpdateDefersStop(fp64 _GuestDeferralsEnd) const;
 			bool f_RefusesFileApplies() const;
 			void f_SetAgentUpdateInProgress(CStr &&_Description);
 
@@ -297,7 +298,7 @@ namespace NMib::NCloud::NAppManager
 			CStr m_AgentConfigurationError;              /// A launch retries the most recent failed configuration.
 			CStr m_AgentUpdateInProgress;                /// OS update or dependency install report. The host clears it when the agent reports completion, disconnects or stops.
 			CAppManagerGuestDeferral m_AgentUpdateDeferral;
-			umint m_nUpdateAdmissionClosed = 0;          /// Keeps admission closed between waiting for agent updates and stopping the environment.
+			umint m_nUpdateAdmissionClosed = 0;          /// Keeps admission of new agent updates closed until the environment stops.
 			bool m_bStarting = false;
 			bool m_bStartAbortRequested = false;         /// A stop waits for startup to abort its retries and agent connection wait.
 			bool m_bStartEnsuredContainerSystem = false; /// A Colima restart waits for starts that have acquired the shared container system.
