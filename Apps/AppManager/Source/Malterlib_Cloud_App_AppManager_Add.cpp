@@ -832,6 +832,10 @@ namespace NMib::NCloud::NAppManager
 			if (!fp_EnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment))
 				co_return Auditor.f_Exception(fg_Format("Launch environment '{}' is being removed", pApplication->m_Settings.m_LaunchEnvironment));
 
+			// Shutdown waits only for installs counted before it checks, and then stops the environments.
+			if (mp_bStoppingApp)
+				co_return Auditor.f_Exception("The AppManager is shutting down");
+
 			pPendingInstallEnvironment = *mp_Environments.f_FindEqual(pApplication->m_Settings.m_LaunchEnvironment);
 			++pPendingInstallEnvironment->m_nPendingInstalls;
 		}

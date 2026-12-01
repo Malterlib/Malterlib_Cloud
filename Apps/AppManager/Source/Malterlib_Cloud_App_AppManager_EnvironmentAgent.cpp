@@ -1775,15 +1775,28 @@ namespace NMib::NCloud::NAppManager
 			co_return DErrorInstance("Environment agent not associated with your host");
 
 		// A stop waiting for startup to abort may not yet have set m_bStopping or closed update admission. A guest that is already busy keeps
-		// admission for work queued behind its current work, within its guest deferral.
-		if
-		(
-			_bUpdating
-			&& pEnvironment->m_AgentUpdateInProgress.f_IsEmpty()
-			&& (pEnvironment->m_bStopping || pEnvironment->m_bStartAbortRequested || pEnvironment->m_nUpdateAdmissionClosed || pThis->mp_bRebooting)
-		)
+		// admission for work queued behind its current work, within its guest deferral. Closed update admission refuses only new work: the stops
+		// that close it wait for the application operations, installs and configurations in progress, whose launches can need an installation.
+		if (_bUpdating && pEnvironment->m_AgentUpdateInProgress.f_IsEmpty())
 		{
-			co_return DErrorInstance("The environment is stopping");
+			bool bOperationsInProgress = pEnvironment->m_nPendingInstalls || pEnvironment->m_nPendingAgentConfigurations;
+			for (auto &pApplication : pThis->mp_Applications)
+			{
+				if (pApplication->m_Settings.m_LaunchEnvironment == pEnvironment->m_Name && pApplication->f_IsInProgress())
+					bOperationsInProgress = true;
+			}
+
+			if
+			(
+				pEnvironment->m_bStopping
+				|| pEnvironment->m_bStartAbortRequested
+				|| pEnvironment->m_nGuestWorkClosed
+				|| pThis->mp_bRebooting
+				|| (pEnvironment->m_nUpdateAdmissionClosed && !bOperationsInProgress)
+			)
+			{
+				co_return DErrorInstance("The environment is stopping");
+			}
 		}
 
 		CStr Description = fg_AppManager_SanitizeGuestText(_Description, 256);

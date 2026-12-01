@@ -887,7 +887,9 @@ namespace NMib::NCloud::NAppManager
 
 				for (auto &pEnvironment : RestartEnvironments)
 				{
-					co_await fp_WaitForEnvironmentIdle(pEnvironment, fp64::fs_Inf(), true);
+					// Both idle waits share one guest deadline.
+					fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+					co_await fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, true);
 
 					// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine
 					// through the actor queue, where an update can be admitted first, so wait again with admission closed.
@@ -898,7 +900,7 @@ namespace NMib::NCloud::NAppManager
 						}
 					;
 
-					co_await fp_WaitForEnvironmentIdle(pEnvironment, fp64::fs_Inf(), true);
+					co_await fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, true);
 
 					// A stop would wait for the start of an environment that stopped during the idle waits, which waits for this restart.
 					if (!pEnvironment->f_IsStarted())

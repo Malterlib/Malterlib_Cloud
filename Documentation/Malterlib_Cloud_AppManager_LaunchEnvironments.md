@@ -189,10 +189,12 @@ parent application and container runtime and removing it with `--delete-applicat
   opening the VM window boot it without ending the manual stop. A stop or restart waits until the
   operations in the environment are idle, but for a container or VM at most an hour for the operations that only
   wait for its guest, like update scripts in it. The file applies of updates are waited for until they end, within
-  their own timeout of an hour, since a stopped apply leaves the application without complete files. Closing the encryption of a parent application, or
-  of an application that the extra mounts of a container are in, stops those environments without waiting for them to
-  be idle, only for the OS updates of their agents, so other work in them that must finish needs the environment
-  stopped first.
+  their own timeout of an hour, since a stopped apply leaves the application without complete files. When other
+  operations keep it busy for an hour, not counting the time spent waiting for file applies, the stop or restart fails.
+  Closing the encryption of a parent application, or of an application that the extra mounts of a container are in,
+  stops those environments without waiting for them to be idle, only for the file applies of updates and the OS
+  updates of their agents, in a container or VM for at most an hour in all from the start of the close, or during a
+  shutdown only within the shutdown's hour, so other work in them that must finish needs the environment stopped first.
 - Stopping an environment stops its applications through the agent first. When the agent is lost, the host clears
   the launches in the environment, stops it and retries the applications later. The host can't stop a VM in the
   window of a command line client without its agent: close the window, and start the environment if it doesn't
@@ -233,15 +235,20 @@ applications that depend on the applications of the environment, wherever they r
 are patched, since the agent counts pending updates with Ubuntu's `apt-check`; other Linux guests report their pending
 updates as unknown, and a macOS VM guest publishes no patch status and logs that it doesn't install the updates. An update an agent reports holds back host
 reboots and environment stops for at most an hour, and the host refuses updates that start once it stops the
-environment, reboots or shuts down. The sensors of applications in a container or VM hold back automatic host
+environment or reboots, and during a shutdown once the application updates and installs it waits for have ended, since
+those can need an installation in the guest. The sensors of applications in a container or VM hold back automatic host
 reboots and automatic environment restarts for at most an hour in all, however the guests report them. A manual
 environment restart doesn't wait for them, while a manual host reboot is refused as long as anything holds it back,
 guests included. The shutdown before a host reboot waits for the calls already in progress in container and VM
 environments, like update scripts, file applies and stops, only for an hour from its start; then it force-stops those
 environments, dropping the connections of their agents and applications and killing the containers and the VMs it
 runs. That ends the calls that wait for the guests, and calls that the lost connections don't end wait for their own
-timeouts. A VM in the window of a command line client isn't killed. A shutdown without a reboot waits for
-them as long as their timeouts allow. Both end sooner when the shutdown timeouts of the AppManager and its daemon do. The AppManager reboots only Linux
+timeouts. A VM in the window of a command line client isn't killed. A shutdown without a reboot force-stops them the
+same way only while it still waits for the application updates and installs in progress; once those have ended, it waits
+for the other calls until the same hour has passed and then shuts the environments down instead of killing them. The
+AppManager keeps agent connections for 75 minutes of a shutdown and adds its
+daemon with 80 minutes for the shutdown, which cover that hour and the stops after it; a daemon added with a shorter
+`--max-shutdown-time` ends both sooner. The AppManager reboots only Linux
 hosts, so on macOS hosts what this section says about host reboots doesn't apply, while environment restarts are held
 back the same way.
 Local agents share the host OS, which the host AppManager patches and reboots, so they get no automatic update

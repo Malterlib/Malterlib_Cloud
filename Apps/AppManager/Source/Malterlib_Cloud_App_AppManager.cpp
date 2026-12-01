@@ -269,6 +269,15 @@ namespace NMib::NCloud::NAppManager
 					Settings.m_RootDirectory = Deployment.m_EnvironmentStateRoot;
 				}
 			}
+			else
+			{
+				// Shutdown waits up to the one-hour guest deferral limit for guest work, then stops applications and environments, which takes
+				// minutes. Agent connections must outlive that wait, 75 minutes in all, and the service manager must not kill the AppManager
+				// before the 80 minutes that cover it and the rest of the shutdown. The time applies when the daemon is added, so a daemon added
+				// by an earlier AppManager keeps its shorter time, which ends the shutdown sooner, as a shorter --max-shutdown-time does.
+				Settings.m_KillHostsTimeoutOnShutdown = CAppManagerGuestDeferral::mc_LimitSeconds + 15_minutes;
+				Settings.m_MaxShutdownTime = Settings.m_KillHostsTimeoutOnShutdown + 5_minutes;
+			}
 
 			return Settings;
 		}
@@ -1107,10 +1116,14 @@ namespace NMib::NCloud::NAppManager
 
 		mp_bStoppingApp = true;
 
-		// Before a host reboot, arm a timer to initiate force-stop of container and VM guests if shutdown is still in progress at expiry.
+		// Guest work gets one hour from the start of the shutdown, which the agent connections outlive. Arm a timer that force-stops container
+		// and VM guests if shutdown is still in progress at expiry. Without a host reboot, the timer covers only the waits for application
+		// updates and installs, whose guest calls can otherwise outlast the hour.
+		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+		mp_StopAppGuestDeferralsEnd = GuestDeferralsEnd;
+		bool bRebooting = mp_bRebooting;
 		CActorSubscription GuestLimitTimer;
 		TCFuture<void> GuestLimitForceStop;
-		if (mp_bRebooting)
 		{
 			auto TimeoutAbortable = co_await fg_TimeoutAbortable(CAppManagerGuestDeferral::mc_LimitSeconds);
 			GuestLimitTimer = fg_Move(TimeoutAbortable.m_Subscription);
@@ -1120,6 +1133,7 @@ namespace NMib::NCloud::NAppManager
 		if (mp_RebootScheduleTimerSubscrption)
 			co_await fg_Exchange(mp_RebootScheduleTimerSubscrption, nullptr)->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy reboot timer subscription");
 
+		// The timer covers the pause too. A CloudManager answers the pause or fails it by disconnecting, so a call held for the hour isn't a normal path.
 		co_await fp_PauseReporting().f_Wrap() > LogError.f_Warning("Failed to pause reporting at shutdown");
 
 		auto CanDestroyFuture = mp_pCanDestroy->f_Future();
@@ -1147,24 +1161,32 @@ namespace NMib::NCloud::NAppManager
 			co_await fg_Timeout(1.0);
 		}
 
-		// Only application updates and installs can need a guest installation during shutdown, so close update admission once they are done.
-		// The wait for agent work below then covers only updates admitted before the close, and the environment stops cannot interrupt a newly
-		// admitted update.
+		// Without a host reboot, the environment stops below shut the guests down after the remaining guest work instead of force-stopping them.
+		if (!bRebooting)
+		{
+			co_await fg_Exchange(GuestLimitTimer, nullptr)->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy the guest deferral limit timer");
+			co_await fg_Move(GuestLimitForceStop).f_Wrap() > LogError.f_Warning("Failed to force-stop environments");
+		}
+
+		// Only application updates and installs can need a guest installation during shutdown, so close guest work, also for operations in
+		// progress, once they are done. The wait for agent work below then covers only updates admitted before the close, and the environment
+		// stops cannot interrupt a newly admitted update.
 		for (auto &pEnvironment : mp_Environments)
-			++pEnvironment->m_nUpdateAdmissionClosed;
+			++pEnvironment->m_nGuestWorkClosed;
 
 		// Stopping an environment interrupts scripts, including error scripts that outlive their update, and can leave an interrupted package
 		// installation broken. Closing a parent's encrypted storage also stops its environments. During shutdown, reject new updates. This wait
-		// uses individual deferrals for container and VM package updates and its own deadline for scripts in every environment, including Local
-		// environments.
-		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+		// uses the shutdown's guest deadline for container and VM package updates, since a deferral that continues an earlier one can end as a
+		// new update starts, and for scripts in every environment, including Local environments.
 		while (true)
 		{
 			bool bGuestDeferralsEnded = CAppManagerGuestDeferral::fs_Now() >= GuestDeferralsEnd;
 			bool bAgentWork = false;
 			for (auto &pEnvironment : mp_Environments)
 			{
-				if (pEnvironment->f_AgentUpdateDefers() || (pEnvironment->m_nRunningScripts && !bGuestDeferralsEnded))
+				bool bGuest = pEnvironment->m_Settings.m_Type != CAppManagerInterface::EEnvironmentType_Local;
+				bool bUpdating = !pEnvironment->m_AgentUpdateInProgress.f_IsEmpty();
+				if ((bUpdating && (!bGuest || !bGuestDeferralsEnded)) || (pEnvironment->m_nRunningScripts && !bGuestDeferralsEnded))
 				{
 					bAgentWork = true;
 					break;

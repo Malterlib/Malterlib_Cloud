@@ -77,6 +77,9 @@ namespace NMib::NCloud::NAppManager
 		{
 			pEncryptionApplication->m_bClosingEncryption = true;
 
+			// The stops below share one guest deadline. During shutdown it is the shutdown's, which has already waited for the agents.
+			fp64 GuestDeferralsEnd = mp_bStoppingApp ? mp_StopAppGuestDeferralsEnd : CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+
 			// A forced stop marks the environment stopped and detaches the guest before attempting to terminate its container or an
 			// AppManager-owned VM. The guest can still hold the storage while force-stop is in progress.
 			{
@@ -110,11 +113,11 @@ namespace NMib::NCloud::NAppManager
 					}
 				}
 
-				// Closing encryption waits for agent OS updates, without waiting for application idle state.
+				// Closing encryption waits for agent OS updates and guest file applies, without waiting for application idle state.
 				for (auto &pEnvironment : ConfinedEnvironments)
 				{
 					if (pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_bStopping)
-						co_await (fp_StopEnvironmentAfterAgentUpdates(pEnvironment) % "Failed to stop environment before closing encryption");
+						co_await (fp_StopEnvironmentAfterAgentUpdates(pEnvironment, GuestDeferralsEnd) % "Failed to stop environment before closing encryption");
 				}
 			}
 
@@ -144,7 +147,7 @@ namespace NMib::NCloud::NAppManager
 				}
 
 				for (auto &pEnvironment : MountingEnvironments)
-					co_await (fp_StopEnvironmentAfterAgentUpdates(pEnvironment) % "Failed to stop environment before closing encryption");
+					co_await (fp_StopEnvironmentAfterAgentUpdates(pEnvironment, GuestDeferralsEnd) % "Failed to stop environment before closing encryption");
 			}
 
 			if (pEncryptionApplication->m_DirectoryMonitorSubscription)
