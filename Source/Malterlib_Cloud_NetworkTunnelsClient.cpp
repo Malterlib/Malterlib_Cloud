@@ -519,7 +519,7 @@ namespace NMib::NCloud
 			ReturnListenAddress.f_SetPort(ListenResults.m_ListenPorts[0]);
 		}
 		else
-			ReturnListenAddress = CNetAddressTCPv4{DefaultListenAddress.f_GetIP(), ListenResults.m_ListenPorts[0]};
+			ReturnListenAddress = CNetAddressTCPv4{DefaultListenAddress.f_GetIP(), uint16(ListenResults.m_ListenPorts[0])};
 
 		pTunnel->m_ListenSubscription = fg_Move(ListenResults.m_Subscription);
 
