@@ -287,6 +287,7 @@ namespace NMib::NCloud::NAppManager
 			umint m_AgentAppInterfaceAssignSequence = 0; /// Prevents a lost registration from clearing a newer m_AgentAppInterface.
 			umint m_AgentInterfaceAssignSequence = 0;    /// Prevents a lost registration from clearing a newer m_AgentInterface.
 			TCVector<TCPromise<void>> m_OnAgentConnected;
+			TCVector<TCPromise<void>> m_OnStartFinished; /// Starts that joined the one in progress, resolved with its result when it ends.
 			TCVector<TCPromise<void>> m_OnStopFinished;
 			umint m_nPendingAgentConfigurations = 0;
 			umint m_AgentConfigurationSequence = 0;      /// Only the configuration with this sequence can set m_AgentConfigurationError.
@@ -302,10 +303,12 @@ namespace NMib::NCloud::NAppManager
 			bool m_bStartEnsuredContainerSystem = false; /// A Colima restart waits for starts that have acquired the shared container system.
 			bool m_bStarted = false;
 			bool m_bStopping = false;
+			umint m_nStopsWaitingForStart = 0;           /// Stops that wait for the start in progress to end, which new starts wait for as for a stop in progress.
 			bool m_bForceStopped = false;                /// The guest reached the force-stop deadline during shutdown for a host reboot. Its agent interface is detached.
 			bool m_bForceStopping = false;               /// The container or VM may still use the storage until the force-stop finishes.
 			TCVector<TCPromise<void>> m_OnForceStopFinished;
 			bool m_bRemoving = false;
+			umint m_nAutoStartDelays = 0;                /// Automatic starts skip the environment while the delay after a failed start runs.
 			bool m_bReplacingContainerAfterPull = false; /// New starts fail and automatic launches wait until container replacement finishes.
 			umint m_nStops = 0;                          /// Lets a waiting restart detect another stop before proceeding.
 			bool m_bRestartWhenIdlePending = false;      /// Requests join this restart while it waits for the environment to become idle.
@@ -427,15 +430,17 @@ namespace NMib::NCloud::NAppManager
 			bool m_bPreventLaunch_DelayAfterFailure = false;
 			bool m_bDeleted = false;
 			bool m_bStopped = false;
+			bool m_bStopIncomplete = false;         /// A stop marked the application stopped and ended or failed before it stopped the process, which can still run
 			bool m_bAutoStart = false;
 			bool m_bOperationInProgress = false;
 			bool m_bEncryptionOpened = false;
-			bool m_bClosingEncryption = false; /// Blocks new starts of environments under this application and its children while its encrypted storage closes.
+			bool m_bClosingEncryption = false;      /// Blocks new starts of environments under this application and its children while its encrypted storage closes.
 			bool m_bLaunching = false;
 			bool m_bLaunched = false;
 			bool m_bJustUpdated = false;
 			bool m_bDistributedStartupFinished = false;
 			bool m_bPendingStop = false;
+			bool m_bAutoLaunchWaitsForStop = false; /// An automatic launch skipped the application while it stopped, so the end of the stop checks the dependencies again.
 
 			CDistributedAppSensorReporter::ESensorInfoFlag m_PreventRebootSensorFlags = CDistributedAppSensorReporter::ESensorInfoFlag::mc_None;
 			CAppManagerGuestDeferral m_PreventRebootDeferral; /// Bounds reboot prevention requested by sensors in container and VM guests.
@@ -1034,6 +1039,8 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<NWeb::NHTTP::CURL> fp_EnsureEnvironmentListen(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_RemoveEnvironmentListen(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_StartEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment, EEnvironmentStart _Start);
+		TCFuture<void> fp_RunEnvironmentStart(TCSharedPointer<CEnvironment> _pEnvironment);
+		CExceptionPointer fp_CheckEnvironmentStartStillConnected(TCSharedPointer<CEnvironment> const &_pEnvironment);
 		TCFuture<void> fp_StartEnvironmentVM(TCSharedPointer<CEnvironment> _pEnvironment);
 		CStr fp_GetEnvironmentVMBundleDirectory(CEnvironment const &_Environment);
 		NVirtualization::CVirtualMachineConfig fp_BuildEnvironmentVMConfig(CEnvironment &_Environment);
@@ -1355,6 +1362,7 @@ namespace NMib::NCloud::NAppManager
 		void fp_UpdateApplicationDependencies();
 
 		void fp_InitialStartupFailed(CExceptionPointer const &_pException);
+		void fp_LaunchWhenDependenciesSatisfied(TCSharedPointer<CApplication> const &_pApplication);
 		TCFuture<void> fp_ClearPreventLaunch(TCSharedPointer<CApplication> _pApplication);
 
 		void fp_ApplicationStartBackup(TCSharedPointer<CApplication> const &_pApplication);

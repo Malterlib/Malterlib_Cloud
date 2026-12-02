@@ -1589,6 +1589,43 @@ void CAppManager_Environment_Tests::f_DoTests()
 			}
 		;
 
+		// The AppManager tells its change subscribers when the status of an application changes
+		TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+		auto ChangeSubscription = co_await CAppManagerTestHelper::fs_SignalApplicationChanges(Interface, pChanges).f_Timeout(g_Timeout, "Timed out subscribing to application changes");
+		auto DestroyChangeSubscription = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					auto ToDestroy = fg_Move(ChangeSubscription);
+					co_await ToDestroy->f_Destroy();
+					co_return {};
+				}
+			)
+		;
+
+		// Returns the last status of TestApp, once _fDone accepts it or the timeout passed
+		auto fWaitForStatus = [&](TCFunction<bool (CStr const &_Status)> _fDone) -> TCUnsafeFuture<CStr>
+			{
+				CStr Status;
+				NTime::CStopwatch Stopwatch{true};
+				while (true)
+				{
+					umint Generation = pChanges->m_Generation;
+					auto Installed = co_await fGetInstalled();
+					if (auto pTestApp = Installed.f_FindEqual("TestApp"))
+						Status = pTestApp->m_Status;
+
+					if (_fDone(Status) || !co_await pChanges->f_WaitForChange(Generation, g_Timeout - Stopwatch.f_GetTime()))
+						co_return Status;
+				}
+			}
+		;
+		auto fIsLaunched = [](CStr const &_Status)
+			{
+				return _Status == "Launched";
+			}
+		;
+
 		{
 			DMibTestPath("Initial Host Launch");
 
@@ -1609,12 +1646,18 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 			co_await
 				(
-					g_Dispatch / [AgentSourceDirectory, AppManagerExecutable]() -> TCFuture<void>
+					g_Dispatch / [AgentSourceDirectory, AppManagerExecutable, HostPlatform = AppManagerTestHelper.m_pState->m_PackageInfo.m_VersionID.m_Platform]() -> TCFuture<void>
 					{
 						co_await ECoroutineFlag_CaptureExceptions;
 
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "AppManager";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = HostPlatform;
+
 						CFile::fs_CreateDirectory(AgentSourceDirectory);
 						CFile::fs_CopyFile(AppManagerExecutable, AgentSourceDirectory / CFile::fs_GetFile(AppManagerExecutable));
+						CFile::fs_WriteStringToFile(AgentSourceDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
 						CFile::fs_WriteStringToFile(AgentSourceDirectory / "NotAgentFile.txt", "Not an agent file");
 						co_return {};
 					}
@@ -1625,7 +1668,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 			co_await AppManagerTestHelper.f_LaunchTool
 				(
 					AppManagerInfo.m_RootDirectory / "AppManager"
-					, {"--application-add", "--from-file", AgentSourceDirectory, "--name", "Agent"}
+					, {"--application-add", "--from-file", AgentSourceDirectory, "--name", "Agent", "--settings-from-version-info=false"}
 					, AppManagerInfo.m_RootDirectory
 				)
 				.f_Timeout(g_Timeout, "Timed out adding agent application")
@@ -1738,70 +1781,194 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpectTrue(pEnvironment != nullptr);
 			DMibExpect(pEnvironment->m_Status, ==, "Running");
 
-			CStr Status;
-			NTime::CStopwatch Stopwatch{true};
-			while (true)
-			{
-				auto Installed = co_await fGetInstalled();
-				if (auto pTestApp = Installed.f_FindEqual("TestApp"))
-					Status = pTestApp->m_Status;
-
-				if (Status == "Launched" || Stopwatch.f_GetTime() > g_Timeout)
-					break;
-
-				co_await fg_Timeout(0.1);
-			}
-
+			CStr Status = co_await fWaitForStatus(fIsLaunched);
 			DMibExpect(Status, ==, "Launched");
 		}
 
 		{
 			DMibTestPath("Manual Stop During Restart Wins");
 
+			// The statuses that change notifications report, so a restart that relaunches the application before the test reads its status
+			// is still seen leaving Launched
+			struct CReportedStatuses
+			{
+				CStr m_InitialStatus;
+				bool m_bInitial = false;
+				bool m_bLeftLaunched = false;
+				bool m_bStopping = false;
+			};
+
+			// Each restart gets a subscription of its own, so notifications queued for an earlier launch can't be taken for its stop
+			auto fSubscribeStatuses = [&](TCSharedPointer<CReportedStatuses> const &_pReported) -> TCFuture<TCActorSubscriptionWithID<>>
+				{
+					return Interface.f_CallActor(&CAppManagerInterface::f_SubscribeChangeNotifications)
+						(
+							CAppManagerInterface::CSubscribeChangeNotifications
+							{
+								.m_fOnNotification = g_ActorFunctor / [_pReported, pChanges](CAppManagerInterface::COnChangeNotificationParams _Params) -> TCFuture<void>
+								{
+									for (auto &Change : _Params.m_Changes)
+									{
+										if (Change.m_Application != "TestApp")
+											continue;
+
+										CStr Status;
+										if (Change.m_Change.f_IsOfType<CAppManagerInterface::CApplicationChange_Status>())
+											Status = Change.m_Change.f_GetAsType<CAppManagerInterface::CApplicationChange_Status>().m_Status;
+										else if (Change.m_Change.f_IsOfType<CAppManagerInterface::CApplicationChange_AddOrChangeInfo>())
+											Status = Change.m_Change.f_GetAsType<CAppManagerInterface::CApplicationChange_AddOrChangeInfo>().m_Info.m_Status;
+										else
+											continue;
+
+										if (!_pReported->m_bInitial)
+										{
+											_pReported->m_InitialStatus = Status;
+											continue;
+										}
+
+										if (Status != "Launched")
+											_pReported->m_bLeftLaunched = true;
+
+										if (Status == "Stopping")
+											_pReported->m_bStopping = true;
+									}
+
+									if (_Params.m_bInitial)
+										_pReported->m_bInitial = true;
+
+									pChanges->f_Changed();
+									co_return {};
+								}
+								, .m_bWaitForNotification = false
+							}
+						)
+						.f_Timeout(g_Timeout, "Timed out subscribing to application changes")
+					;
+				}
+			;
+
+			TCSharedPointer<CReportedStatuses> pReported = fg_Construct();
+			auto StatusSubscription = co_await fSubscribeStatuses(pReported);
+			auto DestroyStatusSubscription = co_await fg_AsyncDestroy
+				(
+					[&]() -> TCFuture<void>
+					{
+						auto ToDestroy = fg_Move(StatusSubscription);
+						co_await ToDestroy->f_Destroy();
+						co_return {};
+					}
+				)
+			;
+
+			co_await pChanges->f_WaitFor
+				(
+					"the initial change notification"
+					, g_Timeout
+					, [&]
+					{
+						return pReported->m_bInitial;
+					}
+				)
+			;
+
 			TCFuture<void> RestartFuture = Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRestart)("TestEnv");
 
 			// Wait for the application status to leave Launched before sending the manual stop. The restart has begun stopping the application
-			// and may have progressed further when the stop arrives.
-			CStr Status = "Launched";
-			NTime::CStopwatch Stopwatch{true};
-			while (Status == "Launched" && Stopwatch.f_GetTime() < g_Timeout)
-			{
-				co_await fg_Timeout(0.01);
-
-				auto Installed = co_await fGetInstalled();
-				if (auto pTestApp = Installed.f_FindEqual("TestApp"))
-					Status = pTestApp->m_Status;
-			}
-
-			DMibExpect(Status, !=, "Launched");
+			// and may have progressed further when the stop arrives, also to its end: the stop wins in either order, which is what is checked
+			// here. Nothing in a restart can be held from the test to make the stop arrive at a chosen step.
+			co_await pChanges->f_WaitFor
+				(
+					"the restart to stop the application"
+					, g_Timeout
+					, [&]
+					{
+						return pReported->m_bLeftLaunched;
+					}
+				)
+			;
 
 			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStop)("TestEnv").f_Timeout(g_Timeout, "Timed out stopping environment");
 
+			// A stop that arrives while the restart starts the agent again aborts that start, and the teardown keeps its error as the status
+			auto fIsStopError = [](CStr const &_Error)
+				{
+					return _Error.f_Find("Environment 'TestEnv' was stopped") >= 0
+						|| _Error.f_Find("Environment 'TestEnv' is stopping") >= 0
+						|| _Error.f_Find("The start of environment 'TestEnv' was aborted") >= 0
+					;
+				}
+			;
+
 			auto RestartResult = co_await fg_Move(RestartFuture).f_Timeout(g_Timeout, "Timed out restarting environment").f_Wrap();
-			if (!RestartResult)
-				DMibExpect(RestartResult.f_GetExceptionStr().f_Find("Environment 'TestEnv' was stopped"), >=, 0);
+			if (!RestartResult && !fIsStopError(RestartResult.f_GetExceptionStr()))
+				DMibExpect(RestartResult.f_GetExceptionStr(), ==, "an error of the stop");
 
 			auto Environments = co_await fGetEnvironments();
 			auto pEnvironment = Environments.f_FindEqual("TestEnv");
-			DMibExpectTrue(pEnvironment != nullptr);
-			DMibExpect(pEnvironment->m_Status, ==, "Stopped");
+			DMibAssertTrue(pEnvironment != nullptr);
+			if (pEnvironment->m_Status != "Stopped" && !fIsStopError(pEnvironment->m_Status))
+				DMibExpect(pEnvironment->m_Status, ==, "Stopped");
 
 			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStart)("TestEnv").f_Timeout(g_Timeout, "Timed out starting environment");
 
-			Stopwatch.f_Start();
-			while (true)
-			{
-				auto Installed = co_await fGetInstalled();
-				if (auto pTestApp = Installed.f_FindEqual("TestApp"))
-					Status = pTestApp->m_Status;
-
-				if (Status == "Launched" || Stopwatch.f_GetTime() > g_Timeout)
-					break;
-
-				co_await fg_Timeout(0.1);
-			}
-
+			CStr Status = co_await fWaitForStatus(fIsLaunched);
 			DMibExpect(Status, ==, "Launched");
+
+			{
+				DMibTestPath("Application Stop");
+
+				TCSharedPointer<CReportedStatuses> pAppStopReported = fg_Construct();
+				auto AppStopStatusSubscription = co_await fSubscribeStatuses(pAppStopReported);
+				auto DestroyAppStopStatusSubscription = co_await fg_AsyncDestroy
+					(
+						[&]() -> TCFuture<void>
+						{
+							auto ToDestroy = fg_Move(AppStopStatusSubscription);
+							co_await ToDestroy->f_Destroy();
+							co_return {};
+						}
+					)
+				;
+
+				co_await pChanges->f_WaitFor
+					(
+						"the initial change notification"
+						, g_Timeout
+						, [&]
+						{
+							return pAppStopReported->m_bInitial;
+						}
+					)
+				;
+				DMibAssert(pAppStopReported->m_InitialStatus, ==, "Launched");
+
+				TCFuture<void> AppStopRestartFuture = Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRestart)("TestEnv");
+
+				co_await pChanges->f_WaitFor
+					(
+						"the restart to stop the application"
+						, g_Timeout
+						, [&]
+						{
+							return pAppStopReported->m_bStopping;
+						}
+					)
+				;
+
+				// The stop of the restart can still be stopping the application, which then mustn't launch when the environment is back
+				co_await Interface.f_CallActor(&CAppManagerInterface::f_Stop)("TestApp").f_Timeout(g_Timeout, "Timed out stopping application");
+				co_await fg_Move(AppStopRestartFuture).f_Timeout(g_Timeout, "Timed out restarting environment");
+
+				auto Installed = co_await fGetInstalled();
+				auto pTestApp = Installed.f_FindEqual("TestApp");
+				DMibAssertTrue(pTestApp != nullptr);
+				DMibExpect(pTestApp->m_Status, !=, "Launched");
+
+				co_await Interface.f_CallActor(&CAppManagerInterface::f_Start)("TestApp").f_Timeout(g_Timeout, "Timed out starting application");
+
+				CStr StartedStatus = co_await fWaitForStatus(fIsLaunched);
+				DMibExpect(StartedStatus, ==, "Launched");
+			}
 		}
 
 		{

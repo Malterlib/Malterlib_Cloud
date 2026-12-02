@@ -289,14 +289,20 @@ namespace NMib::NCloud::NAppManager
 						else
 							SaveStateFuture = g_Void;
 
-						bool bWasStopped = pApplication->m_bStopped;
+						bool bWasStopped = pApplication->m_bStopped && !pApplication->m_bStopIncomplete;
 						pApplication->m_bLaunched = false;
 						pApplication->m_bStopped = true;
+						pApplication->m_bStopIncomplete = true;
 
 						// The stop that closes encryption also stops its environments. Waiting for that stop from one of those applications
 						// would deadlock.
 						if (pApplication->m_bPendingStop && pApplication->m_bClosingEncryption)
 							co_return 0;
+
+						// An automatic stop that ends early, as when a dependent fails to stop, keeps the launch for when the process has
+						// ended, as an environment teardown ends it.
+						if (_Flags & EStopFlag_AutoStart)
+							pApplication->m_bAutoStart = true;
 
 						while (pApplication->m_bPendingStop)
 							co_await pApplication->m_OnStops.f_Insert().f_Future();
@@ -315,6 +321,29 @@ namespace NMib::NCloud::NAppManager
 									else
 										OnStop.f_SetException(DMibErrorInstance("Pending stop failed"));
 								}
+
+								// A dependency pass during the stop skips an application that is stopped without automatic start, which the end of an
+								// automatic stop changes, so a pass that the dependency it waits for made can have skipped it. A stop that failed can
+								// leave the process running, so the launch keeps waiting for a stop that completes, unless neither a launcher nor the
+								// agent of an environment can reach the process any more, as when the agent disconnected during the stop: no stop would
+								// complete then, and fp_AutoStartApp launches the application. That includes a stop that failed before it reached the
+								// process, as when a dependent failed to stop, of an application without a process to stop.
+								bool bProcessReachable = pApplication->m_pLaunchedEnvironment || !pApplication->m_ProcessLaunch.f_IsOfType<void>();
+								if ((!bSuccessfulStop || pApplication->m_bStopIncomplete) && bProcessReachable)
+								{
+									// The initial startup counts the application as settled once the stop ended, which a pass during the stop
+									// didn't, and m_bStopIncomplete keeps its launch waiting
+									auto &This = *pApplication->m_pThis;
+									if (!This.mp_InitialStartupResult.f_IsSet() && !This.mp_bStoppingApp)
+										This.fp_UpdateApplicationDependencies();
+
+									return;
+								}
+
+								bool bAutoLaunchWaited = fg_Exchange(pApplication->m_bAutoLaunchWaitsForStop, false);
+								bool bAutoStartAfterStop = pApplication->m_bStopped && pApplication->m_bAutoStart;
+								if ((bAutoLaunchWaited || bAutoStartAfterStop) && !pApplication->m_pThis->mp_bStoppingApp)
+									pApplication->m_pThis->fp_UpdateApplicationDependencies();
 							}
 						;
 
@@ -476,7 +505,9 @@ namespace NMib::NCloud::NAppManager
 								}
 
 								// Restore the environment association after a failed stop so the next stop can reach the surviving process
-								// through its agent.
+								// through its agent. Applications stop within 90 seconds, so a stop that timed out after an hour had an agent that
+								// stopped answering, and a result it sends later isn't awaited: the launch waits for a stop that completes, like
+								// --application-stop or the stop of the environment, which ends the association.
 								if (!StopResult && pEnvironment->m_AgentInterface && !pApplication->m_pLaunchedEnvironment && !pApplication->m_bDeleted)
 									pApplication->m_pLaunchedEnvironment = pEnvironment;
 							}
@@ -541,6 +572,9 @@ namespace NMib::NCloud::NAppManager
 								pApplication->f_Clear();
 							}
 						}
+
+						// A failed stop can leave the process running, so the next stop tries again
+						pApplication->m_bStopIncomplete = !StopResult;
 
 						if (pApplication->m_LaunchStatusSeverity == CAppManagerInterface::EStatusSeverity_None || pApplication->m_LaunchStatus == "Stopping")
 							pApplication->m_pThis->fp_AppLaunchStateChanged(pApplication, "Stopped", CAppManagerInterface::EStatusSeverity_Warning);

@@ -54,6 +54,36 @@ namespace NMib::NCloud::NAppManager
 				return false;
 			}
 
+			// The launch of an application without an executable doesn't start the environment, so it doesn't wait for what a start needs. An
+			// application that opens the storage of the environment can depend on such a package in it.
+			bool bLaunchStartsEnvironment = !m_Settings.m_Executable.f_IsEmpty() && !m_Settings.m_bSelfUpdateSource;
+
+			// The environment cannot start until its storage is available. Opening the encryption updates the dependencies.
+			CStr StorageError;
+			CAppManagerInterface::EStatusSeverity StorageSeverity;
+
+			// The launch of a root application opens its encryption before it starts the environment, and nothing else opens it after a restart,
+			// so the launch must not wait for storage under that encryption. A closing encryption must finish closing first. Storage under the
+			// encryption of another root application waits for that application's launch, so two root applications that each launch in an
+			// environment stored under the other's encryption never launch; administrators don't configure such a cycle.
+			bool bLaunchOpensStorage = false;
+			if (pEnvironment && !f_IsChildApp() && !m_Settings.m_EncryptionStorage.f_IsEmpty() && !m_bClosingEncryption)
+			{
+				auto pEnvironmentParent = m_pThis->fp_GetEnvironmentParentApplication(**pEnvironment);
+				CApplication const *pStorageApplication = pEnvironmentParent.f_Get();
+				if (pStorageApplication && pStorageApplication->f_IsChildApp())
+					pStorageApplication = pStorageApplication->m_pParentApplication;
+
+				bLaunchOpensStorage = pStorageApplication == this;
+			}
+
+			if (bLaunchStartsEnvironment && pEnvironment && !bLaunchOpensStorage && !m_pThis->fp_EnvironmentStorageReady(**pEnvironment, StorageError, StorageSeverity))
+			{
+				o_State = fg_Format("Waiting for the storage of environment '{}': {}", m_Settings.m_LaunchEnvironment, StorageError);
+				o_Severity = StorageSeverity;
+				return false;
+			}
+
 			// A launch during a stop could bring the environment back after the stop completes. A launch during removal cannot succeed.
 			if (pEnvironment && ((*pEnvironment)->m_bStopping || (*pEnvironment)->m_bRemoving))
 			{
@@ -139,13 +169,44 @@ namespace NMib::NCloud::NAppManager
 		if (Application.f_IsInProgress())
 			return false;
 
+		// A launch while the application stops can reach its process before the stop does, and the stop then ends the launched process. A stop that
+		// failed while its launcher or the agent of its environment can still reach the process leaves the launch to the next stop that completes,
+		// which updates the dependencies, so a process that survived the stop isn't taken as launched. A process that can't be reached any more
+		// ended with its launcher or its environment, so the launch doesn't wait for a stop that nothing would run. The initial startup waits only
+		// for a stop in progress: the status of a stop that failed is the result of the application, as an administrator's stop completes it.
+		bool bStopIncomplete = Application.m_bStopIncomplete && (Application.m_pLaunchedEnvironment || !Application.m_ProcessLaunch.f_IsOfType<void>());
+		if (Application.m_bPendingStop || bStopIncomplete)
+		{
+			Application.m_bAutoLaunchWaitsForStop = true;
+			return !Application.m_bPendingStop;
+		}
+
+		// The environment of the application waits for the delay after a failed start or an unexpected stop. The launch that the end of the delay
+		// retries reports the result of the initial startup, so the application doesn't count as started meanwhile, also while the environment
+		// is torn down. An application that an administrator stopped or a failed update blocked doesn't launch when the environment recovers, so
+		// it doesn't wait for the retry, nor one whose environment was stopped with --environment-stop, as that stop prevents the retry.
+		bool bWaitsForEnvironmentRetry = false;
+		if
+		(
+			!Application.m_Settings.m_LaunchEnvironment.f_IsEmpty()
+			&& !Application.m_Settings.m_Executable.f_IsEmpty()
+			&& !Application.m_Settings.m_bSelfUpdateSource
+			&& !Application.m_bPreventLaunch_User
+			&& !Application.m_bPreventLaunch_Update
+		)
+		{
+			auto *pEnvironment = mp_Environments.f_FindEqual(Application.m_Settings.m_LaunchEnvironment);
+			if (pEnvironment && (*pEnvironment)->m_nAutoStartDelays && !(*pEnvironment)->f_IsStarted() && !(*pEnvironment)->m_bStarting && !(*pEnvironment)->m_bStoppedManually)
+				bWaitsForEnvironmentRetry = true;
+		}
+
 		if (!bDependenciesSatisfied)
 		{
 			if (!Application.f_IsLaunched() || Application.m_bStopped)
 			{
 				// Don't recursively call update application dependencies
 				fp_SetAppLaunchStatus(_pApplication, Status, Severity);
-				return true;
+				return !bWaitsForEnvironmentRetry;
 			}
 
 			if (Application.m_Settings.m_bStopOnDependencyFailure)
@@ -153,15 +214,18 @@ namespace NMib::NCloud::NAppManager
 				Application.f_Stop(EStopFlag_AutoStart) > [this, _pApplication, Status, Severity](TCAsyncResult<uint32> &&_Result)
 					{
 						auto &Application = *_pApplication;
-						if (_Result)
-						{
-							fp_SetAppLaunchStatus(_pApplication, "Stopped because dependency failed: {}"_f << Status, Severity);
+						if (!_Result)
+							DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "App '{}' failed to stop (when dependency failed): {}", Application.m_Name, _Result.f_GetExceptionStr());
+
+						// The end of the stop can launch the application again when its dependencies recovered meanwhile, also the end of a stop that
+						// failed before it reached a process, and that launch reports its own status
+						if (!Application.m_bStopped)
 							return;
-						}
 
-						DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "App '{}' failed to stop (when dependency failed): {}", Application.m_Name, _Result.f_GetExceptionStr());
-
-						fp_SetAppLaunchStatus(_pApplication, "Failed to stop (when dependency failed): {}"_f << _Result.f_GetExceptionStr(), CAppManagerInterface::EStatusSeverity_Error);
+						if (_Result)
+							fp_SetAppLaunchStatus(_pApplication, "Stopped because dependency failed: {}"_f << Status, Severity);
+						else
+							fp_SetAppLaunchStatus(_pApplication, "Failed to stop (when dependency failed): {}"_f << _Result.f_GetExceptionStr(), CAppManagerInterface::EStatusSeverity_Error);
 					}
 				;
 			}
@@ -170,6 +234,16 @@ namespace NMib::NCloud::NAppManager
 
 		if (Application.f_IsLaunched())
 			return true;
+
+		// After a failed start, automatic launches start the environment again only after a delay, as relaunches of applications are. Explicit
+		// launches, like --application-start and --environment-start, start it at once, and the end of the delay updates the dependencies. The
+		// delay is checked as the launch begins: a launch already on its way when another start fails can still start the environment, since
+		// the delay bounds repeated failing starts, which one launch in flight doesn't repeat.
+		if (bWaitsForEnvironmentRetry)
+		{
+			fp_SetAppLaunchStatus(_pApplication, "Waiting to retry starting environment '{}'"_f << Application.m_Settings.m_LaunchEnvironment, CAppManagerInterface::EStatusSeverity_Error);
+			return false;
+		}
 
 		++mp_PendingAutoLaunches;
 		auto CleanupAutoLaunches = g_OnScopeExitActor / [this]

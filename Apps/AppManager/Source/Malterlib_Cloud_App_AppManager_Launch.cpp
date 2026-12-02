@@ -97,6 +97,12 @@ namespace NMib::NCloud::NAppManager
 
 		_pApplication->m_bLaunching = true;
 		_pApplication->m_bStopped = false;
+
+		// The process that an incomplete stop left can't be reached without a launcher or an environment association, so this launch replaces it.
+		// The launch in an environment that is still associated adopts that process and clears the mark once it succeeds.
+		if (!_pApplication->m_pLaunchedEnvironment)
+			_pApplication->m_bStopIncomplete = false;
+
 		_pApplication->m_bDistributedStartupFinished = false;
 		struct CState
 		{
@@ -689,7 +695,7 @@ namespace NMib::NCloud::NAppManager
 			{
 				// The application's distributed interface registers with the host. The agent supervises the process and forwards ticket
 				// requests.
-				NWeb::NHTTP::CURL HostAddress;
+				NWeb::NHTTP::CUrl HostAddress;
 				if (!HostAddress.f_Decode(Application.m_EnvironmentHostAddress))
 					co_return DMibErrorInstance("Invalid environment host interface address '{}'"_f << Application.m_EnvironmentHostAddress);
 

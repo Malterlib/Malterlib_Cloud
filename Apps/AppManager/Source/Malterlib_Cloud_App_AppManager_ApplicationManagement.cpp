@@ -544,6 +544,15 @@ namespace NMib::NCloud::NAppManager
 		co_return 0;
 	}
 
+	// A launch that the dependencies of the application refused leaves it stopped. A start or restart command asked for it to run, so the
+	// dependency handling launches it once they are satisfied, such as environment storage that opens later, as after an update. Other launch
+	// failures mark it too; a start that fails because shutdown stopped the application while the start waited isn't a normal path.
+	void CAppManagerActor::fp_LaunchWhenDependenciesSatisfied(TCSharedPointer<CApplication> const &_pApplication)
+	{
+		if (_pApplication->m_bStopped && !_pApplication->m_bDeleted && !_pApplication->f_IsLaunched())
+			_pApplication->m_bAutoStart = true;
+	}
+
 	TCFuture<void> CAppManagerActor::fp_ClearPreventLaunch(TCSharedPointer<CApplication> _pApplication)
 	{
 		if (!_pApplication->m_bPreventLaunch_User && !_pApplication->m_bPreventLaunch_Update && !_pApplication->m_bPreventLaunch_DelayAfterFailure)
@@ -596,7 +605,10 @@ namespace NMib::NCloud::NAppManager
 		auto LaunchAppResult = co_await pThis->fp_LaunchApp(pApplication, true).f_Wrap();
 
 		if (!LaunchAppResult)
+		{
+			pThis->fp_LaunchWhenDependenciesSatisfied(pApplication);
 			co_return Auditor.f_Exception(fg_Format("Failed to launch app. Might retry periodically. {}", LaunchAppResult.f_GetExceptionStr()));
+		}
 
 		if (LaunchAppResult->m_StartupError)
 			co_return Auditor.f_Exception(fg_Format("Application startup failed: {}", LaunchAppResult->m_StartupError));
@@ -640,8 +652,18 @@ namespace NMib::NCloud::NAppManager
 		auto InProgressScope = co_await (pThis->fp_SetInProgressWithWait(pApplication, "Start") % Auditor);
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
-		if (pApplication->m_bStopped)
+		// A stopped application that waits to launch, after a settings change or a start that waits for its dependencies, is stopped so that it
+		// doesn't launch. Its stop goes through its dependents like any stop, so in a dependency cycle it waits for itself, as stops of running
+		// applications in a cycle do on master: the applications of a cycle wait for each other to launch, so administrators don't configure one.
+		// An application that waits to launch counts as started, so its stop stops its dependents as the stop of a running one does, also a
+		// dependent that runs without it under --stop-on-dependency-failure=false. An application that an administrator stopped doesn't
+		// launch, also when an update since left it waiting to launch. A stop in progress without the block of an administrator, like the stop of an
+		// environment restart, can launch the application again when it ends, so this stop joins it and saves the block before waiting for it. A
+		// stop that failed before it reached the process, like one that failed to stop a dependent, leaves the process to this stop.
+		if (pApplication->m_bStopped && !pApplication->m_bStopIncomplete && (pApplication->m_bPreventLaunch_User || (!pApplication->m_bAutoStart && !pApplication->m_bPendingStop)))
 			co_return Auditor.f_Exception("Application already stopped");
+
+		bool bWaitedToLaunch = pApplication->m_bStopped;
 
 		TCAsyncResult<uint32> ExitStatus = co_await pApplication->f_Stop(EStopFlag_PreventLaunchUser).f_Wrap();
 
@@ -655,6 +677,11 @@ namespace NMib::NCloud::NAppManager
 
 		if (pApplication->m_bDeleted)
 			co_return Auditor.f_Exception("Application has been deleted, aborting");
+
+		// The status of an application that waited to launch tells what it waited for, which the dependency checks no longer update once it is
+		// stopped.
+		if (bWaitedToLaunch)
+			pThis->fp_AppLaunchStateChanged(pApplication, "Stopped", CAppManagerInterface::EStatusSeverity_Warning);
 
 		co_await fg_Move(DestroyInProgress);
 		co_await pThis->fp_SyncNotifications(_Name);
@@ -711,7 +738,10 @@ namespace NMib::NCloud::NAppManager
 		TCAsyncResult<CAppLaunchResult> Result = co_await pThis->fp_LaunchApp(pApplication, true).f_Wrap();
 
 		if (!Result)
+		{
+			pThis->fp_LaunchWhenDependenciesSatisfied(pApplication);
 			co_return Auditor.f_Exception(fg_Format("Failed to launch app. Might retry periodically. {}", Result.f_GetExceptionStr()));
+		}
 
 		if (Result->m_StartupError)
 			co_return Auditor.f_Exception(fg_Format("Application startup failed: {}", Result->m_StartupError));
