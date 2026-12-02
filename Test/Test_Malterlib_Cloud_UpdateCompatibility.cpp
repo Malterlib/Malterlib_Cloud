@@ -177,6 +177,8 @@ void CUpdateCompatibility_Tests::f_DoTests()
 
 				auto fInitPackage = [&](CStr &o_PackagePath) -> TCUnsafeFuture<void>
 					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
 						if (!o_PackagePath)
 							co_return {};
 
@@ -208,6 +210,12 @@ void CUpdateCompatibility_Tests::f_DoTests()
 						CVersionManagerHelper VersionManagerHelper(BinaryDirectory);
 
 						co_await VersionManagerHelper.f_CreatePackage(SourceTempPath, o_PackagePath, gs_CompressionLevel);
+
+						// The package is installed from the file, which takes the time of the archive, and uploaded with the time of its newest
+						// archived file, so both get that time. The archive can store file times without the fractions of seconds that the source
+						// files have. Legacy fixtures are used as deployed, so their deployment must keep the time of their newest archived file.
+						auto PackageInfo = co_await VersionManagerHelper.f_GetPackageInfo(o_PackagePath);
+						CFile::fs_SetWriteTime(o_PackagePath, PackageInfo.m_VersionInfo.m_Time);
 
 						co_return {};
 					}

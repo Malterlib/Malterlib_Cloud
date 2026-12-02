@@ -1222,23 +1222,9 @@ namespace NMib::NCloud::NAppManager
 
 		if (bArchive)
 		{
-			TCActor<CProcessLaunchActor> LaunchListActor(fg_Construct());
-			auto AutoDestroyLaunchList = co_await fg_AsyncDestroy(LaunchListActor);
-
-			CProcessLaunchActor::CSimpleLaunch LaunchList
-				{
-					mp_State.m_RootDirectory / "bin/bsdtar"
-					,
-					{
-						"-tvvf"
-						, _Package
-					}
-					, CFile::fs_GetPath(_Package)
-					, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
-				}
-			;
-
-			// Use the first match so lookup agrees with version uploads.
+			// Use the first match so lookup agrees with version uploads. Only the metadata is read, not the whole archive: a truncated archive
+			// fails its extraction, and the operator retries with the complete archive and --force-install, which replaces what the failed
+			// extraction left.
 			TCActor<CProcessLaunchActor> LaunchActor(fg_Construct());
 			auto AutoDestroyLaunch = co_await fg_AsyncDestroy(LaunchActor);
 
@@ -1256,59 +1242,28 @@ namespace NMib::NCloud::NAppManager
 				}
 			;
 
-			auto [LaunchResult, LaunchListResult] = co_await
-				(
-					LaunchActor(&CProcessLaunchActor::f_LaunchSimple, fg_Move(Launch)) + LaunchListActor(&CProcessLaunchActor::f_LaunchSimple, fg_Move(LaunchList))
-				)
-				.f_Wrap()
-			;
+			auto LaunchResult = co_await (LaunchActor(&CProcessLaunchActor::f_LaunchSimple, fg_Move(Launch)) % "Failed to extract VersionInfo.json from the package");
 
-			if (!LaunchResult)
-				co_return DMibErrorInstance("Failed to extract VersionInfo.json from the package: {}"_f << LaunchResult.f_GetExceptionStr());
-
-			if (!LaunchListResult)
-				co_return DMibErrorInstance("Failed to read the time of the package: {}"_f << LaunchListResult.f_GetExceptionStr());
-
+			// CloudClient uploads an archive with the time of the archive file, in milliseconds as the version manager records it. A copy that
+			// discards that time gets the copy's time unless the version manager offers the version. Update selection compares that time only
+			// for the same ID and across branches.
 			{
-				auto ListStr = (*LaunchListResult).f_GetStdOut();
-				CTime Newest;
-				for (auto &Line : ListStr.f_SplitLine<true>())
-				{
-					ch8 const *pParse = Line.f_GetStr();
-
-					auto fParseField = [&]() -> CStr
-						{
-							ch8 const *pStart = pParse;
-							fg_ParseNonWhiteSpaceAndSeparators(pParse, "");
-							CStr Field(pStart, pParse - pStart);
-							fg_ParseWhiteSpace(pParse);
-							return Field;
-						}
-					;
-
-					// Match archive timestamp parsing on upload, including when user or group names contain spaces.
-					fParseField(); // Permissions
-					fParseField(); // Hard-link count.
-					fParseField(); // User
-					fParseField(); // Group
-					fParseField(); // Size or device number
-
-					CStr UnixSeconds = fParseField();
-					CStr NanoSeconds = fParseField();
-
-					auto FileTime = CTimeConvert::fs_FromUnixSeconds(UnixSeconds.f_ToInt(int64(0)));
-					FileTime.f_SetFraction(fp64(NanoSeconds.f_ToInt(int32(0))) / fp64(1'000'000'000.0));
-
-					if (!Newest.f_IsValid() || FileTime > Newest)
-						Newest = FileTime;
-				}
-
-				// Use the newest member time so metadata lookup agrees with upload.
-				VersionTime = CTimeConvert::fs_FromUnixMilliseconds(CTimeConvert(Newest).f_UnixMilliseconds());
+				auto BlockingActorCheckout = fg_BlockingActor();
+				VersionTime = co_await
+					(
+						(
+							g_Dispatch(BlockingActorCheckout) / [_Package]
+							{
+								return CTimeConvert::fs_FromUnixMilliseconds(CTimeConvert(CFile::fs_GetWriteTime(_Package)).f_UnixMilliseconds());
+							}
+						)
+						% "Failed to read the time of the package"
+					)
+				;
 			}
 
 			// Accept the UTF-8 byte order mark emitted by fs_WriteStringToFile.
-			VersionInfoContents = LaunchResult->f_GetStdOut();
+			VersionInfoContents = LaunchResult.f_GetStdOut();
 			if (VersionInfoContents.f_StartsWith("\xEF\xBB\xBF"))
 				VersionInfoContents = VersionInfoContents.f_Extract(3);
 		}
