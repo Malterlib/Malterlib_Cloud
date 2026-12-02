@@ -31,6 +31,66 @@ namespace
 
 namespace NMib::NCloud
 {
+	void CTestStateChanges::f_Changed()
+	{
+		++m_Generation;
+
+		auto ToWake = fg_Move(m_Waiting);
+		for (auto &Promise : ToWake)
+			Promise.f_SetResult();
+	}
+
+	// Resolves at once when the state changed after the wait read _Generation, and with false when it doesn't change within _Timeout or
+	// _Timeout has passed, so a caller that checks again after each change stays within its deadline.
+	TCFuture<bool> CTestStateChanges::f_WaitForChange(umint _Generation, fp64 _Timeout)
+	{
+		// Timers need at least a millisecond
+		if (_Timeout < 0.001)
+			co_return false;
+
+		if (m_Generation != _Generation)
+			co_return true;
+
+		auto Future = m_Waiting.f_Insert().f_Future();
+		auto Result = co_await fg_Move(Future).f_Timeout(_Timeout, "Timed out waiting for a change").f_Wrap();
+
+		co_return !!Result;
+	}
+
+	// Checks _fDone again each time the state changes, until it returns true or _Timeout passes
+	TCUnsafeFuture<void> CTestStateChanges::f_WaitFor(CStr _Description, fp64 _Timeout, TCFunction<bool ()> _fDone)
+	{
+		NTime::CStopwatch Stopwatch(true);
+		while (true)
+		{
+			umint Generation = m_Generation;
+			if (_fDone())
+				co_return {};
+
+			if (!co_await f_WaitForChange(Generation, _Timeout - Stopwatch.f_GetTime()))
+				co_return DMibErrorInstance("Timed out waiting for {}"_f << _Description);
+		}
+	}
+
+	// Calls f_Changed of _pChanges for each change notification of the AppManager, such as one for a new status or version of an application
+	auto CAppManagerTestHelper::fs_SignalApplicationChanges(TCDistributedActor<CAppManagerInterface> _Interface, TCSharedPointer<CTestStateChanges> _pChanges)
+		-> TCFuture<TCActorSubscriptionWithID<>>
+	{
+		co_return co_await _Interface.f_CallActor(&CAppManagerInterface::f_SubscribeChangeNotifications)
+			(
+				CAppManagerInterface::CSubscribeChangeNotifications
+				{
+					.m_fOnNotification = g_ActorFunctor / [_pChanges](CAppManagerInterface::COnChangeNotificationParams _Params) -> TCFuture<void>
+					{
+						_pChanges->f_Changed();
+						co_return {};
+					}
+					, .m_bWaitForNotification = false
+				}
+			)
+		;
+	}
+
 	CStr const &CAppManagerTestHelper::CAppManagerInfo::f_GetHostID() const
 	{
 		return TCMap<CStr, CAppManagerInfo>::fs_GetKey(*this);
