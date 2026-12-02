@@ -775,6 +775,20 @@ void CAppManager_General_Tests::f_DoTests()
 		NTime::CTime InstalledTime = (co_await fGetApplication()).m_VersionInfo.m_Time;
 		DMibAssertTrue(InstalledTime.f_IsValid());
 
+		// The AppManager tells its change subscribers when it sees a new version of the application
+		TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+		auto ChangeSubscription = co_await CAppManagerTestHelper::fs_SignalApplicationChanges(Interface, pChanges).f_Timeout(gs_Timeout, "Timed out subscribing to application changes");
+		auto DestroyChangeSubscription = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					auto ToDestroy = fg_Move(ChangeSubscription);
+					co_await ToDestroy->f_Destroy();
+					co_return {};
+				}
+			)
+		;
+
 		auto fVersionID = [&](CStr const &_Branch, uint32 _Major, uint32 _Revision)
 			{
 				CVersionManager::CVersionIDAndPlatform VersionID;
@@ -797,17 +811,17 @@ void CAppManager_General_Tests::f_DoTests()
 					.f_Timeout(gs_Timeout, "Timed out uploading version")
 				;
 
+				// The change subscription is in this process and its callback doesn't fail, so every change after the read wakes the wait
 				NTime::CStopwatch Stopwatch{true};
 				while (true)
 				{
+					umint Generation = pChanges->m_Generation;
 					auto Application = co_await fGetApplication();
 					if (Application.m_NewestUnconditionalVersion == _VersionID)
 						co_return fg_Move(Application.m_WantVersion);
 
-					if (Stopwatch.f_GetTime() > gs_Timeout)
+					if (!co_await pChanges->f_WaitForChange(Generation, gs_Timeout - Stopwatch.f_GetTime()))
 						co_return DMibErrorInstance("Timed out waiting for the AppManager to see version '{}'"_f << _VersionID);
-
-					co_await fg_Timeout(0.05);
 				}
 			}
 		;

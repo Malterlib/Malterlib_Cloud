@@ -40,6 +40,17 @@ using namespace NMib::NFunction;
 
 namespace NMib::NCloud
 {
+	// Wakes the tests that wait for their state to change, so that they wait for the events that change it instead of polling it
+	struct CTestStateChanges : CAllowUnsafeThis
+	{
+		void f_Changed();
+		TCFuture<bool> f_WaitForChange(umint _Generation, fp64 _Timeout);
+		TCUnsafeFuture<void> f_WaitFor(CStr _Description, fp64 _Timeout, TCFunction<bool ()> _fDone);
+
+		TCVector<TCPromise<void>> m_Waiting;
+		umint m_Generation = 0;
+	};
+
 	struct CAppManagerTestHelper : CAllowUnsafeThis
 	{
 		enum EOption
@@ -125,6 +136,8 @@ namespace NMib::NCloud
 
 		template <typename tf_CNamespace, typename tf_CHosts>
 		static auto fs_NamespaceHosts(tf_CNamespace &&_Namespace, tf_CHosts &&_Hosts);
+
+		static auto fs_SignalApplicationChanges(TCDistributedActor<CAppManagerInterface> _Interface, TCSharedPointer<CTestStateChanges> _pChanges) -> TCFuture<TCActorSubscriptionWithID<>>;
 
 		TCFuture<void> f_SetupTrust();
 		TCFuture<void> f_InstallTestApp(CStr _Name = "TestApp", CStr _Tag = "TestTag", CStr _Group = "TestGroup", CStr _VersionManagerApplication = "TestApp");
