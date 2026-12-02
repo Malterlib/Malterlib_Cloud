@@ -2226,11 +2226,23 @@ namespace NMib::NCloud::NAppManager
 		auto pEnvironment = *pFindEnvironment;
 
 		co_await (fp_SetEnvironmentStoppedManually(pEnvironment, false) % "Failed to save environment state" % Auditor);
+
+		// Applications wait while the environment is stopped manually. Once that is cleared, give them a retry even when the start fails, since
+		// their launch can be what makes the environment's storage ready. The command reports the result of its own start: when the storage is
+		// closed, it fails, and the launch of the application that opens the storage starts the environment afterwards. A start that fails before
+		// its agent launches, like one that can't reach the container runtime, has no teardown to delay a retry, so the automatic launch it allows
+		// tries once more at once, and its failure delays the next launch of the application.
+		auto UpdateDependencies = g_OnScopeExit / [this]
+			{
+				if (!mp_bStoppingApp)
+					fp_UpdateApplicationDependencies();
+			}
+		;
+
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
 		co_await (fp_EnsureEnvironmentStarted(pEnvironment) % "Failed to start environment" % Auditor);
-		fp_UpdateApplicationDependencies();
 
 		Auditor.f_Info(fg_Format("Started environment '{}'", _Name));
 
@@ -2376,6 +2388,10 @@ namespace NMib::NCloud::NAppManager
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
 		co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
+
+		// Applications that waited for a retry of the environment no longer do, as the stop prevents the retry
+		if (!mp_bStoppingApp)
+			fp_UpdateApplicationDependencies();
 
 		Auditor.f_Info(fg_Format("Stopped environment '{}'", _Name));
 
@@ -3127,6 +3143,8 @@ namespace NMib::NCloud::NAppManager
 	}
 
 	// A child application's directory is under its root application, so the root also contains any environment storage assigned to the child.
+	// Only registered environments hold the application. The storage that a removed environment kept is data of the application, which its
+	// removal keeps unless the data is deleted too.
 	CStr CAppManagerActor::fp_FindEnvironmentStoringDataInApplication(CStr const &_Application)
 	{
 		for (auto &pEnvironment : mp_Environments)
@@ -3786,7 +3804,7 @@ namespace NMib::NCloud::NAppManager
 			if (Environment.m_Settings.m_ParentApplication.f_IsEmpty() && Environment.m_Settings.m_ContainerExtraMounts.f_IsEmpty())
 				continue;
 
-			if (Environment.f_IsStarted() || Environment.m_bStarting || Environment.m_bStopping)
+			if (Environment.f_IsStarted() || Environment.m_bStarting || Environment.m_bStopping || Environment.m_nAutoStartDelays)
 				continue;
 
 			CStr Error;
@@ -4229,15 +4247,21 @@ namespace NMib::NCloud::NAppManager
 	{
 		auto CheckDestroy = co_await f_CheckDestroyedOnResume();
 
-		// The started state stays set until a stop finishes stopping the applications.
-		if (_pEnvironment->f_IsStarted() && !_pEnvironment->m_bStopping)
-			co_return {};
-
+		// The registration of the agent comes before the start that runs checks that the agent is still connected, so a start that joins it waits
+		// for its result, also once the registration made the environment count as started
 		if (_pEnvironment->m_bStarting)
 		{
-			co_await _pEnvironment->m_OnAgentConnected.f_Insert().f_Future();
+			// The stop, removal or shutdown that aborts a start tears the environment down after it, so joining it can't start the environment.
+			if (_pEnvironment->m_bStartAbortRequested)
+				co_return DMibErrorInstance("The start of environment '{}' is being aborted"_f << _pEnvironment->m_Name);
+
+			co_await _pEnvironment->m_OnStartFinished.f_Insert().f_Future();
 			co_return {};
 		}
+
+		// The started state stays set until a stop finishes stopping the applications.
+		if (_pEnvironment->f_IsStarted() && !_pEnvironment->m_bStopping && !_pEnvironment->m_nStopsWaitingForStart)
+			co_return {};
 
 		co_return co_await fp_StartEnvironmentInternal(_pEnvironment, _Start);
 	}
@@ -4261,16 +4285,23 @@ namespace NMib::NCloud::NAppManager
 			if (mp_bStoppingApp)
 				co_return DMibErrorInstance("The AppManager is stopping");
 
-			if (_pEnvironment->f_IsStarted() && !_pEnvironment->m_bStopping)
-				co_return {};
-
 			if (_pEnvironment->m_bStarting)
 			{
-				co_await _pEnvironment->m_OnAgentConnected.f_Insert().f_Future();
+				// The stop, removal or shutdown that aborts a start tears the environment down after it, so joining it can't start the environment.
+				if (_pEnvironment->m_bStartAbortRequested)
+					co_return DMibErrorInstance("The start of environment '{}' is being aborted"_f << _pEnvironment->m_Name);
+
+				co_await _pEnvironment->m_OnStartFinished.f_Insert().f_Future();
 				co_return {};
 			}
 
-			if (!_pEnvironment->m_bStopping)
+			// A stop that waited for the start that ended runs once it resumes, also when a disconnect during that start requested it, so a new
+			// start waits for it as for a stop in progress instead of being stopped by it.
+			bool bStopping = _pEnvironment->m_bStopping || _pEnvironment->m_nStopsWaitingForStart;
+			if (_pEnvironment->f_IsStarted() && !bStopping)
+				co_return {};
+
+			if (!bStopping)
 				break;
 
 			// The previous stop can still hold shared state, such as a guest image lock. Wait for teardown before starting another instance.
@@ -4294,35 +4325,85 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
-		bool bContainer = _pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container;
-		bool bVM = _pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_VM;
-
 		// Mark the start in progress before suspending so concurrent starts wait for it.
 		_pEnvironment->m_bStarting = true;
 		_pEnvironment->m_bStopping = false;
 
 		bool bConnected = false;
+		CExceptionPointer pStartError; // Stays empty when the start ends without a result, as when the AppManager is destroyed.
 		auto Cleanup = g_OnScopeExit / [&, _pEnvironment]
 			{
 				_pEnvironment->m_bStarting = false;
 				_pEnvironment->m_bStartAbortRequested = false;
 				_pEnvironment->m_bStartEnsuredContainerSystem = false;
 				auto OnAgentConnected = fg_Move(_pEnvironment->m_OnAgentConnected);
+				for (auto &Promise : _pEnvironment->m_OnStartFinished)
+					OnAgentConnected.f_Insert(fg_Move(Promise));
+				_pEnvironment->m_OnStartFinished.f_Clear();
+
 				for (auto &Promise : OnAgentConnected)
 				{
 					if (bConnected)
 						Promise.f_SetResult();
+					else if (pStartError)
+						Promise.f_SetException(pStartError);
 					else
 						Promise.f_SetException(DMibErrorInstance("Environment '{}' failed to start"_f << _pEnvironment->m_Name));
 				}
 			}
 		;
 
+		auto StartResult = co_await fp_RunEnvironmentStart(_pEnvironment).f_Wrap();
+		if (!StartResult)
+		{
+			pStartError = StartResult.f_GetException();
+			co_return StartResult.f_GetException();
+		}
+
+		// The result of the start resumes this coroutine through the actor queue, where the agent can disconnect or an abort be requested, so the
+		// check runs again in the turn that resolves the joined starts.
+		if (auto pException = fp_CheckEnvironmentStartStillConnected(_pEnvironment))
+		{
+			pStartError = pException;
+			co_return pException;
+		}
+
+		bConnected = true;
+
+		co_return {};
+	}
+
+	// The disconnect of an agent leaves teardown and retry to the start that runs, so an agent that registered and disconnected before the start
+	// resumed fails the start, which then stops the environment and retries as after any failed start. An abort fails the start also when the
+	// agent is connected, as the stop, removal or shutdown that requested it tears the environment down.
+	CExceptionPointer CAppManagerActor::fp_CheckEnvironmentStartStillConnected(TCSharedPointer<CEnvironment> const &_pEnvironment)
+	{
+		if (_pEnvironment->m_bDeleted || _pEnvironment->m_bRemoving || _pEnvironment->m_bStartAbortRequested || _pEnvironment->m_bStopping || mp_bStoppingApp)
+			return DMibErrorInstance("The start of environment '{}' was aborted"_f << _pEnvironment->m_Name).f_ExceptionPointer();
+
+		if (_pEnvironment->f_IsStarted())
+			return nullptr;
+
+		_pEnvironment->f_SetStatus("Agent disconnected during startup", CAppManagerInterface::EStatusSeverity_Error);
+		fp_StopEnvironmentAfterFailedStart(_pEnvironment, "its agent disconnected during startup");
+
+		return DMibErrorInstance("The agent of environment '{}' disconnected during startup"_f << _pEnvironment->m_Name).f_ExceptionPointer();
+	}
+
+	// Runs the start that fp_StartEnvironmentInternal marked in progress, which resolves the starts that joined it with the result.
+	TCFuture<void> CAppManagerActor::fp_RunEnvironmentStart(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		auto CheckDestroy = co_await f_CheckDestroyedOnResume();
+
+		bool bContainer = _pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container;
+		bool bVM = _pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_VM;
+
 		if (bVM)
 		{
 			co_await fp_StartEnvironmentVM(_pEnvironment);
 
-			bConnected = true;
+			if (auto pException = fp_CheckEnvironmentStartStillConnected(_pEnvironment))
+				co_return pException;
 
 			co_return {};
 		}
@@ -4680,7 +4761,8 @@ namespace NMib::NCloud::NAppManager
 		else
 			fg_Move(LaunchedPromise.m_Future) > fg_LogError("Malterlib/Cloud/AppManager", "The launch of the agent of environment '{}' failed"_f << _pEnvironment->m_Name);
 
-		bConnected = true;
+		if (auto pException = fp_CheckEnvironmentStartStillConnected(_pEnvironment))
+			co_return pException;
 
 		co_return {};
 	}
@@ -4909,10 +4991,12 @@ namespace NMib::NCloud::NAppManager
 
 		// The container or virtual machine can outlive the agent connection, and the applications and mounts in it would
 		// keep running unsupervised. That also holds for an OS update in progress, which this stop interrupts. A start runs
-		// after this stop
+		// after this stop. An agent that disconnects again right after each start would otherwise restart the environment at once, so automatic
+		// starts wait for a delay, as after a failed start.
 		if (!_pEnvironment->m_bStopping && !_pEnvironment->m_bStarting && !_pEnvironment->m_bDeleted)
 		{
-			fp_StopEnvironmentInternal(_pEnvironment) > [this, _pEnvironment, bRelaunch = !RelaunchApplications.f_IsEmpty()](TCAsyncResult<void> &&_Result)
+			++_pEnvironment->m_nAutoStartDelays;
+			fp_StopEnvironmentInternal(_pEnvironment) > [this, _pEnvironment](TCAsyncResult<void> &&_Result)
 				{
 					if (!_Result)
 					{
@@ -4927,10 +5011,26 @@ namespace NMib::NCloud::NAppManager
 						;
 					}
 
-					// The delayed launch can reach the stop before it finishes and may need a new dependency check because that wait does not
-					// retry.
-					if (bRelaunch)
+					// The delayed launch of an application that ran in the environment, and a start that came during the stop, wait for the
+					// stop without retrying, so the dependencies are checked again once it finished. That check starts an environment set to
+					// start automatically, also one without applications whose guest shut itself down: it runs until it is stopped with
+					// --environment-stop.
+					if (!mp_bStoppingApp)
 						fp_UpdateApplicationDependencies();
+
+					fg_OneshotTimer
+						(
+							10.0
+							, [this, _pEnvironment]() -> TCFuture<void>
+							{
+								--_pEnvironment->m_nAutoStartDelays;
+								if (!mp_bStoppingApp)
+									fp_UpdateApplicationDependencies();
+
+								co_return {};
+							}
+						)
+					;
 				}
 			;
 		}
@@ -4949,13 +5049,29 @@ namespace NMib::NCloud::NAppManager
 	}
 
 	// Starts teardown without waiting and reports _Failure in the log. Recheck dependencies afterwards because a relaunch timer can expire
-	// during teardown without scheduling another retry.
+	// during teardown without scheduling another retry. The failure can repeat at once, so automatic starts of the environment wait for a delay,
+	// as relaunches of applications do. The delay holds automatic starts from before the teardown, whose start can end before it stops.
 	void CAppManagerActor::fp_StopEnvironmentAfterFailedStart(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_Failure)
 	{
+		++_pEnvironment->m_nAutoStartDelays;
 		fp_StopEnvironmentInternal(_pEnvironment) > [this, _pEnvironment, _Failure](TCAsyncResult<void> &&_Result)
 			{
 				if (!_Result)
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to stop environment '{}' after {}: {}", _pEnvironment->m_Name, _Failure, _Result.f_GetExceptionStr());
+
+				fg_OneshotTimer
+					(
+						10.0
+						, [this, _pEnvironment]() -> TCFuture<void>
+						{
+							--_pEnvironment->m_nAutoStartDelays;
+							if (!mp_bStoppingApp)
+								fp_UpdateApplicationDependencies();
+
+							co_return {};
+						}
+					)
+				;
 
 				if (!mp_bStoppingApp)
 					fp_UpdateApplicationDependencies();
@@ -5000,11 +5116,21 @@ namespace NMib::NCloud::NAppManager
 				Promise.f_SetException(DMibErrorInstance("Environment '{}' is stopping"_f << _pEnvironment->m_Name));
 		}
 
-		while (_pEnvironment->m_bStarting && !_pEnvironment->m_bStopping)
+		// New starts wait for this stop from the end of the start it waits for, which resumes this coroutine through the actor queue.
 		{
-			auto StartResult = co_await _pEnvironment->m_OnAgentConnected.f_Insert().f_Future().f_Wrap();
-			if (!StartResult)
-				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Environment '{}' start before stop failed: {}", _pEnvironment->m_Name, StartResult.f_GetExceptionStr());
+			++_pEnvironment->m_nStopsWaitingForStart;
+			auto EndStartWait = g_OnScopeExit / [_pEnvironment]
+				{
+					--_pEnvironment->m_nStopsWaitingForStart;
+				}
+			;
+
+			while (_pEnvironment->m_bStarting && !_pEnvironment->m_bStopping)
+			{
+				auto StartResult = co_await _pEnvironment->m_OnAgentConnected.f_Insert().f_Future().f_Wrap();
+				if (!StartResult)
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Environment '{}' start before stop failed: {}", _pEnvironment->m_Name, StartResult.f_GetExceptionStr());
+			}
 		}
 
 		if (_pEnvironment->m_bStopping)
@@ -5181,6 +5307,18 @@ namespace NMib::NCloud::NAppManager
 			StopError = "The virtual machine of environment '{}' runs in a window and did not shut down. Close the window to stop it."_f << _pEnvironment->m_Name;
 			_pEnvironment->f_SetStatus(StopError, CAppManagerInterface::EStatusSeverity_Error);
 			co_return DMibErrorInstance(StopError);
+		}
+
+		// The process of an application whose stop failed ended with the guest, as when its agent disconnects, so the launch that waits for a
+		// stop that completes doesn't wait for one that nothing would run.
+		for (auto &pApplication : mp_Applications)
+		{
+			if (pApplication->m_pLaunchedEnvironment != _pEnvironment)
+				continue;
+
+			pApplication->f_Clear();
+			pApplication->m_bStopIncomplete = false;
+			fp_AbortPendingDistributedAppWaits(*pApplication, "Environment '{}' stopped"_f << _pEnvironment->m_Name);
 		}
 
 		// Teardown after a failure preserves the failure status.
@@ -5694,6 +5832,7 @@ namespace NMib::NCloud::NAppManager
 			fp_DiscardPreviousAppInterface(*_pApplication);
 
 		_pApplication->m_bLaunched = true;
+		_pApplication->m_bStopIncomplete = false;
 
 		if (!_pApplication->m_Settings.m_bDistributedApp)
 		{

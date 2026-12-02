@@ -473,6 +473,11 @@ namespace NMib::NCloud::NAppManager
 
 			fp_SetAppLaunchStatus(pApplication, DependenciesMessage, Severity);
 
+			// The stop for the change doesn't keep the application stopped, so it launches once its dependencies are satisfied, as after an update.
+			// A manual stop or failed update that blocks its launch keeps it stopped.
+			if (!pApplication->m_bPreventLaunch_User && !pApplication->m_bPreventLaunch_Update)
+				pApplication->m_bAutoStart = true;
+
 			co_return {};
 		}
 

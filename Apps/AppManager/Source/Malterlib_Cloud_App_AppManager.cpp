@@ -979,10 +979,12 @@ namespace NMib::NCloud::NAppManager
 		co_await (fp_SetupDatabaseCleanup() % "Failed to setup database cleanup");
 
 		// Start all autostart environments that were not stopped manually, including those with a parent application. A parent's closed
-		// encrypted storage defers its environment until fp_AutoStartEnvironments runs when the storage opens.
+		// encrypted storage defers its environment until fp_AutoStartEnvironments runs when the storage opens. An environment whose start by
+		// the dependency pass failed waits for its failed-start delay. Such an environment starts with the next launch of an application in it,
+		// as after its delay; one that no application uses then starts with --environment-start.
 		for (auto &pEnvironment : mp_Environments)
 		{
-			if (pEnvironment->m_Settings.m_bAutoStart && !pEnvironment->m_bStoppedManually)
+			if (pEnvironment->m_Settings.m_bAutoStart && !pEnvironment->m_bStoppedManually && !pEnvironment->m_nAutoStartDelays)
 				fp_EnsureEnvironmentStarted(pEnvironment) > LogError("Failed to auto-start environment");
 		}
 
