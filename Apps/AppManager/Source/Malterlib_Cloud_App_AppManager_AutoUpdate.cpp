@@ -193,6 +193,8 @@ namespace NMib::NCloud::NAppManager
 			return {};
 		}
 
+		// The builds of a branch are published in version order, so a failed version is the highest one available and a higher ID with an older
+		// timestamp is not passed over. A failed version holds automatic updates until a newer build is published.
 		if
 		(
 			!(_Flags & EFindVersionFlag_RetryFailed)
