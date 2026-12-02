@@ -1813,17 +1813,20 @@ namespace NMib::NCloud::NAppManager
 		// Include an environment that is already stopping because its existing host can still hold the VM bundle when the window opens.
 		bool bWasStarted = pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_bStopping || pEnvironment->m_VMActor;
 
+		// A settings batch that stopped the environment skips restarting it while the window is open.
+		bool bRestartOnClose = bWasStarted || pEnvironment->m_bSettingsRestartPending;
+
 		// Reserve the image before the stop suspends so no other start can boot a second VM from it.
 		pEnvironment->m_bWindowOpen = true;
 
 		// Release the image even on failure. Restore an environment that was active unless it has been stopped manually.
 		auto EndWindowSession = co_await fg_AsyncDestroy
 			(
-				[this, pEnvironment, bWasStarted]() -> TCFuture<void>
+				[this, pEnvironment, bRestartOnClose]() -> TCFuture<void>
 				{
 					auto pLocalEnvironment = pEnvironment;
 
-					auto Result = co_await fp_EndEnvironmentWindowSession(pLocalEnvironment, bWasStarted).f_Wrap();
+					auto Result = co_await fp_EndEnvironmentWindowSession(pLocalEnvironment, bRestartOnClose).f_Wrap();
 					if (!Result)
 					{
 						DMibLogWithCategory
@@ -1876,7 +1879,7 @@ namespace NMib::NCloud::NAppManager
 
 		EndWindowSession.f_Clear();
 
-		auto EndResult = co_await fp_EndEnvironmentWindowSession(pEnvironment, bWasStarted).f_Wrap();
+		auto EndResult = co_await fp_EndEnvironmentWindowSession(pEnvironment, bRestartOnClose).f_Wrap();
 		if (!EndResult)
 		{
 			if (WindowResult)

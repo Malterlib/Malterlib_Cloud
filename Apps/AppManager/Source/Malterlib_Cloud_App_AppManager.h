@@ -278,6 +278,7 @@ namespace NMib::NCloud::NAppManager
 			TCActor<NVirtualization::CVirtualMachineActor> m_VMActor;
 			umint m_nStorageRemovals = 0;                /// The last agent-mediated removal may stop a manually stopped environment still running or starting, with no window or teardown.
 			bool m_bWindowOpen = false;                  /// Reserves the image while a window session is being prepared or running.
+			bool m_bSettingsRestartPending = false;      /// A settings batch stopped the environment and has not restarted it yet.
 			umint m_nPendingInstalls = 0;                /// Counts application adds from unpacking onward.
 			umint m_nPendingInstallGuestWaits = 0;       /// Counts initial installs waiting for guest staging or file application.
 			umint m_nRunningScripts = 0;                 /// Counts update-script calls through reply or timeout. The guest deferral limit bounds their effect on container and VM idle waits.

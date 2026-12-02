@@ -3937,16 +3937,42 @@ namespace NMib::NCloud::NAppManager
 				continue;
 			}
 
+			// A window session that opens before the restart loop reaches the environment restarts it when the window closes.
+			pEnvironment->m_bSettingsRestartPending = true;
 			Stopped.f_Insert(pEnvironment);
 		}
 
+		// An overlapping batch can set the flag again on environments this batch has already handled, so only the unhandled ones are cleared.
+		umint nHandled = 0;
+		auto ClearRestartPending = g_OnScopeExit / [&Stopped, &nHandled]
+			{
+				for (umint iEnvironment = nHandled; iEnvironment < Stopped.f_GetLen(); ++iEnvironment)
+					Stopped[iEnvironment]->m_bSettingsRestartPending = false;
+			}
+		;
+
 		for (auto &pEnvironment : Stopped)
 		{
+			bConnected = co_await fp_CommandLineProgress(_pCommandLine, bConnected, "Starting environment '{}'\n"_f << pEnvironment->m_Name, false);
+
+			// The flag and the checks below are handled with no suspension before the start, so a window session that opens while the
+			// progress is written restarts the environment when it closes.
+			pEnvironment->m_bSettingsRestartPending = false;
+			++nHandled;
+
 			// A manual stop or removal can supersede the restart while stops are suspended.
 			if (pEnvironment->m_bDeleted || pEnvironment->m_bStoppedManually)
+			{
+				bConnected = co_await fp_CommandLineProgress(_pCommandLine, bConnected, "Skipped environment '{}', which was removed or stopped manually\n"_f << pEnvironment->m_Name, false);
 				continue;
+			}
 
-			bConnected = co_await fp_CommandLineProgress(_pCommandLine, bConnected, "Starting environment '{}'\n"_f << pEnvironment->m_Name, false);
+			// The VM of a window session stays with its client, which starts the environment again when it closes.
+			if (pEnvironment->m_bWindowOpen)
+			{
+				bConnected = co_await fp_CommandLineProgress(_pCommandLine, bConnected, "Skipped environment '{}', which is open in a window\n"_f << pEnvironment->m_Name, false);
+				continue;
+			}
 
 			auto StartResult = co_await fp_EnsureEnvironmentStarted(pEnvironment).f_Wrap();
 			if (!StartResult)
