@@ -66,6 +66,16 @@ namespace NMib::NCloud::NAppManager
 		if (!_ClientInterface)
 			co_return DMibErrorInstance("Invalid client interface");
 
+		// The registering application chooses the update type, and applications in container and VM environments are not trusted.
+		switch (_RegisterInfo.m_UpdateType)
+		{
+		case EDistributedAppUpdateType_Independent:
+		case EDistributedAppUpdateType_OneAtATime:
+		case EDistributedAppUpdateType_AllAtOnce:
+			break;
+		default: co_return DMibErrorInstance("Invalid update type");
+		}
+
 		auto pThis = m_pThis;
 		auto OnResume = co_await pThis->f_CheckDestroyedOnResume();
 
