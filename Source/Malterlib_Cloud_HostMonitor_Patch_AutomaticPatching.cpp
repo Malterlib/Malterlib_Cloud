@@ -40,7 +40,9 @@ namespace NMib::NCloud
 		co_return {};
 #else
 		co_await fg_RunApt("apt-get", {"update"});
-		co_await fg_RunApt("apt-get", {"dist-upgrade", "--yes"});
+		// dpkg asks about changed configuration files even with --yes, and nothing answers it here. Keep the configuration files that were
+		// changed locally and install the new versions of the others.
+		co_await fg_RunApt("apt-get", {"-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "dist-upgrade", "--yes"});
 
 		// needrestart looks for stale libraries in services and login sessions. A container without an init system runs processes outside those
 		// groups. The upgrade has replaced libraries even if cleanup fails.
