@@ -161,7 +161,7 @@ Property
 
 	MalterlibModuleCloud_Version: int = 1
 
-	MalterlibCloud_PerAppPostCopy: bool = false // Set MalterlibCloud_PerAppPostCopy in User(Cloud) to enable a second deployment destination for each Cloud application.
+	MalterlibCloud_PerAppPostCopy: bool = false // User(Cloud)=true: Enable a second deployment destination for each Cloud application
 
 	// Only Apps_Malterlib_Cloud makes secondary copies because their destinations are untracked outputs. Copies from different configurations
 	// overwrite each other, and concurrent first copies can lose PostCopy.MConfig entries.
