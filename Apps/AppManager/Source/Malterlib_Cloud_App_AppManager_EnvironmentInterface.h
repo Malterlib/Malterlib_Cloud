@@ -11,7 +11,8 @@ namespace NMib::NCloud::NAppManager
 	/// The agent shares this unpublished interface only with hosts allowed by its trust manager.
 	struct CAppManagerEnvironmentInterface : public NConcurrency::CActor
 	{
-		// The initial interface uses the 0x107 stream layouts. Gate fields added to those layouts on a new interface version.
+		// The initial interface uses the 0x107 stream layouts. No agent with earlier layouts of this interface was released, so they don't need
+		// a version of their own. Gate fields added to those layouts on a new interface version.
 		enum EProtocolVersion : uint32
 		{
 			EProtocolVersion_Min       = 0x107
