@@ -40,7 +40,10 @@ namespace NMib::NCloud
 		co_return {};
 #else
 		co_await fg_RunApt("apt-get", {"update"});
-		co_await fg_RunApt("apt-get", {"dist-upgrade", "--yes"});
+
+		// apt-get --yes leaves dpkg's configuration file prompts unanswered. Use dpkg's default action and keep the local file when there is no default.
+		co_await fg_RunApt("apt-get", {"-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "dist-upgrade", "--yes"});
+
 		co_await fg_RunApt("apt-get", {"autoremove", "--yes"});
 
 		co_return {};
