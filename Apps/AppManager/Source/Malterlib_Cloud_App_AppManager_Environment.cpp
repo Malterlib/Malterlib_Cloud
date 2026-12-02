@@ -2226,11 +2226,20 @@ namespace NMib::NCloud::NAppManager
 		auto pEnvironment = *pFindEnvironment;
 
 		co_await (fp_SetEnvironmentStoppedManually(pEnvironment, false) % "Failed to save environment state" % Auditor);
+
+		// Applications wait while the environment is stopped manually. Once that is cleared, give them a retry even when the start fails, since
+		// their launch can be what makes the environment's storage ready.
+		auto UpdateDependencies = g_OnScopeExit / [this]
+			{
+				if (!mp_bStoppingApp)
+					fp_UpdateApplicationDependencies();
+			}
+		;
+
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
 		co_await (fp_EnsureEnvironmentStarted(pEnvironment) % "Failed to start environment" % Auditor);
-		fp_UpdateApplicationDependencies();
 
 		Auditor.f_Info(fg_Format("Started environment '{}'", _Name));
 
@@ -3127,6 +3136,8 @@ namespace NMib::NCloud::NAppManager
 	}
 
 	// A child application's directory is under its root application, so the root also contains any environment storage assigned to the child.
+	// Only registered environments hold the application. The storage that a removed environment kept is data of the application, which its
+	// removal keeps unless the data is deleted too.
 	CStr CAppManagerActor::fp_FindEnvironmentStoringDataInApplication(CStr const &_Application)
 	{
 		for (auto &pEnvironment : mp_Environments)
@@ -3786,7 +3797,7 @@ namespace NMib::NCloud::NAppManager
 			if (Environment.m_Settings.m_ParentApplication.f_IsEmpty() && Environment.m_Settings.m_ContainerExtraMounts.f_IsEmpty())
 				continue;
 
-			if (Environment.f_IsStarted() || Environment.m_bStarting || Environment.m_bStopping)
+			if (Environment.f_IsStarted() || Environment.m_bStarting || Environment.m_bStopping || Environment.m_nAutoStartDelays)
 				continue;
 
 			CStr Error;
@@ -4949,13 +4960,29 @@ namespace NMib::NCloud::NAppManager
 	}
 
 	// Starts teardown without waiting and reports _Failure in the log. Recheck dependencies afterwards because a relaunch timer can expire
-	// during teardown without scheduling another retry.
+	// during teardown without scheduling another retry. The failure can repeat at once, so automatic starts of the environment wait for a delay,
+	// as relaunches of applications do.
 	void CAppManagerActor::fp_StopEnvironmentAfterFailedStart(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_Failure)
 	{
 		fp_StopEnvironmentInternal(_pEnvironment) > [this, _pEnvironment, _Failure](TCAsyncResult<void> &&_Result)
 			{
 				if (!_Result)
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to stop environment '{}' after {}: {}", _pEnvironment->m_Name, _Failure, _Result.f_GetExceptionStr());
+
+				++_pEnvironment->m_nAutoStartDelays;
+				fg_OneshotTimer
+					(
+						10.0
+						, [this, _pEnvironment]() -> TCFuture<void>
+						{
+							--_pEnvironment->m_nAutoStartDelays;
+							if (!mp_bStoppingApp)
+								fp_UpdateApplicationDependencies();
+
+							co_return {};
+						}
+					)
+				;
 
 				if (!mp_bStoppingApp)
 					fp_UpdateApplicationDependencies();

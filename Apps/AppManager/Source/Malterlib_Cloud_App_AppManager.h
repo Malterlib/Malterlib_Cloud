@@ -306,6 +306,7 @@ namespace NMib::NCloud::NAppManager
 			bool m_bForceStopping = false;               /// The container or VM may still use the storage until the force-stop finishes.
 			TCVector<TCPromise<void>> m_OnForceStopFinished;
 			bool m_bRemoving = false;
+			umint m_nAutoStartDelays = 0;                /// Automatic starts skip the environment while the delay after a failed start runs.
 			bool m_bReplacingContainerAfterPull = false; /// New starts fail and automatic launches wait until container replacement finishes.
 			umint m_nStops = 0;                          /// Lets a waiting restart detect another stop before proceeding.
 			bool m_bRestartWhenIdlePending = false;      /// Requests join this restart while it waits for the environment to become idle.

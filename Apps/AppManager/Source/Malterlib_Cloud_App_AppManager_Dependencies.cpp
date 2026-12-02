@@ -54,6 +54,30 @@ namespace NMib::NCloud::NAppManager
 				return false;
 			}
 
+			// The environment cannot start until its storage is available. Opening the encryption updates the dependencies.
+			CStr StorageError;
+			CAppManagerInterface::EStatusSeverity StorageSeverity;
+
+			// The launch of a root application opens its encryption before it starts the environment, and nothing else opens it after a restart,
+			// so the launch must not wait for storage under that encryption. A closing encryption must finish closing first.
+			bool bLaunchOpensStorage = false;
+			if (pEnvironment && !f_IsChildApp() && !m_Settings.m_EncryptionStorage.f_IsEmpty() && !m_bClosingEncryption)
+			{
+				auto pEnvironmentParent = m_pThis->fp_GetEnvironmentParentApplication(**pEnvironment);
+				CApplication const *pStorageApplication = pEnvironmentParent.f_Get();
+				if (pStorageApplication && pStorageApplication->f_IsChildApp())
+					pStorageApplication = pStorageApplication->m_pParentApplication;
+
+				bLaunchOpensStorage = pStorageApplication == this;
+			}
+
+			if (pEnvironment && !bLaunchOpensStorage && !m_pThis->fp_EnvironmentStorageReady(**pEnvironment, StorageError, StorageSeverity))
+			{
+				o_State = fg_Format("Waiting for the storage of environment '{}': {}", m_Settings.m_LaunchEnvironment, StorageError);
+				o_Severity = StorageSeverity;
+				return false;
+			}
+
 			// A launch during a stop could bring the environment back after the stop completes. A launch during removal cannot succeed.
 			if (pEnvironment && ((*pEnvironment)->m_bStopping || (*pEnvironment)->m_bRemoving))
 			{
