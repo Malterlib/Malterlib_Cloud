@@ -37,7 +37,7 @@ namespace NMib::NCloud::NAppManager
 		ManifestConfig.m_ExcludeWildcards = Application.m_Settings.m_Backup_ExcludeWildcards;
 
 		// Exclude guest-written storage and VM image paths at any depth. Exclusions match backup paths, so an include rule that remaps those
-		// directories can still include them.
+		// directories can still include them. The patterns match the contents, so a backup can keep the directories themselves, empty.
 		for (auto *pDirectory : {mcp_pEnvironmentStorageDirectory, mcp_pVMImagesDirectory})
 		{
 			ManifestConfig.m_ExcludeWildcards[CStr("{}/*"_f << pDirectory)];
