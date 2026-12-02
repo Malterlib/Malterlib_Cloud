@@ -1040,15 +1040,38 @@ namespace NMib::NCloud::NAppManager
 			)
 		;
 
+		TCSet<CStr> NewDirectories;
+		for (auto &File : _Apply.m_Files)
+		{
+			CStr SourcePath = StageDirectory / File;
+			if (!CFile::fs_FileExists(SourcePath, EFileAttrib_File | EFileAttrib_Link) && CFile::fs_FileExists(SourcePath, EFileAttrib_Directory))
+				NewDirectories[File];
+		}
+
+		auto fIsRealDirectory = [&](CStr const &_File)
+			{
+				CStr DestinationPath = _Directory / _File;
+				return CFile::fs_FileExists(DestinationPath, EFileAttrib_Directory)
+					&& !CFile::fs_FileExists(DestinationPath, EFileAttrib_Link)
+					&& !fg_AppManager_HasLinkedParent(_Directory, _File)
+				;
+			}
+		;
+
+		// Keep an old directory that the new version also has, so that permissions the application gave it remain.
 		for (auto &File : _Apply.m_OldFiles)
+		{
+			if (NewDirectories.f_FindEqual(File) && fIsRealDirectory(File))
+				continue;
+
 			fg_AppManager_DeleteApplicationFile(_Directory, File);
+		}
 
 		// Keep permissions on directories retained from the old version because the application may have restricted access to its data.
 		TCSet<CStr> KeptDirectories;
 		for (auto &File : _Apply.m_Files)
 		{
-			CStr DestinationPath = _Directory / File;
-			if (CFile::fs_FileExists(DestinationPath, EFileAttrib_Directory) && !CFile::fs_FileExists(DestinationPath, EFileAttrib_Link) && !fg_AppManager_HasLinkedParent(_Directory, File))
+			if (fIsRealDirectory(File))
 				KeptDirectories[File];
 		}
 

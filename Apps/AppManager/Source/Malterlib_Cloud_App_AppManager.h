@@ -278,6 +278,8 @@ namespace NMib::NCloud::NAppManager
 			TCActor<NVirtualization::CVirtualMachineActor> m_VMActor;
 			umint m_nStorageRemovals = 0;                /// The last agent-mediated removal may stop a manually stopped environment still running or starting, with no window or teardown.
 			bool m_bWindowOpen = false;                  /// Reserves the image while a window session is being prepared or running.
+			bool m_bSettingsRestartPending = false;      /// A settings batch stopped the environment and has not restarted it yet.
+			bool m_bRestartAfterWindow = false;          /// A settings batch skipped restarting the environment for the window session, which restarts it.
 			umint m_nPendingInstalls = 0;                /// Counts application adds from unpacking onward.
 			umint m_nPendingInstallGuestWaits = 0;       /// Counts initial installs waiting for guest staging or file application.
 			umint m_nRunningScripts = 0;                 /// Counts update-script calls through reply or timeout. The guest deferral limit bounds their effect on container and VM idle waits.
@@ -1039,7 +1041,7 @@ namespace NMib::NCloud::NAppManager
 		CAppManagerEnvironmentSocketDirectory fp_GetEnvironmentAgentSocketDirectory(CEnvironment const &_Environment);
 		CStr fp_GetEnvironmentAgentSocketPath(CEnvironment const &_Environment);
 		void fp_StartAgentHostSocketForwarder();
-		TCFuture<NWeb::NHTTP::CURL> fp_EnsureEnvironmentListen(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<NWeb::NHTTP::CUrl> fp_EnsureEnvironmentListen(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_RemoveEnvironmentListen(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_StartEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment, EEnvironmentStart _Start);
 		TCFuture<void> fp_RunEnvironmentStart(TCSharedPointer<CEnvironment> _pEnvironment);
@@ -1146,7 +1148,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<uint32> fp_CommandLine_PullEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_CreateVMImage(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 #ifdef DPlatformFamily_macOS
-		TCFuture<void> fp_EndEnvironmentWindowSession(TCSharedPointer<CEnvironment> _pEnvironment, bool _bWasStarted);
+		TCFuture<void> fp_EndEnvironmentWindowSession(TCSharedPointer<CEnvironment> _pEnvironment, bool _bWasStarted, bool _bWindowVMMayHaveRun);
 		TCFuture<uint32> fp_CommandLine_EnvironmentWindow(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_VMSettings(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 #endif
