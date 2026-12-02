@@ -255,7 +255,7 @@ namespace NMib::NCloud::NAppManager
 	}
 
 	// Runs the guest display in the invoking user's graphical session. _Request contains the window configuration. Replies when the window
-	// closes.
+	// closes, with Started telling whether the VM of the window started and Error describing a failure.
 	TCFuture<CEJsonSorted> fg_AppManager_HandleEnvironmentWindowRequest(CEJsonSorted _Params, CEJsonSorted _Request, NStorage::TCSharedPointer<CRunLoop> _pRunLoop)
 	{
 		using namespace NVirtualization;
@@ -265,10 +265,10 @@ namespace NMib::NCloud::NAppManager
 			CVirtualMachineConfig m_Config;
 			EVirtualizationBackend m_Backend = EVirtualizationBackend_Default;
 			CStr m_Title;
-			TCPromise<void> m_Promise;
+			TCPromise<CEJsonSorted> m_Promise;
 		};
 
-		TCPromiseFuturePair<void> Done;
+		TCPromiseFuturePair<CEJsonSorted> Done;
 
 		NStorage::TCSharedPointer<CWindowRun> pRun = fg_Construct();
 		pRun->m_Promise = Done.m_Promise;
@@ -282,18 +282,30 @@ namespace NMib::NCloud::NAppManager
 			(
 				[pRun](CConcurrencyThreadLocal &_ThreadLocal)
 				{
-					CStr Error = fg_RunVirtualMachineWindow(pRun->m_Backend, fg_Move(pRun->m_Config), pRun->m_Title);
-					if (Error)
-						pRun->m_Promise.f_SetException(DMibErrorInstance(Error).f_ExceptionPointer());
-					else
-						pRun->m_Promise.f_SetResult();
+					// The start completion runs on this thread before the window returns.
+					bool bStarted = false;
+					CStr Error = fg_RunVirtualMachineWindow
+						(
+							pRun->m_Backend
+							, fg_Move(pRun->m_Config)
+							, pRun->m_Title
+							, EVirtualMachineWindowFlag_None
+							, [&bStarted](CStr const &_GuestAddress)
+							{
+								bStarted = true;
+							}
+						)
+					;
+
+					CEJsonSorted Reply;
+					Reply["Started"] = bStarted;
+					Reply["Error"] = Error;
+					pRun->m_Promise.f_SetResult(fg_Move(Reply));
 				}
 			)
 		;
 
-		co_await fg_Move(Done.m_Future);
-
-		co_return {};
+		co_return co_await fg_Move(Done.m_Future);
 	}
 
 	namespace
@@ -756,7 +768,7 @@ namespace NMib::NCloud::NAppManager
 
 		_pEnvironment->f_SetStatus("Starting VM", CAppManagerInterface::EStatusSeverity_Warning);
 
-		NWeb::NHTTP::CURL AgentAddress;
+		NWeb::NHTTP::CUrl AgentAddress;
 		CStr AgentExecutable;
 		CMacOSGuestProvisioning Provisioning;
 		bool bCanBootstrap = false;
@@ -1694,11 +1706,25 @@ namespace NMib::NCloud::NAppManager
 	}
 
 #ifdef DPlatformFamily_macOS
-	TCFuture<void> CAppManagerActor::fp_EndEnvironmentWindowSession(TCSharedPointer<CEnvironment> _pEnvironment, bool _bWasStarted)
+	TCFuture<void> CAppManagerActor::fp_EndEnvironmentWindowSession(TCSharedPointer<CEnvironment> _pEnvironment, bool _bWasStarted, bool _bWindowVMMayHaveRun)
 	{
 		_pEnvironment->m_bWindowOpen = false;
 
-		if (!_bWasStarted || _pEnvironment->m_bStoppedManually)
+		// The VM of the window ends with the window session, but the disconnect of its agent can arrive after the reply. Retire the agent here so
+		// the environment doesn't count as started, and change the assign sequence so the late disconnect doesn't reach a restarted VM. The window
+		// runs in the command-line process, so a session that ends because that connection was lost is taken as the end of its VM too. A session
+		// that ends before it asked the client for the window, or whose client reports that the VM of the window didn't start, has no VM of its
+		// own, so a connected agent belongs to a VM it didn't take over.
+		if (_bWindowVMMayHaveRun && !_pEnvironment->m_VMActor && _pEnvironment->m_AgentInterface)
+		{
+			++_pEnvironment->m_AgentInterfaceAssignSequence;
+			fp_OnEnvironmentAgentDisconnected(_pEnvironment);
+		}
+
+		bool bRestart = _bWasStarted || _pEnvironment->m_bRestartAfterWindow;
+		_pEnvironment->m_bRestartAfterWindow = false;
+
+		if (!bRestart || _pEnvironment->m_bStoppedManually)
 		{
 			if (!_pEnvironment->f_IsStarted() && !_pEnvironment->m_bStarting)
 				_pEnvironment->f_SetStatus("Not started", CAppManagerInterface::EStatusSeverity_Warning);
@@ -1813,17 +1839,22 @@ namespace NMib::NCloud::NAppManager
 		// Include an environment that is already stopping because its existing host can still hold the VM bundle when the window opens.
 		bool bWasStarted = pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_bStopping || pEnvironment->m_VMActor;
 
+		// A settings batch that stopped the environment skips restarting it while the window is open.
+		bool bRestartOnClose = bWasStarted || pEnvironment->m_bSettingsRestartPending;
+
 		// Reserve the image before the stop suspends so no other start can boot a second VM from it.
 		pEnvironment->m_bWindowOpen = true;
+		bool bWindowRequested = false;
 
 		// Release the image even on failure. Restore an environment that was active unless it has been stopped manually.
 		auto EndWindowSession = co_await fg_AsyncDestroy
 			(
-				[this, pEnvironment, bWasStarted]() -> TCFuture<void>
+				[this, pEnvironment, bRestartOnClose, &bWindowRequested]() -> TCFuture<void>
 				{
 					auto pLocalEnvironment = pEnvironment;
+					bool bLocalWindowRequested = bWindowRequested;
 
-					auto Result = co_await fp_EndEnvironmentWindowSession(pLocalEnvironment, bWasStarted).f_Wrap();
+					auto Result = co_await fp_EndEnvironmentWindowSession(pLocalEnvironment, bRestartOnClose, bLocalWindowRequested).f_Wrap();
 					if (!Result)
 					{
 						DMibLogWithCategory
@@ -1872,11 +1903,32 @@ namespace NMib::NCloud::NAppManager
 			)
 		;
 
+		bWindowRequested = true;
 		auto WindowResult = co_await _pCommandLine->f_Request(fg_Move(WindowConfig)).f_Wrap();
+
+		// A client that reports that the VM of the window didn't start leaves the agent of a VM that survived an AppManager restart, which can
+		// connect while the window opens and hold the image. Without a reply the connection to the client was lost, which ends the VM it hosted.
+		bool bWindowVMStarted = true;
+		CStr WindowError;
+		if (WindowResult && WindowResult->f_IsObject())
+		{
+			if (auto *pStarted = WindowResult->f_GetMember("Started", EJsonType_Boolean))
+				bWindowVMStarted = pStarted->f_Boolean();
+
+			if (auto *pError = WindowResult->f_GetMember("Error", EJsonType_String))
+				WindowError = pError->f_String();
+		}
+
+		// The result holds the reply, which an exception can only replace in a cleared result.
+		if (!WindowError.f_IsEmpty())
+		{
+			WindowResult.f_Clear();
+			WindowResult.f_SetException(DMibErrorInstance(WindowError).f_ExceptionPointer());
+		}
 
 		EndWindowSession.f_Clear();
 
-		auto EndResult = co_await fp_EndEnvironmentWindowSession(pEnvironment, bWasStarted).f_Wrap();
+		auto EndResult = co_await fp_EndEnvironmentWindowSession(pEnvironment, bRestartOnClose, bWindowVMStarted).f_Wrap();
 		if (!EndResult)
 		{
 			if (WindowResult)

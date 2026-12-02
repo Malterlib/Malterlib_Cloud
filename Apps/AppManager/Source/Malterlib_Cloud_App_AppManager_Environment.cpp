@@ -3944,18 +3944,47 @@ namespace NMib::NCloud::NAppManager
 				continue;
 			}
 
+			// A window session that opens before the restart loop reaches the environment restarts it when the window closes.
+			pEnvironment->m_bSettingsRestartPending = true;
 			Stopped.f_Insert(pEnvironment);
 		}
 
+		// An overlapping batch can set the flag again on environments this batch has already handled, so only the unhandled ones are cleared.
+		umint nHandled = 0;
+		auto ClearRestartPending = g_OnScopeExit / [&Stopped, &nHandled]
+			{
+				for (umint iEnvironment = nHandled; iEnvironment < Stopped.f_GetLen(); ++iEnvironment)
+					Stopped[iEnvironment]->m_bSettingsRestartPending = false;
+			}
+		;
+
 		for (auto &pEnvironment : Stopped)
 		{
+			// The flag and the checks below are handled with no suspension before the start, so a window session that opens while progress is
+			// written restarts the environment when it closes. The start is reported once it has begun.
+			pEnvironment->m_bSettingsRestartPending = false;
+			++nHandled;
+
 			// A manual stop or removal can supersede the restart while stops are suspended.
 			if (pEnvironment->m_bDeleted || pEnvironment->m_bStoppedManually)
+			{
+				bConnected = co_await fp_CommandLineProgress(_pCommandLine, bConnected, "Skipped environment '{}', which was removed or stopped manually\n"_f << pEnvironment->m_Name, false);
 				continue;
+			}
 
+			// The VM of a window session stays with its client, which starts the environment again when it closes. A window session that opened
+			// after the stop found the environment stopped, so it is told to restart it.
+			if (pEnvironment->m_bWindowOpen)
+			{
+				pEnvironment->m_bRestartAfterWindow = true;
+				bConnected = co_await fp_CommandLineProgress(_pCommandLine, bConnected, "Skipped environment '{}', which is open in a window\n"_f << pEnvironment->m_Name, false);
+				continue;
+			}
+
+			auto StartFuture = fp_EnsureEnvironmentStarted(pEnvironment);
 			bConnected = co_await fp_CommandLineProgress(_pCommandLine, bConnected, "Starting environment '{}'\n"_f << pEnvironment->m_Name, false);
 
-			auto StartResult = co_await fp_EnsureEnvironmentStarted(pEnvironment).f_Wrap();
+			auto StartResult = co_await fg_Move(StartFuture).f_Wrap();
 			if (!StartResult)
 			{
 				bConnected = co_await fp_CommandLineProgress
@@ -4021,7 +4050,7 @@ namespace NMib::NCloud::NAppManager
 		return fp_GetEnvironmentAgentSocketDirectory(_Environment).m_SocketPath;
 	}
 
-	TCFuture<NWeb::NHTTP::CURL> CAppManagerActor::fp_EnsureEnvironmentListen(TCSharedPointer<CEnvironment> _pEnvironment)
+	TCFuture<NWeb::NHTTP::CUrl> CAppManagerActor::fp_EnsureEnvironmentListen(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
 		bool bAppleContainer = _pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container && fp_GetContainerRuntimeExecutable(_pEnvironment) == "container";
 		bool bColima = _pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container && fp_UseOwnColimaSystem(_pEnvironment);
@@ -5590,7 +5619,7 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		TCVector<CStr> LowPortExecutables;
-		TCAsyncResult<NWeb::NHTTP::CURL> InterfaceAddress;
+		TCAsyncResult<NWeb::NHTTP::CUrl> InterfaceAddress;
 
 		// The application can be removed while the environment is prepared. Finish the launch outside the cancellation scope so any resulting
 		// guest process can be stopped.
