@@ -40,13 +40,13 @@ namespace NMib::NCloud::NSecretsManager
 	}
 
 #if DMibConfig_Tests_Enable
-	TCFuture<CEJsonSorted> CSecretsManagerDaemonActor::fp_Test_Command(CStr _Command, CEJsonSorted const _Params)
+	TCFuture<CEJsonSorted> CSecretsManagerDaemonActor::fp_Test_Command(CStr _Command, CEJsonSorted _Params)
 	{
 		// This function is used to provoke some special cases during testing
 		if (!mp_ServerController)
 			co_return DMibErrorInstance("No server controller");
 
-		co_return co_await mp_ServerController.f_CallActor(&CServerController::f_Test_Command)(fg_Move(_Command), fg_Move(fg_RemoveQualifiers(_Params)));
+		co_return co_await mp_ServerController.f_CallActor(&CServerController::f_Test_Command)(fg_Move(_Command), fg_Move(_Params));
 	}
 #endif
 }

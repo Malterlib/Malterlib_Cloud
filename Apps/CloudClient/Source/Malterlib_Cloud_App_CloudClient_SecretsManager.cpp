@@ -702,11 +702,11 @@ namespace NMib::NCloud::NCloudClient
 		co_return 0;
 	}
 
-	TCFuture<uint32> CCloudClientAppActor::fp_CommandLine_SecretsManager_EnumerateSecrets(CEJsonSorted const _Params, TCSharedPointer<CCommandLineControl> _pCommandLine)
+	TCFuture<uint32> CCloudClientAppActor::fp_CommandLine_SecretsManager_EnumerateSecrets(CEJsonSorted _Params, TCSharedPointer<CCommandLineControl> _pCommandLine)
 	{
 		return fp_CommandLine_SecretsManager_EnumerateImpl<TCSet<CSecretsManager::CSecretID>>
 			(
-				fg_Move(fg_RemoveQualifiers(_Params))
+				fg_Move(_Params)
 				, fg_Move(_pCommandLine)
 				, [](TCDistributedActor<CSecretsManager> const &_Actor, TCOptional<CStrSecure> const &_SemanticID, TCOptional<CStrSecure> const &_Name, TCSet<CStrSecure> const &_Tags)
 				-> TCFuture<TCSet<CSecretsManager::CSecretID>>
@@ -789,11 +789,11 @@ namespace NMib::NCloud::NCloudClient
 		return {};
 	}
 
-	TCFuture<uint32> CCloudClientAppActor::fp_CommandLine_SecretsManager_GetSecretBySemanticID(CEJsonSorted const _Params, TCSharedPointer<CCommandLineControl> _pCommandLine)
+	TCFuture<uint32> CCloudClientAppActor::fp_CommandLine_SecretsManager_GetSecretBySemanticID(CEJsonSorted _Params, TCSharedPointer<CCommandLineControl> _pCommandLine)
 	{
 		return fp_CommandLine_SecretsManager_EnumerateImpl<CSecretsManager::CSecret>
 			(
-				fg_Move(fg_RemoveQualifiers(_Params))
+				fg_Move(_Params)
 				, fg_Move(_pCommandLine)
 				, [](TCDistributedActor<CSecretsManager> const &_Actor, TCOptional<CStrSecure> const &_SemanticID, TCOptional<CStrSecure> const &_Name, TCSet<CStrSecure> const &_Tags)
 				-> TCFuture<CSecretsManager::CSecret>
@@ -917,11 +917,11 @@ namespace NMib::NCloud::NCloudClient
 		co_return 0;
 	}
 
-	TCFuture<uint32> CCloudClientAppActor::fp_CommandLine_SecretsManager_GetSecret(CEJsonSorted const _Params, TCSharedPointer<CCommandLineControl> _pCommandLine)
+	TCFuture<uint32> CCloudClientAppActor::fp_CommandLine_SecretsManager_GetSecret(CEJsonSorted _Params, TCSharedPointer<CCommandLineControl> _pCommandLine)
 	{
 		return fp_CommandLine_SecretsManager_GetImpl<CSecretsManager::CSecret>
 			(
-				fg_Move(fg_RemoveQualifiers(_Params))
+				fg_Move(_Params)
 				, fg_Move(_pCommandLine)
 				, [](TCDistributedActor<CSecretsManager> const &_Actor, CSecretsManager::CSecretID const &_ID) -> TCFuture<CSecretsManager::CSecret>
 				{
@@ -949,11 +949,11 @@ namespace NMib::NCloud::NCloudClient
 		;
 	}
 
-	TCFuture<uint32> CCloudClientAppActor::fp_CommandLine_SecretsManager_GetProperties(CEJsonSorted const _Params, TCSharedPointer<CCommandLineControl> _pCommandLine)
+	TCFuture<uint32> CCloudClientAppActor::fp_CommandLine_SecretsManager_GetProperties(CEJsonSorted _Params, TCSharedPointer<CCommandLineControl> _pCommandLine)
 	{
 		return fp_CommandLine_SecretsManager_GetImpl<CSecretsManager::CSecretProperties>
 			(
-				fg_Move(fg_RemoveQualifiers(_Params))
+				fg_Move(_Params)
 				, fg_Move(_pCommandLine)
 				, [](TCDistributedActor<CSecretsManager> const &_Actor, CSecretsManager::CSecretID const &_ID) -> TCFuture<CSecretsManager::CSecretProperties>
 				{

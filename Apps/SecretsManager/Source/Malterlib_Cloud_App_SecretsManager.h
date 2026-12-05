@@ -23,7 +23,7 @@ namespace NMib::NCloud::NSecretsManager
 		void fp_BuildCommandLine(CDistributedAppCommandLineSpecification &o_CommandLine) override;
 
 #if DMibConfig_Tests_Enable
-		TCFuture<CEJsonSorted> fp_Test_Command(CStr _Command, CEJsonSorted const _Params) override;
+		TCFuture<CEJsonSorted> fp_Test_Command(CStr _Command, CEJsonSorted _Params) override;
 #endif
 
 		TCActor<CServerController> mp_ServerController;
