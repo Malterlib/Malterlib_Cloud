@@ -9,7 +9,7 @@ namespace NMib::NCloud::NCloudManager
 
 	struct CUpdateNotifications : public CAllowUnsafeThis
 	{
-		CUpdateNotifications(CCloudManagerServer &_This);
+		CUpdateNotifications(DMibOwnActor CCloudManagerServer &_This);
 
 		TCFuture<void> f_Init();
 		TCFuture<void> f_Destroy();
@@ -39,7 +39,7 @@ namespace NMib::NCloud::NCloudManager
 		void fp_ScheduleDeferredNotifications();
 		TCFuture<void> fp_SendDeferredNotifications();
 
-		CCloudManagerServer &mp_This;
+		DMibOwnActor CCloudManagerServer &mp_This;
 
 		CSequencer mp_ProcessSequencer{"UpdateNotifications ProcessSequencer"};
 

@@ -9,7 +9,7 @@ namespace NMib::NCloud::NCloudManager
 
 	struct CSensorNotifications : public CAllowUnsafeThis
 	{
-		CSensorNotifications(CCloudManagerServer &_This);
+		CSensorNotifications(DMibOwnActor CCloudManagerServer &_This);
 
 		TCFuture<void> f_Init();
 		TCFuture<void> f_Destroy();
@@ -36,7 +36,7 @@ namespace NMib::NCloud::NCloudManager
 		void fp_SchedulePeriodicSensorNotificationsOutOfBand(bool _bForceAtOnce);
 		TCFuture<void> fp_UpdateSensorFromReading(CDistributedAppSensorReporter::CSensorInfoKey _SensorKey, CTime _Now);
 
-		CCloudManagerServer &mp_This;
+		DMibOwnActor CCloudManagerServer &mp_This;
 		CActorSubscription mp_SensorSubscription;
 		CActorSubscription mp_SensorStatusSubscription;
 

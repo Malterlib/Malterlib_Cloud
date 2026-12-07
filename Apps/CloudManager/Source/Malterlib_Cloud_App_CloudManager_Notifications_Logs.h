@@ -9,7 +9,7 @@ namespace NMib::NCloud::NCloudManager
 
 	struct CLogNotifications : public CAllowUnsafeThis
 	{
-		CLogNotifications(CCloudManagerServer &_This);
+		CLogNotifications(DMibOwnActor CCloudManagerServer &_This);
 
 		TCFuture<void> f_Init();
 		TCFuture<void> f_Destroy();
@@ -36,7 +36,7 @@ namespace NMib::NCloud::NCloudManager
 		void fp_ScheduleSlackNotification();
 		TCFuture<void> fp_SendSlackNotifications();
 
-		CCloudManagerServer &mp_This;
+		DMibOwnActor CCloudManagerServer &mp_This;
 
 		TCVector<CAlertConfig> mp_AlertConfigs;
 

@@ -21,7 +21,7 @@ namespace NMib::NCloud::NCloudManager
 			, EType_Alert = DMibBitTyped(31, uint32)
 		};
 
-		CNotifications(CCloudManagerServer &_This);
+		CNotifications(DMibOwnActor CCloudManagerServer &_This);
 
 		TCFuture<void> f_Init();
 		TCFuture<void> f_Destroy();
@@ -41,7 +41,7 @@ namespace NMib::NCloud::NCloudManager
 
 		TCFuture<void> fp_SendStartupMessage(CStr _Error);
 
-		CCloudManagerServer &mp_This;
+		DMibOwnActor CCloudManagerServer &mp_This;
 
 		TCMap<CStr, CSlackNotificationChannel> mp_SlackChannels;
 		TCActor<CHttpClientActor> mp_HttpClientActor;
