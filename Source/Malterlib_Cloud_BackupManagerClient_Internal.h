@@ -102,7 +102,7 @@ namespace NMib::NCloud
 
 		CInternal
 			(
-				CBackupManagerClient *_pThis
+				DMibOwnActor CBackupManagerClient *_pThis
 				, CConfig const &_Config
 				, TCActor<CDistributedActorTrustManager> const &_TrustManager
 				, TCActorFunctor
@@ -140,7 +140,7 @@ namespace NMib::NCloud
 
 		COnScopeExitShared f_MarkInstancesActive();
 
-		CBackupManagerClient *m_pThis = nullptr;
+		DMibOwnActor CBackupManagerClient *m_pThis = nullptr;
 		TCSharedPointer<NAtomic::TCAtomic<bool>> m_pDestroyed;
 		CConfig m_Config;
 		TCActor<CDistributedActorTrustManager> m_TrustManager;

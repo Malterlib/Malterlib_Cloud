@@ -88,7 +88,7 @@ namespace NMib::NCloud
 
 		CInternal
 			(
-				CHostMonitor *_pThis
+				DMibOwnActor CHostMonitor *_pThis
 				, TCActor<CDistributedAppSensorStoreLocal> const &_SensorStore
 				, TCActor<CDistributedAppLogStoreLocal> const &_LogStore
 				, TCActor<CDatabaseActor> const &_Database
@@ -133,7 +133,7 @@ namespace NMib::NCloud
 
 		TCFuture<void> f_OpenConfigLogReporter();
 
-		CHostMonitor *m_pThis;
+		DMibOwnActor CHostMonitor *m_pThis;
 
 		TCActor<CDistributedAppSensorStoreLocal> m_SensorStore;
 		TCActor<CDistributedAppLogStoreLocal> m_LogStore;

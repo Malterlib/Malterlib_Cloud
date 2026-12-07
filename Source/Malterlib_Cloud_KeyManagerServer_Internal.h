@@ -41,7 +41,7 @@ namespace NMib::NCloud
 			NConcurrency::TCDistributedActorInterface<CKeyManagerServerSync> m_ServerSync;
 		};
 
-		CInternal(CKeyManagerServer *_pThis, CKeyManagerServerConfig &&_Config);
+		CInternal(DMibOwnActor CKeyManagerServer *_pThis, CKeyManagerServerConfig &&_Config);
 
 		NConcurrency::TCFuture<void> f_ReadDatabase();
 		NConcurrency::TCFuture<void> f_SetupPermissions();
@@ -57,7 +57,7 @@ namespace NMib::NCloud
 		NConcurrency::TCFuture<NStorage::TCOptional<NConcurrency::CActorSubscription>> f_UseAvailableKey(CSymmetricKey _Key);
 		NConcurrency::TCFuture<NStorage::TCOptional<CSymmetricKey>> f_TryUseAvailableKey(NStr::CStr _Identifier, uint32 _KeySize, NConcurrency::CDistributedAppAuditor _AppAuditor);
 
-		CKeyManagerServer *m_pThis;
+		DMibOwnActor CKeyManagerServer *m_pThis;
 		NStr::CStr m_ThisHostID;
 		CKeyManagerServerConfig m_Config;
 		NConcurrency::TCActor<NConcurrency::CActorDistributionManager> m_DistributionManager;
