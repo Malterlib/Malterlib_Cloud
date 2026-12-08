@@ -21,6 +21,7 @@ namespace NMib::NCloud::NAppManager
 			EAppChange_Update
 			, EAppChange_Remove
 			, EAppChange_AddKnownHosts
+			, EAppChange_RemoveKnownHosts
 		};
 
 		using EUpdateStage = CAppManagerInterface::EUpdateStage;
@@ -82,12 +83,23 @@ namespace NMib::NCloud::NAppManager
 			TCSet<CStr> m_KnownHosts;
 		};
 
+		struct CAppChange_RemoveKnownHosts
+		{
+			template <typename tf_CStream>
+			void f_Stream(tf_CStream &_Stream);
+
+			CStr m_Group;
+			CStr m_VersionManagerApplication;
+			TCSet<CStr> m_KnownHosts;
+		};
+
 		using CAppChange = TCStreamableVariant
 			<
 				EAppChange
 				, NStorage::TCMember<CAppChange_Update, EAppChange_Update>
 				, NStorage::TCMember<CAppChange_Remove, EAppChange_Remove>
 				, NStorage::TCMember<CAppChange_AddKnownHosts, EAppChange_AddKnownHosts>
+				, NStorage::TCMember<CAppChange_RemoveKnownHosts, EAppChange_RemoveKnownHosts>
 			>
 		;
 
@@ -95,6 +107,7 @@ namespace NMib::NCloud::NAppManager
 		~CAppManagerCoordinationInterface();
 
 		virtual TCFuture<void> f_RemoveKnownHost(CStr _Group, CStr _Application, CStr _HostID) = 0;
+		virtual TCFuture<bool> f_HasKnownHost(CStr _Group, CStr _Application, CStr _HostID) = 0;
 		virtual auto f_SubscribeToAppChanges(TCActorFunctorWithID<TCFuture<void> (TCVector<CAppChange> _Changes, bool _bInitial)> _fOnChange) -> TCFuture<TCActorSubscriptionWithID<>> = 0;
 
 		static constexpr ch8 const *mc_pDefaultNamespace = "com.malterlib/Cloud/AppManagerCoordination";

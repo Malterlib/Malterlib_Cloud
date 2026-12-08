@@ -29,6 +29,7 @@ namespace NMib::NCloud::NAppManager
 		Permissions["AppManager/Command/ApplicationRestart"];
 		Permissions["AppManager/Command/ApplicationSubscribeUpdates"];
 		Permissions["AppManager/Command/ApplicationSubscribeChanges"];
+		Permissions["AppManager/Command/KnownHostRemove"];
 
 		Permissions["AppManager/Command/EnvironmentEnum"];
 		Permissions["AppManager/Command/EnvironmentAdd"];
