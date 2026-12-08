@@ -35,6 +35,7 @@ namespace NMib::NCloud::NAppManager
 		static void fs_ApplyEnvironmentHostName(NStr::CStr const &_HostName);
 
 		static constexpr double mc_DefaultAutoUpdateDelay = 15.0;
+		static constexpr double mc_DefaultUpdateNotificationTimeout = 60.0;
 
 	private:
 		using EUpdateStage = CAppManagerInterface::EUpdateStage;
@@ -664,7 +665,8 @@ namespace NMib::NCloud::NAppManager
 			TCActorFunctor<NConcurrency::TCFuture<void> (CAppManagerInterface::CUpdateNotification _Notification)> m_fOnUpdate;
 			CCallingHostInfo m_CallingHostInfo;
 			CSequencer m_Sequencer{"AppManagerActor UpdateNotificationSubscription {}"_f << TCMap<CStr, CUpdateNotificationSubscription>::fs_GetKey(*this)};
-			bool m_bInitialFinished = false;
+			uint64 m_FirstQueuedUniqueSequence = TCLimitsInt<uint64>::mc_Max; /// The first notification queued for the subscriber, where its missed notifications end
+			TCOptional<TCPromise<void>> m_Unsubscribed;                       /// Ends the wait for the running permission check or callback when the subscriber unsubscribes
 			bool m_bWaitForResult = true;
 		};
 
@@ -807,6 +809,7 @@ namespace NMib::NCloud::NAppManager
 			bool m_bUnencrypted = false;
 			bool m_bCancel = false;
 			bool m_bCancelOnAppManagerStop = false;
+			bool m_bReplacingFiles = false;                            /// Began replacing the application files, so shutdown doesn't cancel the update.
 			bool m_bSetLastTried = false;
 			bool m_bPendingSelfUpdate = false;                         /// Reports a self-update that a previous AppManager process installed.
 			bool m_bSuperseded = false;                                /// Another update recorded its attempt while startup finishes this self-update.
@@ -1375,6 +1378,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_OnUpdateEvent(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, EUpdateStage _Stage, NStr::CStr _Message);
 
 		TCFuture<void> fp_SendUpdateNotifications(CAppManagerInterface::CUpdateNotification _Notification);
+		void fp_ReleaseUpdateNotificationWaits();
 		TCFuture<void> fp_SendMissedUpdateNotifications(CStr _SubscriptionID, uint64 _LastSeenNotification);
 		TCFuture<void> fp_SendUpdateNotification(CStr _SubscriptionID, CAppManagerInterface::CUpdateNotification _Notification, bool _bSequence);
 
@@ -1552,6 +1556,10 @@ namespace NMib::NCloud::NAppManager
 		bool mp_bVMWindow = false; /// Host the VM in a window at startup if a graphical session is available.
 
 		fp64 mp_AutoUpdateDelay = mc_DefaultAutoUpdateDelay;
+		fp64 mp_UpdateNotificationTimeout = mc_DefaultUpdateNotificationTimeout; /// How long an update waits for a subscriber that waits for its notifications to handle one
+		TCMap<uint64, TCPromise<void>> mp_UpdateNotificationWaitReleases;        /// Ends the waits of updates for their notifications when shutdown starts.
+		uint64 mp_iUpdateNotificationWaitRelease = 0;
+		bool mp_bUpdateNotificationWaitsReleased = false;                        /// Shutdown started, so updates no longer wait for their notifications.
 
 		TCActor<CDatabaseActor> mp_DatabaseActor;
 
@@ -1597,6 +1605,7 @@ namespace NMib::NCloud::NAppManager
 		CTrustedPermissionSubscription mp_Permissions;
 
 		TCMap<CStr, CUpdateNotificationSubscription> mp_UpdateNotificationSubscriptions;
+		CSequencer mp_UpdateNotificationSequencer{"AppManagerActor UpdateNotificationSequencer"}; /// Queues update notifications for the subscribers in the order they are stored.
 		TCTrustedActorSubscription<CAppManagerCoordinationInterface> mp_RemoteAppManagers;
 
 		TCMap<CStr, CChangeNotificationSubscription> mp_ChangeNotificationSubscriptions;

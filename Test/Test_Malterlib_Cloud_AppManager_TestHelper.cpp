@@ -776,6 +776,8 @@ namespace NMib::NCloud
 				if (State.m_Options & EOption_DisableEncryptionStatusSensors)
 					ExtraParams.f_Insert("--encryption-status-sensors=false");
 
+				ExtraParams.f_Insert(State.m_ExtraAppManagerParams);
+
 				State.m_LaunchHelper(&CDistributedApp_LaunchHelper::f_LaunchInProcess, AppManagerName, AppManagerDirectory, &fg_ConstructApp_AppManager, fg_Move(ExtraParams))
 					> AppManagerLaunchesResults[iAppManager]
 				;

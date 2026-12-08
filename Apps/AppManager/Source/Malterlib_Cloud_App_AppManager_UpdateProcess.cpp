@@ -206,8 +206,11 @@ namespace NMib::NCloud::NAppManager
 		Application.m_LastMigratedVersionInfo = Application.m_LastInstalledVersionInfo;
 		co_await (fp_UpdateApplicationJson(_pState->m_pApplication) % "Failed to save application state");
 
+		// Once shutdown started, the update ends here with its files replaced and its state saved, so the application launches at the next start.
+		// Shutdown clears mp_pCanDestroy only after it paused reporting, so the update checks the stopping flag as well. The distributed app sets
+		// its flag before it prepares the distribution manager for shutdown, which can suspend before fp_StopApp sets mp_bStoppingApp.
 		auto pCanDestroy = mp_pCanDestroy;
-		if (!pCanDestroy)
+		if (!pCanDestroy || mp_State.m_bStoppingApp)
 			co_return DErrorInstance("Application stopped");
 
 		bool bQuitManager = co_await (fp_UpdateApplication_StartNewApp(_pState) % "Failed to start new app. Will retry periodically");
@@ -1017,9 +1020,15 @@ namespace NMib::NCloud::NAppManager
 				Apply.m_VersionExtraInfo = State.m_pVersionInfo->m_ExtraInfo.f_ToString(nullptr);
 			}
 
+			// Shutdown marks the running updates cancelled only after the distributed app began stopping, so the replacement checks the flag of
+			// the distributed app before it makes the update ignore that cancellation
+			if (mp_State.m_bStoppingApp)
+				co_return DMibErrorInstance("AppManager stopped");
+
 			// Apply removes old files before moving new files in. A stop in that interval, like a shutdown that ends the environment, leaves
 			// incomplete files, as a crash does during a replacement on the host. Launch stays blocked from the stop of the old application until
 			// an update saves its state, and the next update replaces the files again.
+			State.m_bReplacingFiles = true;
 			++pEnvironment->m_nFileApplies;
 			auto EndFileApply = g_OnScopeExit / [pEnvironment]
 				{
@@ -1039,6 +1048,11 @@ namespace NMib::NCloud::NAppManager
 
 			co_return {};
 		}
+
+		if (mp_State.m_bStoppingApp)
+			co_return DMibErrorInstance("AppManager stopped");
+
+		State.m_bReplacingFiles = true;
 
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
@@ -1121,7 +1135,7 @@ namespace NMib::NCloud::NAppManager
 
 			State.m_fOnInfo("Saving application state");
 
-			// On cancellation, skip awaiting notification subscribers because shutdown is waiting for the update.
+			// A cancelled update doesn't wait for the notification subscribers.
 			if (auto pException = State.f_CheckAbort())
 				EventResult.f_SetException(fg_Move(pException));
 			else
@@ -1153,8 +1167,9 @@ namespace NMib::NCloud::NAppManager
 		if (bSettingsChange)
 			fp_SendAppChange_AddedOrChanged(*State.m_pApplication);
 
-		// A failed save-stage notification or cancellation already set at this check keeps launch blocked across AppManager restarts, as when an
-		// update stops before replacing its files. Later cancellation can still skip the post-update script.
+		// A failed save-stage notification or an administrator's cancellation already set at this check keeps launch blocked across AppManager
+		// restarts, as when an update stops before replacing its files. Later cancellation can still skip the post-update script. Shutdown doesn't
+		// cancel an update that began replacing its files.
 		if (EventResult && !State.f_CheckAbort())
 			State.m_pApplication->m_bPreventLaunch_Update = false;
 
@@ -1207,6 +1222,11 @@ namespace NMib::NCloud::NAppManager
 
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
+
+		// Shutdown can start while the notification is sent, and it doesn't cancel an update that replaced its files. The update ends here as when
+		// shutdown started before the notification, so the application launches at the next start.
+		if (mp_State.m_bStoppingApp)
+			co_return DErrorInstance("Application stopped");
 
 		CStr Message;
 		CAppManagerInterface::EStatusSeverity Severity;

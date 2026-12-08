@@ -77,7 +77,9 @@ namespace NMib::NCloud::NAppManager
 		if (m_bCancel)
 			return DMibErrorInstance("Update was cancelled").f_ExceptionPointer();
 
-		if (m_bCancelOnAppManagerStop)
+		// Shutdown doesn't stop an update that began replacing the application files: it saves its state and runs its post-update script, so the
+		// application launches with the new files at the next start.
+		if (m_bCancelOnAppManagerStop && !m_bReplacingFiles)
 			return DMibErrorInstance("AppManager stopped").f_ExceptionPointer();
 
 		return nullptr;
@@ -1086,6 +1088,15 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		mp_AutoUpdateDelay = _Params["AutoUpdateDelay"].f_Float();
+		mp_UpdateNotificationTimeout = _Params["UpdateNotificationTimeout"].f_Float();
+
+		// The timeout runs on timers, which need at least a millisecond
+		if (mp_UpdateNotificationTimeout.f_IsInvalid() || mp_UpdateNotificationTimeout < 0.001)
+		{
+			CExceptionPointer pException = DMibErrorInstance("--update-notification-timeout must be at least 0.001 seconds");
+			fp_InitialStartupFailed(pException);
+			co_return pException;
+		}
 
 		mp_KnownPlatforms[DMalterlibCloudPlatform];
 
@@ -1164,6 +1175,20 @@ namespace NMib::NCloud::NAppManager
 		NTime::CStopwatch ShutdownStopwatch(true);
 
 		mp_bStoppingApp = true;
+
+		// Running updates end before the subscriptions do, so they don't wait for subscribers to handle their notifications. They are cancelled
+		// first, so that an update the release lets go on stops at its next check instead of starting to replace files. An update that already
+		// began replacing them ignores the cancellation: it saves its state and runs its post-update script, and one that launches its new build
+		// holds mp_pCanDestroy, which shutdown waits for below, so it finishes its launch and post-launch stage. A cancelled update that hasn't
+		// begun replacing files fails at its stage, as master's cancellation at shutdown does: automatic updates don't retry that build, and an
+		// application that the update stopped stays blocked from launching until an update or a start command.
+		for (auto &pUpdateWeak : mp_RunningUpdates)
+		{
+			if (auto pUpdate = pUpdateWeak.f_Lock())
+				pUpdate->m_bCancelOnAppManagerStop = true;
+		}
+
+		fp_ReleaseUpdateNotificationWaits();
 
 		// Package installs and image pulls end with their process trees, and later ones are refused.
 		for (auto &LaunchActor : mp_LaunchesEndedAtShutdown)
@@ -1264,7 +1289,8 @@ namespace NMib::NCloud::NAppManager
 				if (Subscription.m_fOnUpdate)
 					fg_Move(Subscription.m_fOnUpdate).f_Destroy() > Destroys;
 
-				fg_Move(Subscription.m_Sequencer).f_Destroy() > Destroys;
+				// A callback that is still running holds the turn of the sequencer until it returns, which shutdown doesn't wait for.
+				fg_Move(Subscription.m_Sequencer).f_Destroy() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to destroy update notification sequencer");
 			}
 			mp_UpdateNotificationSubscriptions.f_Clear();
 
@@ -1346,6 +1372,9 @@ namespace NMib::NCloud::NAppManager
 			co_await fg_Exchange(mp_PatchingOSDependenciesSequence, nullptr)->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to end the patching turn of the package manager");
 
 		co_await fg_Move(mp_OSDependenciesSequencer).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy OS dependencies sequencer");
+		// A notification whose storing waits for the database holds the turn of the sequencer until the store ends, which shutdown doesn't wait
+		// for.
+		fg_Move(mp_UpdateNotificationSequencer).f_Destroy() > LogError.f_Warning("Failed to destroy update notification sequencer");
 		co_await fg_Move(mp_EncryptionSensorReporterSequencer).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy encryption sensor reporter sequencer");
 		co_await fg_Move(mp_EncryptionSensorReporter.m_fReportReadings).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy encryption sensor reporter");
 

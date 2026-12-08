@@ -182,6 +182,12 @@ namespace NMib::NCloud::NAppManager
 		auto InProgressScope = co_await (fp_SetInProgressWithWait(pApplication, "UpdateApplication") % Auditor);
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
+		// A refused update doesn't select or save a wanted version. The check below covers a shutdown that starts while the selection is saved.
+		// The distributed app sets its flag before it prepares the distribution manager for shutdown, which can suspend before fp_StopApp sets
+		// mp_bStoppingApp.
+		if (mp_State.m_bStoppingApp)
+			co_return Auditor.f_Exception("The AppManager is shutting down");
+
 		bool bDownloadVersion = true;
 		bool bUpdateSettings = false;
 		bool bDryRun = false;
@@ -313,6 +319,11 @@ namespace NMib::NCloud::NAppManager
 		pState->m_StartUpdateTime = NTime::CTime::fs_NowUTC();
 		if (!bDownloadVersion)
 			pState->m_SourcePath = _FromFileName;
+
+		// Shutdown cancels the updates that run when it starts and doesn't wait for the notifications of later ones, so an update that is admitted
+		// after it started could replace files that no one cancels.
+		if (mp_State.m_bStoppingApp)
+			co_return Auditor.f_Exception("The AppManager is shutting down");
 
 		mp_RunningUpdates[pState];
 
