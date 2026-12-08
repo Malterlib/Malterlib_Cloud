@@ -38,20 +38,7 @@ namespace NMib::NCloud::NAppManager
 		Auditor.f_Info(fg_Format("Subscribe to update notifications '{}'", SubscriptionID));
 
 		if (_Params.m_LastSeenUniqueSequence != TCLimitsInt<uint64>::mc_Max)
-		{
-			pThis->fp_SendMissedUpdateNotifications(SubscriptionID, _Params.m_LastSeenUniqueSequence) > [pThis, SubscriptionID](TCAsyncResult<void> &&_Result)
-				{
-					if (!_Result)
-						_Result > fg_LogError("UpdateNotifications", "Send missed update notification failed");
-
-					auto pSubscription = pThis->mp_UpdateNotificationSubscriptions.f_FindEqual(SubscriptionID);
-					if (pSubscription)
-						pSubscription->m_bInitialFinished = true;
-				}
-			;
-		}
-		else
-			Subscription.m_bInitialFinished = true;
+			pThis->fp_SendMissedUpdateNotifications(SubscriptionID, _Params.m_LastSeenUniqueSequence) > fg_LogError("UpdateNotifications", "Send missed update notification failed");
 
 		co_return
 			(
@@ -63,13 +50,19 @@ namespace NMib::NCloud::NAppManager
 					if (!pUpdateNotificationSubscriptions)
 						co_return {};
 
-					TCFutureVector<void> Destroys;
-					fg_Move(pUpdateNotificationSubscriptions->m_fOnUpdate).f_Destroy() > Destroys;
-					fg_Move(pUpdateNotificationSubscriptions->m_Sequencer).f_Destroy() > Destroys;
+					// A callback that is still running holds the turn of the sequencer until it returns, and it can be waiting for this
+					// unsubscription, so the destruction of the sequencer isn't waited for. Neither is the destruction of the callback, which waits
+					// for the cleanup of the callback, and that cleanup can wait for a callback in flight that waits for this unsubscription.
+					fg_Move(pUpdateNotificationSubscriptions->m_Sequencer).f_Destroy() > fg_LogError("UpdateNotifications", "Failed to destroy subscription sequencer");
+					fg_Move(pUpdateNotificationSubscriptions->m_fOnUpdate).f_Destroy() > fg_LogError("UpdateNotifications", "Failed to destroy subscription");
+					auto Unsubscribed = fg_Move(pUpdateNotificationSubscriptions->m_Unsubscribed);
 
 					pThis->mp_UpdateNotificationSubscriptions.f_Remove(SubscriptionID);
 
-					co_await fg_AllDone(Destroys).f_Wrap() > fg_LogError("UpdateNotifications", "Failed to destroy subscription");
+					// The delivery that waits for a running permission check or callback ends once it finds the subscription removed, which releases
+					// the turn, the missed notifications and the update that waits for it, while the check or callback finishes on its own.
+					if (Unsubscribed)
+						Unsubscribed->f_SetResult();
 
 					co_return {};
 				}
@@ -79,25 +72,40 @@ namespace NMib::NCloud::NAppManager
 
 	TCFuture<void> CAppManagerActor::fp_SendMissedUpdateNotifications(CStr _SubscriptionID, uint64 _LastSeenNotification)
 	{
+		// A subscriber that unsubscribed no longer needs its missed notifications.
 		CUpdateNotificationSubscription *pSubscription = nullptr;
 		auto OnResume = co_await fg_OnResume
 			(
-				[&]() -> CExceptionPointer
+				[&]() -> TCAsyncResult<void>
 				{
+					TCAsyncResult<void> Result;
 					pSubscription = mp_UpdateNotificationSubscriptions.f_FindEqual(_SubscriptionID);
 					if (!pSubscription)
-						return DMibErrorInstance("Subscription removed");
-					return {};
+						Result.f_SetResult();
+					return Result;
 				}
 			)
 		;
 
-		auto SequenceSubscription = co_await pSubscription->m_Sequencer.f_Sequence();
+		// The turn of a subscriber that unsubscribes fails with the destroyed sequencer, so the result is checked after the subscription is.
+		auto SequenceSubscriptionResult = co_await pSubscription->m_Sequencer.f_Sequence().f_Wrap();
+		if (!SequenceSubscriptionResult)
+			co_return SequenceSubscriptionResult.f_GetException();
+		auto SequenceSubscription = fg_Move(*SequenceSubscriptionResult);
 
+		// The notifications from the first one queued for the subscriber on are sent to it in their own turns. A notification is stored before
+		// it is queued, so the read snapshot is taken while none is being stored, and the ones queued for the subscriber are told by their
+		// sequence numbers, since a history clear can remove some of them. The snapshot doesn't change, so it is read after the turn ends and
+		// doesn't hold up the notifications that are stored meanwhile.
+		TCVector<CAppManagerInterface::CUpdateNotification> NotificationsToSend;
 		{
+			CActorSubscription StoreSequenceSubscription = co_await mp_UpdateNotificationSequencer.f_Sequence();
+
 			auto ReadTransaction = co_await mp_DatabaseActor(&CDatabaseActor::f_OpenTransactionRead);
 
-			auto NotificationsToSend = co_await fg_Move(ReadTransaction).f_BlockingDispatch
+			StoreSequenceSubscription.f_Clear();
+
+			NotificationsToSend = co_await fg_Move(ReadTransaction).f_BlockingDispatch
 				(
 					[_LastSeenNotification](CDatabaseActor::CTransactionRead &&_ReadTransaction)
 					{
@@ -119,9 +127,14 @@ namespace NMib::NCloud::NAppManager
 					, "Error reading notification data from database"
 				)
 			;
+		}
 
-			for (auto &Notification : NotificationsToSend)
-				co_await fp_SendUpdateNotification(_SubscriptionID, Notification, false);
+		for (auto &Notification : NotificationsToSend)
+		{
+			if (Notification.m_UniqueSequence >= pSubscription->m_FirstQueuedUniqueSequence)
+				break;
+
+			co_await fp_SendUpdateNotification(_SubscriptionID, Notification, false);
 		}
 
 		co_return {};
@@ -129,74 +142,136 @@ namespace NMib::NCloud::NAppManager
 
 	TCFuture<void> CAppManagerActor::fp_SendUpdateNotification(CStr _SubscriptionID, CAppManagerInterface::CUpdateNotification _Notification, bool _bSequence)
 	{
-		TCFuture<void> OnUpdateFuture;
+		// The permission checks and callbacks of a subscriber can finish in another order than they started, and the notifications of a
+		// subscriber that doesn't wait for them are sent before the earlier ones were handled, so each subscriber handles one notification at a
+		// time, in the order they were queued for it. The turn is held until the callback returns, also after the update that sent the
+		// notification stopped waiting for it, so that a slow callback can't finish after a later one. A subscriber that unsubscribed, also from
+		// the callback, no longer needs the notification, so it doesn't count as failing to handle it.
+		CUpdateNotificationSubscription *pSubscription = nullptr;
+
+		auto OnResume = co_await fg_OnResume
+			(
+				[&]() -> TCAsyncResult<void>
+				{
+					TCAsyncResult<void> Result;
+					pSubscription = mp_UpdateNotificationSubscriptions.f_FindEqual(_SubscriptionID);
+					if (!pSubscription)
+						Result.f_SetResult();
+					return Result;
+				}
+			)
+		;
+
+		// Unsubscribing destroys the sequencer and the callback, which fails the turns and calls still waiting, so each result is checked after the
+		// subscription is.
+		CActorSubscription SequenceSubscription;
+		if (_bSequence)
 		{
-			CUpdateNotificationSubscription *pSubscription = nullptr;
-
-			auto OnResume = co_await fg_OnResume
-				(
-					[&]() -> CExceptionPointer
-					{
-						pSubscription = mp_UpdateNotificationSubscriptions.f_FindEqual(_SubscriptionID);
-						if (!pSubscription)
-							return DMibErrorInstance("Subscription removed");
-						return {};
-					}
-				)
-			;
-
-			CActorSubscription SequenceSubscription;
-			if (_bSequence && !pSubscription->m_bInitialFinished)
-				SequenceSubscription = co_await pSubscription->m_Sequencer.f_Sequence();
-
-			CStr AppPermission = fg_Format("AppManager/App/{}", _Notification.m_Application);
-
-			bool bHasPermission = co_await mp_Permissions.f_HasPermission("AppManager Update Event", {"AppManager/AppAll", AppPermission}, pSubscription->m_CallingHostInfo).f_Timeout
-				(
-					60.0
-					, "Timed out waiting for permission in OnUpdate callback to {}"_f << pSubscription->m_CallingHostInfo.f_GetRealHostID()
-				)
-			;
-
-			if (!bHasPermission)
-				co_return {};
-
-			OnUpdateFuture = pSubscription->m_fOnUpdate(fg_Move(_Notification)).f_Timeout
-				(
-					60.0
-					, "Timed out waiting for OnUpdate callback to {}"_f << pSubscription->m_CallingHostInfo.f_GetRealHostID()
-				)
-			;
+			auto SequenceSubscriptionResult = co_await pSubscription->m_Sequencer.f_Sequence().f_Wrap();
+			if (!SequenceSubscriptionResult)
+				co_return SequenceSubscriptionResult.f_GetException();
+			SequenceSubscription = fg_Move(*SequenceSubscriptionResult);
 		}
 
-		co_await fg_Move(OnUpdateFuture);
+		CStr AppPermission = fg_Format("AppManager/App/{}", _Notification.m_Application);
+
+		// A subscriber has one permission check or callback running at a time, since the replay of its missed notifications holds its turn too.
+		// Unsubscribing ends the wait for either of them, also for a permission check that waits for an authentication.
+		TCPromiseFuturePair<void> CheckUnsubscribed;
+		pSubscription->m_Unsubscribed = fg_Move(CheckUnsubscribed.m_Promise);
+
+		auto HasPermissionFuture = mp_Permissions.f_HasPermission("AppManager Update Event", {"AppManager/AppAll", AppPermission}, pSubscription->m_CallingHostInfo).f_Timeout
+			(
+				60.0
+				, "Timed out waiting for permission in OnUpdate callback to {}"_f << pSubscription->m_CallingHostInfo.f_GetRealHostID()
+			)
+		;
+		auto HasPermissionResult = co_await fg_AnyDone(fg_Move(HasPermissionFuture), fg_Move(CheckUnsubscribed.m_Future)).f_Wrap();
+		pSubscription->m_Unsubscribed.f_Clear();
+		if (!HasPermissionResult)
+			co_return HasPermissionResult.f_GetException();
+
+		auto &HasPermission = fg_Get<0>(*HasPermissionResult);
+		if (HasPermission && *HasPermission)
+		{
+			TCPromiseFuturePair<void> CallbackUnsubscribed;
+			pSubscription->m_Unsubscribed = fg_Move(CallbackUnsubscribed.m_Promise);
+
+			auto CallbackResult = co_await fg_AnyDone(pSubscription->m_fOnUpdate(fg_Move(_Notification)), fg_Move(CallbackUnsubscribed.m_Future)).f_Wrap();
+			pSubscription->m_Unsubscribed.f_Clear();
+			if (!CallbackResult)
+				co_return CallbackResult.f_GetException();
+		}
 
 		co_return {};
 	}
 
 	TCFuture<void> CAppManagerActor::fp_SendUpdateNotifications(CAppManagerInterface::CUpdateNotification _Notification)
 	{
-		_Notification.m_UniqueSequence = co_await fp_StoreUpdateNotification(_Notification);
-
 		TCFutureVector<void> OnUpdateResultsVector;
 
-		CStr AppPermission = fg_Format("AppManager/App/{}", _Notification.m_Application);
-
-		for (auto &Subscription : mp_UpdateNotificationSubscriptions)
 		{
-			auto Future = fp_SendUpdateNotification(mp_UpdateNotificationSubscriptions.fs_GetKey(Subscription), _Notification, true);
-			if (Subscription.m_bWaitForResult)
-				fg_Move(Future) > OnUpdateResultsVector;
-			else
-				fg_Move(Future) > fg_LogWarning("UpdateNotifications", "Send non-waiting update notification failed");
+			// Storing a notification that cleans up the database first can finish after a later notification was stored. A subscriber that
+			// resumes after the last notification it got, as CloudManager does, would then miss the earlier one, so the notifications are queued
+			// for the subscribers in the order of their sequence numbers. fp_SendUpdateNotification queues a notification before it suspends.
+			auto StoreSequenceSubscription = co_await mp_UpdateNotificationSequencer.f_Sequence();
+
+			_Notification.m_UniqueSequence = co_await fp_StoreUpdateNotification(_Notification);
+
+			for (auto &Subscription : mp_UpdateNotificationSubscriptions)
+			{
+				if (Subscription.m_FirstQueuedUniqueSequence == TCLimitsInt<uint64>::mc_Max)
+					Subscription.m_FirstQueuedUniqueSequence = _Notification.m_UniqueSequence;
+
+				auto Future = fp_SendUpdateNotification(mp_UpdateNotificationSubscriptions.fs_GetKey(Subscription), _Notification, true);
+
+				// The callbacks of the subscriber can be slow to return, so the update waits at most mp_UpdateNotificationTimeout for its notification to be handled.
+				// The notification is still sent in its turn after that. Updates don't wait once shutdown started, which waits for them to end. The
+				// permission check runs in the turn too, so a callback of a subscriber that is still running also holds up the updates of applications
+				// that the subscriber has no access to, at most for that time: subscribers that wait for their notifications return from them promptly.
+				// A subscriber whose callback never returns while its connection stays open keeps a queued delivery per notification, which is one per
+				// update stage: subscribers are trusted AppManager peers and tools that return from their callbacks, and a lost connection ends the
+				// subscription with its queue.
+				if (Subscription.m_bWaitForResult && !mp_bUpdateNotificationWaitsReleased)
+				{
+					fg_Move(Future).f_Timeout(mp_UpdateNotificationTimeout, "Timed out waiting for OnUpdate callback to {}"_f << Subscription.m_CallingHostInfo.f_GetRealHostID())
+						> OnUpdateResultsVector
+					;
+				}
+				else
+					fg_Move(Future) > fg_LogWarning("UpdateNotifications", "Send non-waiting update notification failed");
+			}
 		}
 
-		auto Result = co_await fg_AllDone(OnUpdateResultsVector).f_Wrap();
+		if (OnUpdateResultsVector.f_IsEmpty())
+			co_return {};
+
+		// Shutdown ends the wait, while the notifications are still sent in their turns.
+		TCPromiseFuturePair<void> Released;
+		uint64 iRelease = ++mp_iUpdateNotificationWaitRelease;
+		mp_UpdateNotificationWaitReleases[iRelease] = fg_Move(Released.m_Promise);
+
+		auto Result = co_await fg_AnyDone(fg_AllDone(OnUpdateResultsVector), fg_Move(Released.m_Future)).f_Wrap();
+
+		if (auto *pRelease = mp_UpdateNotificationWaitReleases.f_FindEqual(iRelease))
+		{
+			pRelease->f_SetResult();
+			mp_UpdateNotificationWaitReleases.f_Remove(iRelease);
+		}
 
 		if (!Result)
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to send update notification: {}", Result.f_GetExceptionStr());
 
 		co_return {};
+	}
+
+	void CAppManagerActor::fp_ReleaseUpdateNotificationWaits()
+	{
+		mp_bUpdateNotificationWaitsReleased = true;
+
+		auto Releases = fg_Move(mp_UpdateNotificationWaitReleases);
+		for (auto &Release : Releases)
+			Release.f_SetResult();
 	}
 
 	TCFuture<void> CAppManagerActor::fp_OnUpdateEvent(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, EUpdateStage _Stage, NStr::CStr _Message)

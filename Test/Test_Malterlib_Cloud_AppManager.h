@@ -128,6 +128,8 @@ namespace NMib::NCloud
 			TCActor<CFileChangeNotificationActor> m_FileChangeNotificationActor;
 			TCVector<CActorSubscription> m_FileChangeSubscriptions;
 
+			TCVector<CStr> m_ExtraAppManagerParams; /// Added to the parameters of each AppManager the helper launches
+
 			umint m_nAppManagers = 0;
 			fp64 m_Timeout = 60.0;
 			EOption m_Options = EOption_None;
