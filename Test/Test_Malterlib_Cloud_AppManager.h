@@ -151,6 +151,8 @@ namespace NMib::NCloud
 		TCFuture<void> f_Setup(umint _nAppManagers);
 		TCFuture<void> f_StopCloudManager();
 		TCFuture<void> f_StartCloudManager();
+		TCFuture<void> f_StopAppManager(CStr _HostID);
+		TCFuture<void> f_StartAppManager(CStr _HostID);
 		TCFuture<void> f_SignalFileChanges(TCSharedPointer<CTestStateChanges> _pChanges, CStr _FileName);
 		TCFuture<void> f_Destroy();
 		CStr f_RootDirectory();
@@ -162,6 +164,9 @@ namespace NMib::NCloud
 		static auto constexpr mc_WaitForSubscriptions = EDistributedActorTrustManagerOrderingFlag_WaitForSubscriptions;
 
 		TCSharedPointer<CState> m_pState;
+
+	private:
+		TCVector<CStr> fp_AppManagerParams() const;
 	};
 }
 

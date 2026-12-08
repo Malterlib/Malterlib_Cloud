@@ -47,6 +47,14 @@ namespace NMib::NCloud::NAppManager
 	{
 	}
 
+	// An application without a version manager application, such as one installed only from local packages, isn't in an update group with
+	// the applications of other hosts, so its hosts don't hold each other's coordinated updates. An earlier AppManager also saved the own host
+	// under an empty group and version manager application by mistake.
+	bool CAppManagerActor::CRemoteApplicationKey::f_TracksKnownHosts() const
+	{
+		return !m_VersionManagerApplication.f_IsEmpty();
+	}
+
 	CAppManagerActor::CRemoteApplicationWithTypeKey::CRemoteApplicationWithTypeKey(CAppManagerCoordinationInterface::CAppInfo const &_AppInfo, bool _bBypassCoordination)
 		: CRemoteApplicationKey(_AppInfo)
 		, m_UpdateType(_bBypassCoordination ? EDistributedAppUpdateType_Independent : _AppInfo.m_UpdateType)
@@ -407,10 +415,7 @@ namespace NMib::NCloud::NAppManager
 
 	void CAppManagerActor::fp_OnApplicationAdded(TCSharedPointer<CApplication> const &_pApplication)
 	{
-		CRemoteApplicationKey RemoteKey{_pApplication->m_Settings};
-
-		if (mp_KnownRemoteApplications[RemoteKey](mp_State.m_HostID).f_WasCreated())
-			fp_NewRemoteKnownApplication(RemoteKey, mp_State.m_HostID);
+		fp_AddKnownHost(CRemoteApplicationKey{_pApplication->m_Settings}, mp_State.m_HostID);
 
 		fp_SendAppToRemoteAppManagers(_pApplication);
 		fp_SendAppChange_AddedOrChanged(*_pApplication);
@@ -766,16 +771,41 @@ namespace NMib::NCloud::NAppManager
 				if (auto pValue = ApplicationJson.f_GetMember("LaunchEnvironment", EJsonType_String))
 					Settings.m_LaunchEnvironment = pValue->f_String();
 
-				mp_KnownRemoteApplications[CRemoteApplicationKey{Settings}][mp_State.m_HostID];
+				CRemoteApplicationKey RemoteKey{Settings};
+				if (RemoteKey.f_TracksKnownHosts())
+				{
+					mp_KnownRemoteApplications[RemoteKey][mp_State.m_HostID];
+
+					// The state of an earlier AppManager can lack the own host under the group of the application, and the host stays a known host
+					// of the group after the application leaves it only when the state has it.
+					auto &KnownHostsState = mp_State.m_StateDatabase.m_Data["KnownRemoteApplications"][RemoteKey.m_Group][RemoteKey.m_VersionManagerApplication];
+					if (!KnownHostsState.f_GetMember(mp_State.m_HostID))
+					{
+						KnownHostsState[mp_State.m_HostID] = true;
+						bChangedDatabase = true;
+					}
+				}
 			}
 		}
 
-		if (auto *pKnownRemoteHosts = mp_State.m_StateDatabase.m_Data.f_GetMember("KnownRemoteApplications"))
+		if (auto *pKnownRemoteHosts = mp_State.m_StateDatabase.m_Data.f_GetMember("KnownRemoteApplications", EJsonType_Object))
 		{
+			TCVector<CStr> EmptyGroups;
 			for (auto &Group : pKnownRemoteHosts->f_Object())
 			{
 				CRemoteApplicationKey RemoteKey;
 				RemoteKey.m_Group = Group.f_Name();
+
+				// Hosts saved under an empty version manager application, as an earlier AppManager did, would hold unrelated updates.
+				if (Group.f_Value().f_RemoveMember(""))
+				{
+					bChangedDatabase = true;
+					if (Group.f_Value().f_Object().f_IsEmpty())
+					{
+						EmptyGroups.f_Insert(Group.f_Name());
+						continue;
+					}
+				}
 
 				for (auto &Application : Group.f_Value().f_Object())
 				{
@@ -785,6 +815,9 @@ namespace NMib::NCloud::NAppManager
 						mp_KnownRemoteApplications[RemoteKey][KnownHost.f_Name()];
 				}
 			}
+
+			for (auto &Group : EmptyGroups)
+				pKnownRemoteHosts->f_RemoveMember(Group);
 		}
 
 		fp_ReadEnvironmentsState();

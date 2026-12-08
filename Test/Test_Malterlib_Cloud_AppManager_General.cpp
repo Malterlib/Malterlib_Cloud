@@ -156,6 +156,12 @@ static constexpr ch8 const gc_FailingPreUpdateScript[] =
 
 struct CAppManager_General_Tests : public NMib::NTest::CTest
 {
+	enum class EKnownHostsAfterReconnectCases
+	{
+		mc_CoordinatedUpdate
+		, mc_Agreement
+	};
+
 	struct CApplicationKey
 	{
 		auto operator <=> (CApplicationKey const &_Right) const noexcept = default;
@@ -215,6 +221,7 @@ struct CAppManager_General_Tests : public NMib::NTest::CTest
 	};
 
 	void f_DoTests();
+	TCFuture<void> f_TestKnownHostsAfterReconnect(EKnownHostsAfterReconnectCases _Cases);
 };
 
 template <typename tf_CStr>
@@ -485,6 +492,364 @@ namespace
 
 		co_return fg_Tuple(HeldVersionID, fg_Move(Application));
 	}
+}
+
+// The cases that follow the group change while disconnected need the membership it leaves, so each suite of them runs it first
+TCFuture<void> CAppManager_General_Tests::f_TestKnownHostsAfterReconnect(EKnownHostsAfterReconnectCases _Cases)
+{
+	CAppManagerTestHelper::EOption Options
+		= CAppManagerTestHelper::EOption_EnableVersionManager
+		| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+		| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+		| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+		| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+	;
+
+	if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+		Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+	CAppManagerTestHelper AppManagerTestHelper
+		(
+			_Cases == EKnownHostsAfterReconnectCases::mc_CoordinatedUpdate ? "AppManagerKnownHostsReconnectTests" : "AppManagerKnownHostsAgreementTests"
+			, Options
+			, gs_Timeout
+		)
+	;
+	auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+	co_await AppManagerTestHelper.f_Setup(2);
+
+	// The notifications and the state files of the AppManagers change the state that the test waits for
+	TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+	co_await AppManagerTestHelper.f_SignalFileChanges(pChanges, "AppManagerState.json");
+
+	auto &State = *AppManagerTestHelper.m_pState;
+	auto &MovingInfo = *State.m_AppManagerInfos.f_FindSmallest();
+	auto &OtherInfo = *State.m_AppManagerInfos.f_FindLargest();
+	CStr MovingHostID = MovingInfo.f_GetHostID();
+	CStr OtherHostID = OtherInfo.f_GetHostID();
+
+	auto fSetUpdateGroup = [&](CAppManagerTestHelper::CAppManagerInfo &_AppManager, CStr _Group) -> TCUnsafeFuture<void>
+		{
+			CAppManagerInterface::CApplicationChangeSettings ChangeSettings;
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_UpdateGroup = _Group;
+
+			co_await _AppManager.m_Interface.f_CallActor(&CAppManagerInterface::f_ChangeSettings)
+				("TestApp", ChangeSettings, Settings)
+				.f_Timeout(gs_Timeout, "Timed out changing update group")
+			;
+
+			co_return {};
+		}
+	;
+
+	auto fSetConnected = [&](bool _bConnected) -> TCUnsafeFuture<void>
+		{
+			auto fChange = [&](CAppManagerTestHelper::CAppManagerInfo &_AppManager, CStr _OtherHostID)
+				{
+					auto NamespaceHosts = CAppManagerTestHelper::fs_NamespaceHosts("com.malterlib/Cloud/AppManagerCoordination", TCSet<CStr>{_OtherHostID});
+					if (_bConnected)
+						return _AppManager.m_pTrustInterface->f_CallActor(&CDistributedActorTrustManagerInterface::f_AllowHostsForNamespace)(fg_Move(NamespaceHosts));
+					else
+						return _AppManager.m_pTrustInterface->f_CallActor(&CDistributedActorTrustManagerInterface::f_DisallowHostsForNamespace)(fg_Move(NamespaceHosts));
+				}
+			;
+
+			co_await fChange(MovingInfo, OtherHostID).f_Timeout(gs_Timeout, "Timed out changing AppManager connection");
+			co_await fChange(OtherInfo, MovingHostID).f_Timeout(gs_Timeout, "Timed out changing AppManager connection");
+
+			co_return {};
+		}
+	;
+
+	// Whether the state of an AppManager lists a host as a known host of TestGroupOther/TestApp
+	auto fHostKnown = [](CStr _RootDirectory, CStr _HostID) -> TCFuture<bool>
+		{
+			return g_Dispatch / [StateFile = _RootDirectory / "AppManagerState.json", _HostID]() -> TCFuture<bool>
+				{
+					co_await ECoroutineFlag_CaptureExceptions;
+
+					CEJsonSorted State = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(StateFile));
+					auto *pKnown = State.f_GetMember("KnownRemoteApplications", EJsonType_Object);
+					auto *pGroup = pKnown ? pKnown->f_GetMember("TestGroupOther", EJsonType_Object) : nullptr;
+					auto *pApplication = pGroup ? pGroup->f_GetMember("TestApp", EJsonType_Object) : nullptr;
+
+					co_return pApplication && pApplication->f_GetMember(_HostID);
+				}
+			;
+		}
+	;
+
+	// The state is saved after the changes, so it is read again each time it changes until it holds what is expected
+	auto fWaitForHostKnown = [&](CStr _Description, CStr _HostID, TCVector<CStr> _RootDirectories, bool _bKnown) -> TCUnsafeFuture<void>
+		{
+			CStr LastState = "No state read";
+			NTime::CStopwatch Stopwatch(true);
+			while (true)
+			{
+				umint Generation = pChanges->m_Generation;
+				bool bAllExpected = true;
+				for (auto &RootDirectory : _RootDirectories)
+				{
+					auto Result = co_await fHostKnown(RootDirectory, _HostID).f_Wrap();
+					if (!Result)
+						LastState = "Failed to read state of '{}': {}"_f << RootDirectory << Result.f_GetExceptionStr();
+					else if (*Result != _bKnown)
+						LastState = "'{}' {} '{}'"_f << RootDirectory << (*Result ? "knows" : "doesn't know") << _HostID;
+					else
+						continue;
+
+					bAllExpected = false;
+					break;
+				}
+
+				if (bAllExpected)
+					co_return {};
+
+				if (!co_await pChanges->f_WaitForChange(Generation, fp64(60.0 * NMib::NTest::gc_TimeoutMultiplier) - Stopwatch.f_GetTime()))
+					break;
+			}
+
+			co_return DMibErrorInstance("Timed out waiting for {}. {}"_f << _Description << LastState);
+		}
+	;
+
+	co_await fSetUpdateGroup(OtherInfo, "TestGroupOther");
+	co_await fWaitForHostKnown("the AppManagers to know TestGroupOther/TestApp", OtherHostID, {MovingInfo.m_RootDirectory, OtherInfo.m_RootDirectory}, true);
+
+	{
+		DMibTestPath("Group change while disconnected");
+
+		co_await fSetConnected(false);
+
+		co_await fSetUpdateGroup(MovingInfo, "TestGroupOther");
+		co_await fWaitForHostKnown("the moving AppManager to record its temporary group", MovingHostID, {MovingInfo.m_RootDirectory}, true);
+		co_await fSetUpdateGroup(MovingInfo, "TestGroup");
+
+		co_await fSetConnected(true);
+
+		co_await fWaitForHostKnown("the other AppManager to learn the membership on reconnect", MovingHostID, {OtherInfo.m_RootDirectory}, true);
+	}
+	if (_Cases == EKnownHostsAfterReconnectCases::mc_CoordinatedUpdate)
+	{
+		DMibTestPath("Coordinated update after reconnect");
+
+		// Both AppManagers update TestApp, and both have to finish before the AppManagers are disconnected again, or an update that reaches
+		// its coordination after that waits for the other AppManager
+		TCSharedPointer<TCMap<CStr, TCVector<CAppManagerInterface::CUpdateNotification>>> pNotifications = fg_Construct();
+		TCVector<TCActorSubscriptionWithID<>> NotificationSubscriptions;
+		auto DestroySubscriptions = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					auto ToDestroy = fg_Move(NotificationSubscriptions);
+
+					TCFutureVector<void> Destroys;
+					for (auto &Subscription : ToDestroy)
+						Subscription->f_Destroy() > Destroys;
+
+					co_await fg_AllDone(Destroys);
+					co_return {};
+				}
+			)
+		;
+
+		for (auto *pAppManager : TCVector<CAppManagerTestHelper::CAppManagerInfo *>{&MovingInfo, &OtherInfo})
+		{
+			NotificationSubscriptions.f_Insert
+				(
+					co_await pAppManager->m_Interface.f_CallActor(&CAppManagerInterface::f_SubscribeUpdateNotifications)
+					(
+						CAppManagerInterface::CSubscribeUpdateNotifications
+						{
+							.m_fOnNotification = g_ActorFunctor / [pNotifications, pChanges, HostID = pAppManager->f_GetHostID()]
+							(CAppManagerInterface::CUpdateNotification _Notification) -> TCFuture<void>
+							{
+								(*pNotifications)[HostID].f_Insert(fg_Move(_Notification));
+								pChanges->f_Changed();
+								co_return {};
+							}
+						}
+					)
+					.f_Timeout(gs_Timeout, "Timed out subscribing to update notifications")
+				)
+			;
+		}
+
+		auto &PackageInfo = State.m_PackageInfo;
+		++PackageInfo.m_VersionID.m_VersionID.m_Revision;
+		co_await
+			(
+				g_Dispatch / [=, VersionManagerHelper = State.m_VersionManagerHelper, VersionManager = State.m_VersionManager, TestAppArchive = State.m_TestAppArchive]() -> TCFuture<void>
+				{
+					co_await VersionManagerHelper.f_Upload(VersionManager, "TestApp", PackageInfo.m_VersionID, PackageInfo.m_VersionInfo, TestAppArchive);
+					co_return {};
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out uploading test app")
+		;
+
+		CStr FailedMessage;
+		TCSet<CStr> FinishedHosts;
+		TCSet<CStr> AllHosts = {MovingHostID, OtherHostID};
+		NTime::CStopwatch Stopwatch(true);
+		while (FinishedHosts != AllHosts && FailedMessage.f_IsEmpty())
+		{
+			umint Generation = pChanges->m_Generation;
+			for (auto &Notifications : *pNotifications)
+			{
+				for (auto &Notification : Notifications)
+				{
+					if (Notification.m_Application != "TestApp" || Notification.m_VersionID.m_VersionID != PackageInfo.m_VersionID.m_VersionID)
+						continue;
+					if (Notification.m_Stage == CAppManagerInterface::EUpdateStage_Failed)
+						FailedMessage = Notification.m_Message;
+					else if (!Notification.m_bCoordinateWait && Notification.m_Stage == CAppManagerInterface::EUpdateStage_Finished)
+						FinishedHosts[pNotifications->fs_GetKey(Notifications)];
+				}
+			}
+
+			if (FinishedHosts == AllHosts || !FailedMessage.f_IsEmpty())
+				break;
+
+			if (!co_await pChanges->f_WaitForChange(Generation, fp64(60.0 * NMib::NTest::gc_TimeoutMultiplier) - Stopwatch.f_GetTime()))
+				break;
+		}
+
+		DMibExpect(FailedMessage, ==, "");
+		DMibExpect(FinishedHosts, ==, AllHosts);
+	}
+	if (_Cases == EKnownHostsAfterReconnectCases::mc_Agreement)
+	{
+		DMibTestPath("Removal while connected");
+
+		// The moving AppManager is connected, so it hasn't been taken out of service and stays a known host
+		auto Result = co_await AppManagerTestHelper.f_LaunchSimple
+			(
+				OtherInfo.m_RootDirectory / "AppManager"
+				, {"--remove-known-host", "--group", "TestGroupOther", "--application", "TestApp", MovingHostID}
+				, OtherInfo.m_RootDirectory
+			)
+			.f_Timeout(gs_Timeout, "Timed out removing known host")
+		;
+		DMibExpect(Result.m_ExitCode, !=, 0u);
+		DMibExpectTrue(Result.f_GetCombinedOut().f_Find("is connected") >= 0);
+
+		bool bKnown = co_await fHostKnown(OtherInfo.m_RootDirectory, MovingHostID);
+		DMibExpectTrue(bKnown);
+	}
+	if (_Cases == EKnownHostsAfterReconnectCases::mc_Agreement)
+	{
+		DMibTestPath("Update waits for known hosts to agree after reconnect");
+
+		co_await fSetConnected(false);
+
+		// The other AppManager no longer lists the moving AppManager in TestGroupOther, which the moving one still does
+		auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+			(
+				OtherInfo.m_RootDirectory / "AppManager"
+				, {"--remove-known-host", "--group", "TestGroupOther", "--application", "TestApp", MovingHostID}
+				, OtherInfo.m_RootDirectory
+			)
+			.f_Timeout(gs_Timeout, "Timed out removing known host")
+		;
+		DMibAssert(RemoveResult.m_ExitCode, ==, 0u);
+		co_await fWaitForHostKnown("the other AppManager to drop the moving AppManager", MovingHostID, {OtherInfo.m_RootDirectory}, false);
+
+		co_await fSetUpdateGroup(MovingInfo, "TestGroupOther");
+
+		TCSharedPointer<TCVector<CAppManagerInterface::CUpdateNotification>> pNotifications = fg_Construct();
+		TCActorSubscriptionWithID<> NotificationSubscription = co_await MovingInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_SubscribeUpdateNotifications)
+			(
+				CAppManagerInterface::CSubscribeUpdateNotifications
+				{
+					.m_fOnNotification = g_ActorFunctor / [pNotifications, pChanges](CAppManagerInterface::CUpdateNotification _Notification) -> TCFuture<void>
+					{
+						pNotifications->f_Insert(fg_Move(_Notification));
+						pChanges->f_Changed();
+						co_return {};
+					}
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out subscribing to update notifications")
+		;
+		auto DestroySubscription = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					auto ToDestroy = fg_Move(NotificationSubscription);
+					co_await ToDestroy->f_Destroy();
+					co_return {};
+				}
+			)
+		;
+
+		auto &PackageInfo = State.m_PackageInfo;
+		++PackageInfo.m_VersionID.m_VersionID.m_Revision;
+		co_await
+			(
+				g_Dispatch / [=, VersionManagerHelper = State.m_VersionManagerHelper, VersionManager = State.m_VersionManager, TestAppArchive = State.m_TestAppArchive]() -> TCFuture<void>
+				{
+					co_await VersionManagerHelper.f_Upload(VersionManager, "TestApp", PackageInfo.m_VersionID, PackageInfo.m_VersionInfo, TestAppArchive);
+					co_return {};
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out uploading test app")
+		;
+
+		auto fWaitForNotification = [&, VersionID = PackageInfo.m_VersionID.m_VersionID]
+			(CStr _Description, TCFunction<bool (CAppManagerInterface::CUpdateNotification const &_Notification)> _fMatches) -> TCUnsafeFuture<void>
+			{
+				NTime::CStopwatch Stopwatch(true);
+				while (true)
+				{
+					umint Generation = pChanges->m_Generation;
+					for (auto &Notification : *pNotifications)
+					{
+						if (Notification.m_Application != "TestApp" || Notification.m_VersionID.m_VersionID != VersionID)
+							continue;
+						if (Notification.m_Stage == CAppManagerInterface::EUpdateStage_Failed)
+							co_return DMibErrorInstance("Update failed: {}"_f << Notification.m_Message);
+						if (_fMatches(Notification))
+							co_return {};
+					}
+
+					if (!co_await pChanges->f_WaitForChange(Generation, fp64(60.0 * NMib::NTest::gc_TimeoutMultiplier) - Stopwatch.f_GetTime()))
+						break;
+				}
+
+				co_return DMibErrorInstance("Timed out waiting for {}"_f << _Description);
+			}
+		;
+
+		// The update coordinates with the known hosts, and can't move on while the other AppManager isn't connected
+		co_await fWaitForNotification
+			(
+				"the update to coordinate"
+				, [&](CAppManagerInterface::CUpdateNotification const &_Notification)
+				{
+					return _Notification.m_bCoordinateWait;
+				}
+			)
+		;
+
+		// After the reconnect the known hosts that the AppManagers advertise differ until each learned those of the other. AppManagers merge
+		// the advertised known hosts as soon as they get them, so the test can't hold a peer in disagreement; it checks that the update finishes
+		// once they agree.
+		co_await fSetConnected(true);
+		co_await fWaitForNotification
+			(
+				"the update to finish"
+				, [](CAppManagerInterface::CUpdateNotification const &_Notification)
+				{
+					return !_Notification.m_bCoordinateWait && _Notification.m_Stage == CAppManagerInterface::EUpdateStage_Finished;
+				}
+			)
+		;
+	}
+
+	co_return {};
 }
 
 void CAppManager_General_Tests::f_DoTests()
@@ -1628,6 +1993,9 @@ void CAppManager_General_Tests::f_DoTests()
 			;
 			co_await FakePeer(&CFakeCoordinationPeer::f_WaitForSubscribed).f_Timeout(gs_Timeout, "Timed out waiting for the AppManager to subscribe to the fake AppManager");
 
+			// The AppManagers add the known hosts that the others advertise
+			co_await fWaitForRetiredHostKnown("the AppManagers to learn the retired host from the fake AppManager");
+
 			auto Result = co_await fRemoveKnownHost();
 			DMibExpect(Result.m_ExitCode, !=, 0u);
 			CStr Output = Result.f_GetCombinedOut();
@@ -1645,6 +2013,410 @@ void CAppManager_General_Tests::f_DoTests()
 
 			bool bFakeKnows = co_await FakePeer(&CFakeCoordinationPeer::f_HasKnownHost, CStr(), CStr(), RetiredHostID).f_Timeout(gs_Timeout, "Timed out checking the fake AppManager");
 			DMibExpectFalse(bFakeKnows);
+		}
+
+		co_return {};
+	};
+
+	DMibTestSuite("Known Hosts After Reconnect") -> TCFuture<void>
+	{
+		co_await f_TestKnownHostsAfterReconnect(EKnownHostsAfterReconnectCases::mc_CoordinatedUpdate);
+		co_return {};
+	};
+
+	DMibTestSuite("Known Hosts Agree After Reconnect") -> TCFuture<void>
+	{
+		co_await f_TestKnownHostsAfterReconnect(EKnownHostsAfterReconnectCases::mc_Agreement);
+		co_return {};
+	};
+
+	DMibTestSuite("Own Host In Known Hosts") -> TCFuture<void>
+	{
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper("AppManagerKnownHostsStartupTests", Options, gs_Timeout);
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		co_await AppManagerTestHelper.f_Setup(1);
+
+		TCSharedPointer<CTestStateChanges> pStateChanges = fg_Construct();
+		co_await AppManagerTestHelper.f_SignalFileChanges(pStateChanges, "AppManagerState.json");
+
+		auto &AppManagerInfo = *AppManagerTestHelper.m_pState->m_AppManagerInfos.f_FindAny();
+		CStr HostID = AppManagerInfo.f_GetHostID();
+		CStr StateFile = AppManagerInfo.m_RootDirectory / "AppManagerState.json";
+
+		// Whether the state lists the AppManager's own host as a known host of TestGroup/TestApp, and removes it when asked
+		auto fHostKnown = [StateFile, HostID](bool _bRemove) -> TCFuture<bool>
+			{
+				return g_Dispatch / [StateFile, HostID, _bRemove]() -> TCFuture<bool>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted State = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(StateFile));
+						auto *pKnown = State.f_GetMember("KnownRemoteApplications", EJsonType_Object);
+						auto *pGroup = pKnown ? pKnown->f_GetMember("TestGroup", EJsonType_Object) : nullptr;
+						auto *pApplication = pGroup ? pGroup->f_GetMember("TestApp", EJsonType_Object) : nullptr;
+						bool bKnown = pApplication && pApplication->f_GetMember(HostID);
+
+						if (_bRemove && pKnown)
+						{
+							pKnown->f_RemoveMember("TestGroup");
+							CFile::fs_WriteStringToFile(StateFile, State.f_ToString());
+						}
+
+						co_return bKnown;
+					}
+				;
+			}
+		;
+
+		// The state is saved after the changes, so it is read again each time it changes until it holds what is expected
+		auto fWaitForHostKnown = [&](CStr _Description) -> TCUnsafeFuture<void>
+			{
+				CStr LastState = "No state read";
+				NTime::CStopwatch Stopwatch(true);
+				while (true)
+				{
+					umint Generation = pStateChanges->m_Generation;
+					auto Result = co_await fHostKnown(false).f_Wrap();
+					if (Result && *Result)
+						co_return {};
+
+					LastState = Result ? CStr("Host not known") : CStr("Failed to read state: {}"_f << Result.f_GetExceptionStr());
+					if (!co_await pStateChanges->f_WaitForChange(Generation, fp64(60.0 * NMib::NTest::gc_TimeoutMultiplier) - Stopwatch.f_GetTime()))
+						break;
+				}
+
+				co_return DMibErrorInstance("Timed out waiting for {}. {}"_f << _Description << LastState);
+			}
+		;
+
+		// The own host stays known under TestGroup/TestApp after the restart, so the change of the version manager application below adds
+		// the new application beside it
+		{
+			DMibTestPath("Restored At Startup");
+
+			co_await fWaitForHostKnown("the AppManager to save its own host");
+
+			co_await AppManagerTestHelper.f_StopAppManager(HostID);
+
+			// An earlier AppManager saved its own host under an empty group and version manager application instead of those of the application
+			bool bKnownBeforeRemove = co_await fHostKnown(true);
+			DMibExpectTrue(bKnownBeforeRemove);
+
+			co_await AppManagerTestHelper.f_StartAppManager(HostID);
+
+			co_await fWaitForHostKnown("the AppManager to save its own host restored at startup");
+		}
+
+		{
+			DMibTestPath("After App Info Change");
+
+			// Changing the version manager application changes the update info, which adds the AppManager's own host under the new application
+			auto ChangeResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-change-settings", "--name", "TestApp", "--version-manager-application", "OtherApp", "--auto-update=false"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(gs_Timeout, "Timed out changing settings")
+			;
+			DMibAssert(ChangeResult.m_ExitCode, ==, 0u);
+
+			auto fGetKnownApplications = [StateFile, HostID]() -> TCFuture<TCSet<CStr>>
+				{
+					return g_Dispatch / [StateFile, HostID]() -> TCFuture<TCSet<CStr>>
+						{
+							co_await ECoroutineFlag_CaptureExceptions;
+
+							TCSet<CStr> KnownApplications;
+							CEJsonSorted State = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(StateFile));
+							if (auto *pKnown = State.f_GetMember("KnownRemoteApplications", EJsonType_Object))
+							{
+								for (auto &Group : pKnown->f_Object())
+								{
+									for (auto &Application : Group.f_Value().f_Object())
+									{
+										if (Application.f_Value().f_GetMember(HostID))
+											KnownApplications[fg_Format("{}/{}", Group.f_Name(), Application.f_Name())];
+									}
+								}
+							}
+
+							co_return fg_Move(KnownApplications);
+						}
+					;
+				}
+			;
+
+			// The state is saved after the changes, so it is read again each time it changes until it holds what is expected
+			TCSet<CStr> Expected = {"TestGroup/TestApp", "TestGroup/OtherApp"};
+			TCSet<CStr> KnownApplications;
+			NTime::CStopwatch Stopwatch(true);
+			while (true)
+			{
+				umint Generation = pStateChanges->m_Generation;
+				auto Result = co_await fGetKnownApplications().f_Wrap();
+				if (Result)
+				{
+					KnownApplications = fg_Move(*Result);
+					if (KnownApplications == Expected)
+						break;
+				}
+
+				if (!co_await pStateChanges->f_WaitForChange(Generation, fp64(60.0 * NMib::NTest::gc_TimeoutMultiplier) - Stopwatch.f_GetTime()))
+					break;
+			}
+
+			DMibExpect(KnownApplications, ==, Expected);
+		}
+
+		co_return {};
+	};
+
+	DMibTestSuite("Local Package Updates Without Known Hosts") -> TCFuture<void>
+	{
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper("AppManagerLocalPackageKnownHostsTests", Options, gs_Timeout);
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		co_await AppManagerTestHelper.f_Setup(2);
+
+		TCSharedPointer<CTestStateChanges> pStateChanges = fg_Construct();
+		co_await AppManagerTestHelper.f_SignalFileChanges(pStateChanges, "AppManagerState.json");
+
+		auto &State = *AppManagerTestHelper.m_pState;
+		auto &LocalInfo = *State.m_AppManagerInfos.f_FindSmallest();
+		auto &OtherInfo = *State.m_AppManagerInfos.f_FindLargest();
+		CStr LocalHostID = LocalInfo.f_GetHostID();
+		CStr OtherHostID = OtherInfo.f_GetHostID();
+		CStr Platform = State.m_PackageInfo.m_VersionID.m_Platform;
+
+		auto fCreatePackage = [&](CStr _Application, umint _Revision) -> TCUnsafeFuture<CStr>
+			{
+				CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / ("{}Package{}"_f << _Application << _Revision);
+				co_await
+					(
+						g_Dispatch / [PackageDirectory, Platform, _Application, _Revision]() -> TCFuture<void>
+						{
+							co_await ECoroutineFlag_CaptureExceptions;
+
+							CEJsonSorted VersionInfo;
+							VersionInfo["Application"] = _Application;
+							VersionInfo["Version"] = "master/1.0.{}"_f << _Revision;
+							VersionInfo["Platform"] = Platform;
+
+							CFile::fs_CreateDirectory(PackageDirectory);
+							CFile::fs_WriteStringToFile(PackageDirectory / (_Application + "VersionInfo.json"), VersionInfo.f_ToString());
+							co_return {};
+						}
+					)
+					.f_Timeout(gs_Timeout, "Timed out creating package")
+				;
+
+				co_return PackageDirectory;
+			}
+		;
+
+		auto fRunCommand = [&](CAppManagerTestHelper::CAppManagerInfo &_AppManager, TCVector<CStr> _Params, CStr _Description) -> TCUnsafeFuture<void>
+			{
+				// A command that waits for a disconnected AppManager fails the test instead of holding the run
+				auto Result = co_await AppManagerTestHelper.f_LaunchSimple(_AppManager.m_RootDirectory / "AppManager", _Params, _AppManager.m_RootDirectory)
+					.f_Timeout(60.0 * NMib::NTest::gc_TimeoutMultiplier, "Timed out {}"_f << _Description)
+				;
+				if (Result.m_ExitCode != 0)
+					co_return DMibErrorInstance("Failed {}: {}"_f << _Description << Result.f_GetCombinedOut());
+
+				co_return {};
+			}
+		;
+
+		// The groups of an AppManager's state that list hosts under each application
+		auto fGetKnownHosts = [](CStr _RootDirectory) -> TCFuture<TCMap<CStr, TCSet<CStr>>>
+			{
+				return g_Dispatch / [StateFile = _RootDirectory / "AppManagerState.json"]() -> TCFuture<TCMap<CStr, TCSet<CStr>>>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						TCMap<CStr, TCSet<CStr>> KnownHosts;
+						CEJsonSorted State = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(StateFile));
+						if (auto *pKnown = State.f_GetMember("KnownRemoteApplications", EJsonType_Object))
+						{
+							for (auto &Group : pKnown->f_Object())
+							{
+								for (auto &Application : Group.f_Value().f_Object())
+								{
+									auto &Hosts = KnownHosts[fg_Format("{}/{}", Group.f_Name(), Application.f_Name())];
+									for (auto &Host : Application.f_Value().f_Object())
+										Hosts[Host.f_Name()];
+								}
+							}
+						}
+
+						co_return fg_Move(KnownHosts);
+					}
+				;
+			}
+		;
+
+		// The state is saved after the changes, so it is read again each time it changes until it holds what is expected
+		auto fWaitForKnownHosts = [&]
+			(CStr _Description, CStr _RootDirectory, TCFunction<bool (TCMap<CStr, TCSet<CStr>> const &_KnownHosts)> _fExpected) -> TCUnsafeFuture<TCMap<CStr, TCSet<CStr>>>
+			{
+				CStr LastState = "No state read";
+				NTime::CStopwatch Stopwatch(true);
+				while (true)
+				{
+					umint Generation = pStateChanges->m_Generation;
+					auto Result = co_await fGetKnownHosts(_RootDirectory).f_Wrap();
+					if (Result)
+					{
+						if (_fExpected(*Result))
+							co_return fg_Move(*Result);
+
+						LastState = "Known hosts:";
+						for (auto &Hosts : *Result)
+							LastState += " {} {vs}"_f << Result->fs_GetKey(Hosts) << Hosts;
+					}
+					else
+						LastState = "Failed to read state: {}"_f << Result.f_GetExceptionStr();
+
+					if (!co_await pStateChanges->f_WaitForChange(Generation, fp64(60.0 * NMib::NTest::gc_TimeoutMultiplier) - Stopwatch.f_GetTime()))
+						break;
+				}
+
+				co_return DMibErrorInstance("Timed out waiting for {}. {}"_f << _Description << LastState);
+			}
+		;
+
+		// Applications added from local packages without taking the update source from them have no version manager application
+		CStr LocalPackage = co_await fCreatePackage("LocalOnly", 0);
+		co_await fRunCommand
+			(
+				LocalInfo
+				, {"--application-add", "--from-file", LocalPackage, "--name", "LocalOnly", "--settings-from-version-info=false", "--auto-update=false"}
+				, "adding the local application"
+			)
+		;
+		CStr OtherPackage = co_await fCreatePackage("OtherOnly", 0);
+		co_await fRunCommand
+			(
+				OtherInfo
+				, {"--application-add", "--from-file", OtherPackage, "--name", "OtherOnly", "--settings-from-version-info=false", "--auto-update=false"}
+				, "adding the other application"
+			)
+		;
+
+		{
+			DMibTestPath("Connected");
+
+			// The other AppManager sends its changes in order, so once the local AppManager saved the next one it handled the added application
+			CAppManagerInterface::CApplicationChangeSettings ChangeSettings;
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_UpdateGroup = "TestGroupSync";
+			co_await OtherInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_ChangeSettings)("TestApp", ChangeSettings, Settings).f_Timeout(gs_Timeout, "Timed out changing update group");
+
+			auto KnownHosts = co_await fWaitForKnownHosts
+				(
+					"the local AppManager to learn the other AppManager's group"
+					, LocalInfo.m_RootDirectory
+					, [&](TCMap<CStr, TCSet<CStr>> const &_KnownHosts)
+					{
+						auto *pHosts = _KnownHosts.f_FindEqual("TestGroupSync/TestApp");
+						return pHosts && pHosts->f_FindEqual(OtherHostID);
+					}
+				)
+			;
+
+			// Neither AppManager is a known host of the applications that aren't in an update group with other hosts
+			DMibExpectTrue(KnownHosts.f_FindEqual("/") == nullptr);
+		}
+		{
+			DMibTestPath("Disconnected");
+
+			co_await LocalInfo.m_pTrustInterface->f_CallActor(&CDistributedActorTrustManagerInterface::f_DisallowHostsForNamespace)
+				(CAppManagerTestHelper::fs_NamespaceHosts("com.malterlib/Cloud/AppManagerCoordination", TCSet<CStr>{OtherHostID}))
+				.f_Timeout(gs_Timeout, "Timed out disconnecting AppManagers")
+			;
+			co_await OtherInfo.m_pTrustInterface->f_CallActor(&CDistributedActorTrustManagerInterface::f_DisallowHostsForNamespace)
+				(CAppManagerTestHelper::fs_NamespaceHosts("com.malterlib/Cloud/AppManagerCoordination", TCSet<CStr>{LocalHostID}))
+				.f_Timeout(gs_Timeout, "Timed out disconnecting AppManagers")
+			;
+
+			CStr UpdatePackage = co_await fCreatePackage("LocalOnly", 1);
+			co_await fRunCommand
+				(
+					LocalInfo
+					, {"--application-update-from-file", "--name", "LocalOnly", UpdatePackage}
+					, "updating the local application while the other AppManager is disconnected"
+				)
+			;
+		}
+		{
+			DMibTestPath("State saved by an earlier AppManager");
+
+			co_await AppManagerTestHelper.f_StopAppManager(LocalHostID);
+
+			// An earlier AppManager saved the hosts of applications without a version manager application under an empty group and application
+			co_await
+				(
+					g_Dispatch / [StateFile = LocalInfo.m_RootDirectory / "AppManagerState.json", LocalHostID, OtherHostID]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted State = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(StateFile));
+						auto &EmptyKeyHosts = State["KnownRemoteApplications"][""][""];
+						EmptyKeyHosts[LocalHostID] = true;
+						EmptyKeyHosts[OtherHostID] = true;
+						CFile::fs_WriteStringToFile(StateFile, State.f_ToString());
+
+						co_return {};
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out changing state")
+			;
+
+			co_await AppManagerTestHelper.f_StartAppManager(LocalHostID);
+
+			co_await fWaitForKnownHosts
+				(
+					"the AppManager to drop the hosts saved under an empty application"
+					, LocalInfo.m_RootDirectory
+					, [](TCMap<CStr, TCSet<CStr>> const &_KnownHosts)
+					{
+						return !_KnownHosts.f_FindEqual("/");
+					}
+				)
+			;
+
+			CStr UpdatePackage = co_await fCreatePackage("LocalOnly", 2);
+			co_await fRunCommand
+				(
+					LocalInfo
+					, {"--application-update-from-file", "--name", "LocalOnly", UpdatePackage}
+					, "updating the local application with the state of an earlier AppManager"
+				)
+			;
 		}
 
 		co_return {};

@@ -595,6 +595,33 @@ namespace NMib::NCloud
 		co_return {};
 	}
 
+	TCVector<CStr> CAppManagerTestHelper::fp_AppManagerParams() const
+	{
+		auto &State = *m_pState;
+
+		TCVector<CStr> Params;
+		if (State.m_Options & EOption_EnableOtherOutput)
+			Params.f_Insert("--log-launches-to-stderr");
+
+		Params.f_Insert("--auto-update-delay=0.001"); // Make auto update faster
+
+		if (State.m_Options & EOption_DisableDiskMonitoring)
+			Params.f_Insert("--host-monitor-interval=0.0");
+
+		if (State.m_Options & EOption_DisablePatchMonitoring)
+			Params.f_Insert("--host-monitor-patch-interval=0.0");
+
+		if (State.m_Options & EOption_DisableApplicationStatusSensors)
+			Params.f_Insert("--application-status-sensors=false");
+
+		if (State.m_Options & EOption_DisableEncryptionStatusSensors)
+			Params.f_Insert("--encryption-status-sensors=false");
+
+		Params.f_Insert(State.m_ExtraAppManagerParams);
+
+		return Params;
+	}
+
 	// Calls f_Changed of _pChanges each time a file named _FileName below the root directory of the test changes, such as the state file of an
 	// AppManager
 	TCFuture<void> CAppManagerTestHelper::f_SignalFileChanges(TCSharedPointer<CTestStateChanges> _pChanges, CStr _FileName)
@@ -627,6 +654,39 @@ namespace NMib::NCloud
 			.f_Timeout(State.m_Timeout, "Timed out watching files")
 		;
 		State.m_FileChangeSubscriptions.f_Insert(fg_Move(Subscription));
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerTestHelper::f_StopAppManager(CStr _HostID)
+	{
+		auto &State = *m_pState;
+		auto &AppManager = State.m_AppManagerInfos[_HostID];
+
+		if (AppManager.m_Launch)
+			co_await AppManager.m_Launch->f_Destroy();
+		AppManager.m_Launch.f_Clear();
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerTestHelper::f_StartAppManager(CStr _HostID)
+	{
+		auto &State = *m_pState;
+		auto &AppManager = State.m_AppManagerInfos[_HostID];
+
+		AppManager.m_Launch = co_await State.m_LaunchHelper
+			(
+				&CDistributedApp_LaunchHelper::f_LaunchInProcess
+				, AppManager.m_Name
+				, AppManager.m_RootDirectory
+				, &fg_ConstructApp_AppManager
+				, fp_AppManagerParams()
+			)
+			.f_Timeout(State.m_Timeout, "Timed out waiting for app manager launch")
+		;
+		AppManager.m_pTrustInterface = AppManager.m_Launch->m_pTrustInterface;
+		AppManager.m_Interface = co_await State.m_Subscriptions->f_SubscribeFromHostAsync<CAppManagerInterface>(_HostID);
 
 		co_return {};
 	}
@@ -759,27 +819,7 @@ namespace NMib::NCloud
 				CStr AppManagerName = "AppManager{sf0,sl2}"_f << iAppManager;
 				CStr AppManagerDirectory = State.m_RootDirectory + "/" + AppManagerName;
 
-				TCVector<CStr> ExtraParams;
-				if (State.m_Options & EOption_EnableOtherOutput)
-					ExtraParams.f_Insert("--log-launches-to-stderr");
-
-				ExtraParams.f_Insert("--auto-update-delay=0.001"); // Make auto update faster
-
-				if (State.m_Options & EOption_DisableDiskMonitoring)
-					ExtraParams.f_Insert("--host-monitor-interval=0.0");
-
-				if (State.m_Options & EOption_DisablePatchMonitoring)
-					ExtraParams.f_Insert("--host-monitor-patch-interval=0.0");
-
-				if (State.m_Options & EOption_DisableApplicationStatusSensors)
-					ExtraParams.f_Insert("--application-status-sensors=false");
-
-				if (State.m_Options & EOption_DisableEncryptionStatusSensors)
-					ExtraParams.f_Insert("--encryption-status-sensors=false");
-
-				ExtraParams.f_Insert(State.m_ExtraAppManagerParams);
-
-				State.m_LaunchHelper(&CDistributedApp_LaunchHelper::f_LaunchInProcess, AppManagerName, AppManagerDirectory, &fg_ConstructApp_AppManager, fg_Move(ExtraParams))
+				State.m_LaunchHelper(&CDistributedApp_LaunchHelper::f_LaunchInProcess, AppManagerName, AppManagerDirectory, &fg_ConstructApp_AppManager, fp_AppManagerParams())
 					> AppManagerLaunchesResults[iAppManager]
 				;
 			}

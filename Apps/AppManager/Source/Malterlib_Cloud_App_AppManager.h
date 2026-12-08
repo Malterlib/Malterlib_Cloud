@@ -717,6 +717,8 @@ namespace NMib::NCloud::NAppManager
 
 			auto operator <=> (CRemoteApplicationKey const &_Right) const noexcept = default;
 
+			bool f_TracksKnownHosts() const;
+
 			template <typename tf_CStr>
 			void f_Format(tf_CStr &o_Str) const;
 
@@ -1406,7 +1408,9 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_PublishCoordinationInterface();
 		TCFuture<void> fp_SubscribeCoordinationInterface();
 		TCFuture<void> fp_NewRemoteAppManager(CStr _HostID, TCDistributedActor<CAppManagerCoordinationInterface> _Actor);
-		void fp_NewRemoteKnownApplication(CRemoteApplicationKey const &_RemoteKey, CStr const &_HostID);
+		void fp_AddKnownHost(CRemoteApplicationKey const &_RemoteKey, CStr const &_HostID, TCMap<CRemoteApplicationKey, TCSet<CStr>> &o_NewKnownHosts);
+		void fp_AddKnownHost(CRemoteApplicationKey const &_RemoteKey, CStr const &_HostID);
+		void fp_PublishNewKnownHosts(TCMap<CRemoteApplicationKey, TCSet<CStr>> const &_NewKnownHosts);
 		void fp_RemoveRemoteKnownHost(CRemoteApplicationKey const &_RemoteKey, CStr const &_HostID);
 		CStr fp_CheckKnownHostDecommissioned(CKnownHostRemoval const &_Removal) const;
 		TCFuture<void> fp_RemoveKnownHost(CKnownHostRemoval _Removal);
