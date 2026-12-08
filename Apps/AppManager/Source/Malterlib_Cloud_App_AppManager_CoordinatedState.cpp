@@ -8,6 +8,24 @@
 
 namespace NMib::NCloud::NAppManager
 {
+	namespace
+	{
+		void fg_RemoveStateHost(CEJsonSortedYaml &o_Groups, CStr const &_Group, CStr const &_Application, CStr const &_HostID)
+		{
+			auto *pGroup = o_Groups.f_GetMember(_Group, EJsonType_Object);
+			if (!pGroup)
+				return;
+
+			auto *pApplication = pGroup->f_GetMember(_Application, EJsonType_Object);
+			if (!pApplication || !pApplication->f_RemoveMember(_HostID) || !pApplication->f_Object().f_IsEmpty())
+				return;
+
+			pGroup->f_RemoveMember(_Application);
+			if (pGroup->f_Object().f_IsEmpty())
+				o_Groups.f_RemoveMember(_Group);
+		}
+	}
+
 	TCFuture<void> CAppManagerActor::fp_SubscribeCoordinationInterface()
 	{
 		mp_RemoteAppManagers = co_await mp_State.m_TrustManager->f_SubscribeTrustedActors<CAppManagerCoordinationInterface>();
@@ -60,11 +78,19 @@ namespace NMib::NCloud::NAppManager
 	{
 		CStr HostID = fg_Move(_HostID);
 
+		// The changes of a subscription to an AppManager that disconnected can still arrive while the subscription is torn down. They are dropped,
+		// so that the state of a disconnected AppManager isn't created again and taken for a connected one. A reconnected AppManager sends its
+		// full state with the initial change of its new subscription, which replaces what a late change of the old one recorded.
 		auto Subscription = co_await _Actor.f_CallActor(&CAppManagerCoordinationInterface::f_SubscribeToAppChanges)
 			(
 				g_ActorFunctor / [this, HostID, AllowDestroy = g_AllowWrongThreadDestroy](TCVector<CAppManagerCoordinationInterface::CAppChange> _Changes, bool _bInitial) -> TCFuture<void>
 				{
-					auto &RemoteAppManager = mp_RemoteAppManagerState[HostID];
+					// State without a coordination actor belongs to a subscriber, not to a connected AppManager.
+					auto *pRemoteAppManager = mp_RemoteAppManagerState.f_FindEqual(HostID);
+					if (!pRemoteAppManager || !pRemoteAppManager->m_Actor)
+						co_return {};
+
+					auto &RemoteAppManager = *pRemoteAppManager;
 
 					if (_bInitial)
 					{
@@ -104,6 +130,25 @@ namespace NMib::NCloud::NAppManager
 								RemoteAppManager.m_KnownApplications[RemoteKey] += ChangeData.m_KnownHosts;
 								break;
 							}
+						case CAppManagerCoordinationInterface::EAppChange_RemoveKnownHosts:
+							{
+								auto &ChangeData = Change.f_Get<CAppManagerCoordinationInterface::EAppChange_RemoveKnownHosts>();
+
+								CRemoteApplicationKey RemoteKey;
+								RemoteKey.m_Group = ChangeData.m_Group;
+								RemoteKey.m_VersionManagerApplication = ChangeData.m_VersionManagerApplication;
+
+								auto *pKnownHosts = RemoteAppManager.m_KnownApplications.f_FindEqual(RemoteKey);
+								if (!pKnownHosts)
+									break;
+
+								for (auto &KnownHost : ChangeData.m_KnownHosts)
+									pKnownHosts->f_Remove(KnownHost);
+
+								if (pKnownHosts->f_IsEmpty())
+									RemoteAppManager.m_KnownApplications.f_Remove(RemoteKey);
+								break;
+							}
 						}
 					}
 
@@ -113,8 +158,8 @@ namespace NMib::NCloud::NAppManager
 			)
 		;
 
-		auto &RemoteAppManager = mp_RemoteAppManagerState[HostID];
-		RemoteAppManager.m_OnChangeSubscription = fg_Move(Subscription);
+		if (auto *pRemoteAppManager = mp_RemoteAppManagerState.f_FindEqual(HostID))
+			pRemoteAppManager->m_OnChangeSubscription = fg_Move(Subscription);
 
 		co_return {};
 	}
@@ -136,11 +181,12 @@ namespace NMib::NCloud::NAppManager
 
 		co_return g_ActorSubscription / [pThis, CallingHostID, SubscriptionSequence]() -> TCFuture<void>
 			{
-				auto &RemoteAppManager = pThis->mp_RemoteAppManagerState[CallingHostID];
-				if (RemoteAppManager.m_iOnChangeSubscriptionSequence != SubscriptionSequence)
+				// Removing the state of an AppManager that disconnected destroyed this functor too, and the state isn't created again.
+				auto *pRemoteAppManager = pThis->mp_RemoteAppManagerState.f_FindEqual(CallingHostID);
+				if (!pRemoteAppManager || pRemoteAppManager->m_iOnChangeSubscriptionSequence != SubscriptionSequence)
 					co_return {};
 
-				co_await fg_Move(RemoteAppManager.m_fOnChange).f_Destroy();
+				co_await fg_Move(pRemoteAppManager->m_fOnChange).f_Destroy();
 
 				co_return {};
 			}
@@ -151,71 +197,171 @@ namespace NMib::NCloud::NAppManager
 	{
 		auto pThis = m_pThis;
 
-		auto fRemoveRemote = [&](TCMap<CRemoteApplicationKey, TCSet<CStr>> &o_KnownApplications, TCFunction<void (CRemoteApplicationKey const &_Key)> &&_fOnRemove)
-			{
-				for (auto iKnownHosts = o_KnownApplications.f_GetIterator(); iKnownHosts;)
-				{
-					auto &RemoteKey = iKnownHosts.f_GetKey();
+		// Known hosts change only through the AppManagers whose coordination changes this one accepts, the ones its trust gives it as
+		// coordination actors.
+		auto *pRemoteAppManager = pThis->mp_RemoteAppManagerState.f_FindEqual(fg_GetCallingHostID());
+		if (!pRemoteAppManager || !pRemoteAppManager->m_Actor)
+			co_return DMibErrorInstance("Only AppManagers that coordinate updates with this one can remove its known hosts");
 
-					if (!_Group.f_IsEmpty() && RemoteKey.m_Group != _Group)
-						continue;
-					if (!_Application.f_IsEmpty() && RemoteKey.m_VersionManagerApplication != _Application)
-						continue;
-					if (iKnownHosts->f_Remove(_HostID))
-					{
-						if (_fOnRemove)
-							_fOnRemove(RemoteKey);
-						if (iKnownHosts->f_IsEmpty())
-						{
-							iKnownHosts.f_Remove();
-							continue;
-						}
-					}
-					++iKnownHosts;
-				}
-			}
-		;
-		bool bChanged = false;
-		auto &KnowApplicationsState = pThis->mp_State.m_StateDatabase.m_Data["KnownRemoteApplications"];
-		fRemoveRemote
-			(
-				pThis->mp_KnownRemoteApplications
-				, [&](CRemoteApplicationKey const &_RemoteKey)
-				{
-					auto *pDBGroup = KnowApplicationsState.f_GetMember(_RemoteKey.m_Group, EJsonType_Object);
-					decltype(pDBGroup) pDBApplication = nullptr;
-					if (pDBGroup)
-						pDBApplication = pDBGroup->f_GetMember(_RemoteKey.m_VersionManagerApplication, EJsonType_Object);
-					if (pDBApplication && pDBApplication->f_RemoveMember(_HostID))
-					{
-						bChanged = true;
-						if (pDBApplication->f_Object().f_IsEmpty())
-						{
-							pDBGroup->f_RemoveMember(_RemoteKey.m_VersionManagerApplication);
-							if (pDBGroup->f_Object().f_IsEmpty())
-								KnowApplicationsState.f_RemoveMember(_RemoteKey.m_Group);
-						}
-					}
-				}
-			)
-		;
-
-		for (auto &RemoteAppManager : pThis->mp_RemoteAppManagerState)
-			fRemoveRemote(RemoteAppManager.m_KnownApplications, nullptr);
-
-		if (!bChanged)
-			co_return {};
-
-		pThis->mp_State.m_StateDatabase.m_Data["KnownRemoteApplications"].f_RemoveMember(_HostID);
-		co_await pThis->fp_SaveStateDatabase();
+		co_await pThis->fp_RemoveKnownHost(CKnownHostRemoval{.m_Group = fg_Move(_Group), .m_Application = fg_Move(_Application), .m_HostID = fg_Move(_HostID)});
 
 		co_return {};
+	}
+
+	TCFuture<bool> CAppManagerActor::CAppManagerCoordinationInterfaceImplementation::f_HasKnownHost(CStr _Group, CStr _Application, CStr _HostID)
+	{
+		co_return m_pThis->fp_HasKnownHost(CKnownHostRemoval{.m_Group = fg_Move(_Group), .m_Application = fg_Move(_Application), .m_HostID = fg_Move(_HostID)});
+	}
+
+	// --remove-known-host is a manual step for hosts that were taken out of service, run while the AppManagers that should drop the host are
+	// connected to each other. A host that is connected, or that reports an application in the group, is still a member, and removing it would let
+	// coordinated updates of the group proceed without it.
+	CStr CAppManagerActor::fp_CheckKnownHostDecommissioned(CKnownHostRemoval const &_Removal) const
+	{
+		auto &HostID = _Removal.m_HostID;
+
+		if (HostID == mp_State.m_HostID)
+		{
+			for (auto &pApplication : mp_Applications)
+			{
+				CRemoteApplicationKey RemoteKey{pApplication->m_Settings};
+				if (_Removal.f_Matches(RemoteKey))
+					return "Host '{}' is this AppManager, which still runs application '{}' in update group '{}'"_f << HostID << pApplication->m_Name << RemoteKey.m_Group;
+			}
+
+			// The connected AppManagers refuse to remove a host that is connected to them, so only this one would drop it. Only AppManagers whose
+			// coordination actor this one holds are peers; other subscribers, such as environment agents, don't keep known hosts of this one.
+			for (auto &RemoteAppManager : mp_RemoteAppManagerState)
+			{
+				if (RemoteAppManager.m_Actor)
+					return "Host '{}' is this AppManager, which is connected to AppManager '{}'"_f << HostID << RemoteAppManager.f_GetHostID();
+			}
+
+			return {};
+		}
+
+		auto *pRemoteAppManager = mp_RemoteAppManagerState.f_FindEqual(HostID);
+		if (!pRemoteAppManager)
+			return {};
+
+		if (pRemoteAppManager->m_Actor || pRemoteAppManager->m_fOnChange)
+			return "Host '{}' is connected to AppManager '{}', so it hasn't been taken out of service"_f << HostID << mp_State.m_HostID;
+
+		for (auto &AppInfo : pRemoteAppManager->m_AppInfos)
+		{
+			CRemoteApplicationKey RemoteKey{AppInfo.m_AppInfo};
+			if (_Removal.f_Matches(RemoteKey))
+			{
+				return "Host '{}' still reports application '{}' in update group '{}' to AppManager '{}'"_f
+					<< HostID
+					<< pRemoteAppManager->m_AppInfos.fs_GetKey(AppInfo)
+					<< RemoteKey.m_Group
+					<< mp_State.m_HostID
+				;
+			}
+		}
+
+		return {};
+	}
+
+	// Removes the host from the known hosts of this AppManager and from the known hosts that it recorded for the others, and saves the removal.
+	// Changes that add the host and are on their way, and AppManagers that connect while it runs, aren't handled: the command removes it on the
+	// connected AppManagers and then reports the ones that still list it, and is run again for them.
+	TCFuture<void> CAppManagerActor::fp_RemoveKnownHost(CKnownHostRemoval _Removal)
+	{
+		if (mp_State.m_bStoppingApp)
+			co_return DMibErrorInstance("Known hosts can't be removed while the AppManager shuts down");
+
+		if (CStr Error = fp_CheckKnownHostDecommissioned(_Removal); !Error.f_IsEmpty())
+			co_return DMibErrorInstance(Error);
+
+		auto &HostID = _Removal.m_HostID;
+
+		TCSet<CRemoteApplicationKey> RemoveFrom;
+		for (auto &KnownHosts : mp_KnownRemoteApplications)
+		{
+			auto &RemoteKey = mp_KnownRemoteApplications.fs_GetKey(KnownHosts);
+			if (KnownHosts.f_FindEqual(HostID) && _Removal.f_Matches(RemoteKey))
+				RemoveFrom[RemoteKey];
+		}
+
+		// The change tells the other AppManagers which known hosts this one advertises now.
+		TCVector<CAppManagerCoordinationInterface::CAppChange> Changes;
+		for (auto &RemoteKey : RemoveFrom)
+		{
+			fp_RemoveRemoteKnownHost(RemoteKey, HostID);
+
+			auto &Change = Changes.f_Insert().f_Set<CAppManagerCoordinationInterface::EAppChange_RemoveKnownHosts>();
+			Change.m_Group = RemoteKey.m_Group;
+			Change.m_VersionManagerApplication = RemoteKey.m_VersionManagerApplication;
+			Change.m_KnownHosts[HostID];
+		}
+
+		if (!Changes.f_IsEmpty())
+			fp_BroadcastRemoteAppChanges(Changes);
+
+		// The other AppManagers remove the host themselves when the command reaches them, so coordinated updates don't wait for their changes to
+		// agree on the known hosts again. The command runs for a decommissioned host with all involved AppManagers connected and reports those
+		// that still list the host, so an update that a peer refusing the removal doesn't hold isn't a case to order against.
+		bool bRemovedRecorded = false;
+		for (auto &RemoteAppManager : mp_RemoteAppManagerState)
+		{
+			for (auto iKnownHosts = RemoteAppManager.m_KnownApplications.f_GetIterator(); iKnownHosts;)
+			{
+				if (_Removal.f_Matches(iKnownHosts.f_GetKey()) && iKnownHosts->f_Remove(HostID))
+				{
+					bRemovedRecorded = true;
+					if (iKnownHosts->f_IsEmpty())
+					{
+						iKnownHosts.f_Remove();
+						continue;
+					}
+				}
+				++iKnownHosts;
+			}
+		}
+
+		// Coordinated updates waiting for a removed host check the known hosts again only when notified.
+		if (!RemoveFrom.f_IsEmpty() || bRemovedRecorded)
+			fp_OnAppUpdateInfoChange();
+
+		// A failed save fails the command, which can be run again to save the removal. The save is awaited also when nothing was removed here, since
+		// an earlier run of the command can still be saving it.
+		co_await (mp_State.m_StateDatabase.f_Save() % "Failed to save the removed known host");
+
+		co_return {};
+	}
+
+	bool CAppManagerActor::fp_HasKnownHost(CKnownHostRemoval const &_Removal) const
+	{
+		for (auto &KnownHosts : mp_KnownRemoteApplications)
+		{
+			if (KnownHosts.f_FindEqual(_Removal.m_HostID) && _Removal.f_Matches(mp_KnownRemoteApplications.fs_GetKey(KnownHosts)))
+				return true;
+		}
+
+		return false;
+	}
+
+	void CAppManagerActor::fp_RemoveRemoteKnownHost(CRemoteApplicationKey const &_RemoteKey, CStr const &_HostID)
+	{
+		auto *pKnownHosts = mp_KnownRemoteApplications.f_FindEqual(_RemoteKey);
+		if (pKnownHosts && pKnownHosts->f_Remove(_HostID) && pKnownHosts->f_IsEmpty())
+			mp_KnownRemoteApplications.f_Remove(_RemoteKey);
+
+		if (auto *pKnownState = mp_State.m_StateDatabase.m_Data.f_GetMember("KnownRemoteApplications", EJsonType_Object))
+			fg_RemoveStateHost(*pKnownState, _RemoteKey.m_Group, _RemoteKey.m_VersionManagerApplication, _HostID);
 	}
 
 	void CAppManagerActor::CRemoteAppManager::f_Clear()
 	{
 		m_KnownApplications.f_Clear();
 		m_AppInfos.f_Clear();
+	}
+
+	bool CAppManagerActor::CKnownHostRemoval::f_Matches(CRemoteApplicationKey const &_RemoteKey) const
+	{
+		return (m_Group.f_IsEmpty() || _RemoteKey.m_Group == m_Group) && (m_Application.f_IsEmpty() || _RemoteKey.m_VersionManagerApplication == m_Application);
 	}
 
 	EDistributedAppUpdateType CAppManagerActor::CApplication::f_GetUpdateType(bool _bBypassCoordination) const
@@ -352,12 +498,7 @@ namespace NMib::NCloud::NAppManager
 		TCVector<CAppManagerCoordinationInterface::CAppChange> Changes;
 		Changes.f_Insert(fg_Move(AppChange));
 
-		for (auto &RemoteAppManager : mp_RemoteAppManagerState)
-		{
-			if (!RemoteAppManager.m_fOnChange)
-				continue;
-			RemoteAppManager.m_fOnChange(Changes, false).f_DiscardResult();
-		}
+		fp_BroadcastRemoteAppChanges(Changes);
 
 		mp_State.m_StateDatabase.m_Data["KnownRemoteApplications"][_RemoteKey.m_Group][_RemoteKey.m_VersionManagerApplication][_HostID] = true;
 		fp_SaveStateDatabase().f_DiscardResult();
@@ -368,11 +509,16 @@ namespace NMib::NCloud::NAppManager
 		TCVector<CAppManagerCoordinationInterface::CAppChange> Changes;
 		Changes.f_Insert(fg_Move(_Change));
 
+		fp_BroadcastRemoteAppChanges(Changes);
+	}
+
+	void CAppManagerActor::fp_BroadcastRemoteAppChanges(TCVector<CAppManagerCoordinationInterface::CAppChange> const &_Changes)
+	{
 		for (auto &RemoteAppManager : mp_RemoteAppManagerState)
 		{
 			if (!RemoteAppManager.m_fOnChange)
 				continue;
-			RemoteAppManager.m_fOnChange(Changes, false).f_DiscardResult();
+			RemoteAppManager.m_fOnChange(_Changes, false).f_DiscardResult();
 		}
 	}
 

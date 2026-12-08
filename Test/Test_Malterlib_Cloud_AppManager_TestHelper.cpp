@@ -680,6 +680,7 @@ namespace NMib::NCloud
 			Security.m_AllowedIncomingConnectionNamespaces.f_Insert(CAppManagerInterface::mc_pDefaultNamespace);
 			Security.m_AllowedIncomingConnectionNamespaces.f_Insert(CVersionManager::mc_pDefaultNamespace);
 			Security.m_AllowedIncomingConnectionNamespaces.f_Insert(CDistributedAppSensorReporter::mc_pDefaultNamespace);
+			Security.m_AllowedIncomingConnectionNamespaces.f_Insert("com.malterlib/Cloud/AppManagerCoordination");
 
 			co_await Dependencies.m_DistributionManager(&CActorDistributionManager::f_SetSecurity, Security).f_Timeout(State.m_Timeout, "Timed out waiting for set security");
 

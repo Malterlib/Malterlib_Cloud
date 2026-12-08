@@ -10,6 +10,7 @@ namespace NMib::NCloud::NAppManager
 	CAppManagerCoordinationInterface::CAppManagerCoordinationInterface()
 	{
 		DPublishActorFunction(CAppManagerCoordinationInterface::f_RemoveKnownHost);
+		DPublishActorFunction(CAppManagerCoordinationInterface::f_HasKnownHost);
 		DPublishActorFunction(CAppManagerCoordinationInterface::f_SubscribeToAppChanges);
 	}
 
@@ -69,6 +70,15 @@ namespace NMib::NCloud::NAppManager
 		_Stream % m_KnownHosts;
 	}
 	DMibDistributedStreamImplement(CAppManagerCoordinationInterface::CAppChange_AddKnownHosts);
+
+	template <typename tf_CStream>
+	void CAppManagerCoordinationInterface::CAppChange_RemoveKnownHosts::f_Stream(tf_CStream &_Stream)
+	{
+		_Stream % m_Group;
+		_Stream % m_VersionManagerApplication;
+		_Stream % m_KnownHosts;
+	}
+	DMibDistributedStreamImplement(CAppManagerCoordinationInterface::CAppChange_RemoveKnownHosts);
 
 	TCFuture<void> CAppManagerActor::fp_PublishCoordinationInterface()
 	{

@@ -2013,6 +2013,29 @@ void CAppManager_Environment_Tests::f_DoTests()
 		}
 
 		{
+			DMibTestPath("Agent Remove Known Host");
+
+			CStr AgentExecutable;
+			for (auto &File : CFile::fs_FindFiles(AppManagerInfo.m_RootDirectory / ".Environment/TestEnv/Agent/*", EFileAttrib_File, true, false))
+			{
+				if (CFile::fs_GetFileNoExt(File) == "AppManager")
+					AgentExecutable = File;
+			}
+			DMibAssert(AgentExecutable, !=, "");
+
+			auto Result = co_await AppManagerTestHelper.f_LaunchSimple(AgentExecutable, {"--remove-known-host", AppManagerInfo.f_GetHostID()}, CFile::fs_GetPath(AgentExecutable))
+				.f_Timeout(g_Timeout, "Timed out removing known host in agent")
+			;
+			DMibExpect(Result.m_ExitCode, !=, 0u);
+			DMibExpect(Result.f_GetCombinedOut().f_Find("Known hosts are only kept by a running host AppManager"), >=, 0);
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("TestEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_Status, ==, "Running");
+		}
+
+		{
 			DMibTestPath("Stop And Start");
 
 			co_await Interface.f_CallActor(&CAppManagerInterface::f_Stop)("TestApp").f_Timeout(g_Timeout, "Timed out stopping application");

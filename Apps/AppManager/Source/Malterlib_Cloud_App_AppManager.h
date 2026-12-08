@@ -698,6 +698,7 @@ namespace NMib::NCloud::NAppManager
 		struct CAppManagerCoordinationInterfaceImplementation : public CAppManagerCoordinationInterface
 		{
 			TCFuture<void> f_RemoveKnownHost(CStr _Group, CStr _Application, CStr _HostID) override;
+			TCFuture<bool> f_HasKnownHost(CStr _Group, CStr _Application, CStr _HostID) override;
 			auto f_SubscribeToAppChanges(TCActorFunctorWithID<TCFuture<void> (TCVector<CAppChange> _Changes, bool _bInitial)> _fOnChange) -> TCFuture<TCActorSubscriptionWithID<>> override;
 
 			DMibDelegatedActorImplementation(CAppManagerActor);
@@ -737,6 +738,15 @@ namespace NMib::NCloud::NAppManager
 			void f_Format(tf_CStr &o_Str) const;
 
 			EDistributedAppUpdateType m_UpdateType = EDistributedAppUpdateType_Independent;
+		};
+
+		struct CKnownHostRemoval
+		{
+			bool f_Matches(CRemoteApplicationKey const &_RemoteKey) const;
+
+			CStr m_Group;
+			CStr m_Application;
+			CStr m_HostID;
 		};
 
 		struct CRemoteAppManager
@@ -1397,12 +1407,17 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_SubscribeCoordinationInterface();
 		TCFuture<void> fp_NewRemoteAppManager(CStr _HostID, TCDistributedActor<CAppManagerCoordinationInterface> _Actor);
 		void fp_NewRemoteKnownApplication(CRemoteApplicationKey const &_RemoteKey, CStr const &_HostID);
+		void fp_RemoveRemoteKnownHost(CRemoteApplicationKey const &_RemoteKey, CStr const &_HostID);
+		CStr fp_CheckKnownHostDecommissioned(CKnownHostRemoval const &_Removal) const;
+		TCFuture<void> fp_RemoveKnownHost(CKnownHostRemoval _Removal);
+		bool fp_HasKnownHost(CKnownHostRemoval const &_Removal) const;
 		void fp_SendInitialInfoToRemoteAppManager(CRemoteAppManager &_AppManager);
 		void fp_OnAppUpdateInfoChange(TCSharedPointer<CApplication> const &_pApplication);
 		void fp_OnAppUpdateInfoChange();
 		void fp_SendAppToRemoteAppManagers(TCSharedPointer<CApplication> const &_pApplication);
 		void fp_SendRemovedAppToRemoteAppManagers(TCSharedPointer<CApplication> const &_pApplication);
 		void fp_BroadcastRemoteAppChange(CAppManagerCoordinationInterface::CAppChange &&_Change);
+		void fp_BroadcastRemoteAppChanges(TCVector<CAppManagerCoordinationInterface::CAppChange> const &_Changes);
 
 		void fp_AppLaunchStateChanged(TCSharedPointer<CApplication> const &_pApplication, CStr const &_State, CAppManagerInterface::EStatusSeverity _Severity);
 		void fp_AppEncryptionStateChanged(TCSharedPointer<CApplication> const &_pApplication, bool _bEncrypted);
@@ -1429,7 +1444,7 @@ namespace NMib::NCloud::NAppManager
 				, TCFunctionMutable<bool (TCPromise<void> &_Promise)> _fEvalState
 				, CStr _RemoteFailError
 				, CStr _TimeoutError
-				, CStr _DisconnectedError
+				, CStr _KnownHostsTimeoutError
 				, bool _bIgnoreFailed = false
 			)
 			-> TCFuture<void>
