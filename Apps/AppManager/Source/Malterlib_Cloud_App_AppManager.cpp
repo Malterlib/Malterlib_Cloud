@@ -581,11 +581,29 @@ namespace NMib::NCloud::NAppManager
 					Settings.m_VersionManagerApplication = pValue->f_String();
 				if (auto pValue = ApplicationJson.f_GetMember("LastInstalledVersion", EJsonType_Object))
 					Application.m_LastInstalledVersion = CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pValue);
+				// An earlier AppManager could install a version without a time. Update selection orders versions by time, so such a version
+				// gets the earliest time, which keeps it older than every offered build, as that AppManager took it. No build is published with
+				// the earliest time, so it doesn't match an offered build. An explicit update that failed before it got the time of its version
+				// is loaded with that time too, so after a restart the failed-version field leaves it out like other failed attempts that aren't
+				// newer than the installed build; its error stays recorded. The information of an absent version, like the installed version of
+				// an application without a package, keeps its absent time.
+				auto fVersionInfoFromJson = [](auto const &_Json, CVersionManager::CVersionIDAndPlatform const &_Version)
+					{
+						auto VersionInfo = CVersionManager::CVersionInformation::fs_FromJson(_Json);
+						if (!VersionInfo.m_Time.f_IsValid() && _Version.f_IsValid())
+							VersionInfo.m_Time = CTimeConvert::fs_FromUnixMilliseconds(0);
+						return VersionInfo;
+					}
+				;
+
 				if (auto pValue = ApplicationJson.f_GetMember("LastInstalledVersionInfo", EJsonType_Object))
-					Application.m_LastInstalledVersionInfo = CVersionManager::CVersionInformation::fs_FromJson(*pValue);
+					Application.m_LastInstalledVersionInfo = fVersionInfoFromJson(*pValue, Application.m_LastInstalledVersion);
 
 				// An earlier AppManager records a self-update without a version from a package without version info and without a time for an
-				// explicit version. Both saved the build they installed as the installed version before the restart.
+				// explicit version. Such a record names no build of its own, so it is reported against the build that AppManager saved as
+				// installed before the restart, also when that AppManager didn't read the version of a package it installed from file and kept the
+				// previous build there. A record with the time of an offer that the version manager replaced under the same ID before the download
+				// is matched by that ID and time like any other, since builds have no identity beyond them.
 				if (PendingSelfUpdate.m_Name == Name && (!PendingSelfUpdate.m_VersionID.f_IsValid() || !PendingSelfUpdate.m_VersionTime.f_IsValid()))
 				{
 					PendingSelfUpdate.m_VersionID = Application.m_LastInstalledVersion;
@@ -599,14 +617,14 @@ namespace NMib::NCloud::NAppManager
 					Application.m_LastInstalledVersionFinished = Application.m_LastInstalledVersion;
 
 				if (auto pValue = ApplicationJson.f_GetMember("LastInstalledVersionInfoFinished", EJsonType_Object))
-					Application.m_LastInstalledVersionInfoFinished = CVersionManager::CVersionInformation::fs_FromJson(*pValue);
+					Application.m_LastInstalledVersionInfoFinished = fVersionInfoFromJson(*pValue, Application.m_LastInstalledVersionFinished);
 				else
 					Application.m_LastInstalledVersionInfoFinished = Application.m_LastInstalledVersionInfo;
 
 				if (auto pValue = ApplicationJson.f_GetMember("LastTriedInstalledVersion", EJsonType_Object))
 					Application.m_LastTriedInstalledVersion = CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pValue);
 				if (auto pValue = ApplicationJson.f_GetMember("LastTriedInstalledVersionInfo", EJsonType_Object))
-					Application.m_LastTriedInstalledVersionInfo = CVersionManager::CVersionInformation::fs_FromJson(*pValue);
+					Application.m_LastTriedInstalledVersionInfo = fVersionInfoFromJson(*pValue, Application.m_LastTriedInstalledVersion);
 				if (auto pValue = ApplicationJson.f_GetMember("LastTriedInstalledVersionError", EJsonType_String))
 					Application.m_LastTriedInstalledVersionError = pValue->f_String();
 				if (auto pValue = ApplicationJson.f_GetMember("LowPortExecutablesToGrant", EJsonType_Object))
@@ -618,6 +636,7 @@ namespace NMib::NCloud::NAppManager
 					}
 				}
 
+				// Every version that version managers have offered has a time, so an offer that an earlier AppManager saved has one too.
 				if (auto pValue = ApplicationJson.f_GetMember("NewestUnconditionalVersion", EJsonType_Object))
 					Application.m_NewestUnconditionalVersion = CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pValue);
 				if (auto pValue = ApplicationJson.f_GetMember("NewestUnconditionalVersionInfo", EJsonType_Object))
@@ -667,7 +686,7 @@ namespace NMib::NCloud::NAppManager
 					Application.m_LastMigratedVersion = bInstalledVersionMigrated ? Application.m_LastInstalledVersion : Application.m_LastInstalledVersionFinished;
 
 				if (auto pValue = ApplicationJson.f_GetMember("LastMigratedVersionInfo", EJsonType_Object))
-					Application.m_LastMigratedVersionInfo = CVersionManager::CVersionInformation::fs_FromJson(*pValue);
+					Application.m_LastMigratedVersionInfo = fVersionInfoFromJson(*pValue, Application.m_LastMigratedVersion);
 				else
 					Application.m_LastMigratedVersionInfo = bInstalledVersionMigrated ? Application.m_LastInstalledVersionInfo : Application.m_LastInstalledVersionInfoFinished;
 

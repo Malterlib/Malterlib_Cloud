@@ -44,6 +44,14 @@ namespace NMib::NCloud::NAppManager
 		if (!bFoundAllTags)
 			return false;
 
+		// An absent version, like the tried version of an application that no update has tried, isn't newer than any.
+		if (!_LeftVersion.f_IsValid())
+			return false;
+
+		// An earlier AppManager could install an application without a version, from a package without version info.
+		if (!_RightVersion.f_IsValid())
+			return true;
+
 		if
 		(
 			_LeftVersion.m_VersionID.m_Branch == _RightVersion.m_VersionID.m_Branch
@@ -53,10 +61,11 @@ namespace NMib::NCloud::NAppManager
 			return false;
 		}
 
-		// Match the version ordering in fp_FindVersion so the reported failure is relevant to the available update.
+		// Match the version ordering in fp_FindVersion so the reported failure is relevant to the available update. Recorded versions have a
+		// valid time: startup gives a version that an earlier AppManager recorded without one the earliest time.
 		bool bHigherOnSameBranch = _LeftVersion.m_VersionID.m_Branch == _RightVersion.m_VersionID.m_Branch && _LeftVersion.m_VersionID > _RightVersion.m_VersionID;
 
-		if (!bHigherOnSameBranch && _RightVersionInfo.m_Time.f_IsValid() && _LeftVersionInfo.m_Time < _RightVersionInfo.m_Time)
+		if (!bHigherOnSameBranch && _LeftVersionInfo.m_Time < _RightVersionInfo.m_Time)
 			return false;
 
 		return true;
@@ -190,6 +199,8 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
+		// Any version is newer than none, which an earlier AppManager could install from a package without version info. An installed version
+		// has a valid time: startup gives one that an earlier AppManager installed without a time the earliest time.
 		CStr NotNewerError;
 		if
 		(
@@ -202,7 +213,7 @@ namespace NMib::NCloud::NAppManager
 			else
 				NotNewerError = "No newer version with the required tags and in the same branch as the currently installed version was found";
 		}
-		else if (!fIsHigherOnSameBranch(VersionID) && CurrentVersionInfo.m_Time.f_IsValid() && o_VersionInfo.m_Time < CurrentVersionInfo.m_Time)
+		else if (CurrentVersionID.f_IsValid() && !fIsHigherOnSameBranch(VersionID) && o_VersionInfo.m_Time < CurrentVersionInfo.m_Time)
 			NotNewerError = fg_Format("The selected version {} was older than the currently installed version", VersionID);
 
 		if (!NotNewerError.f_IsEmpty())

@@ -242,9 +242,10 @@ namespace NMib::NCloud::NAppManager
 
 			// A copied package can have different file times from the uploaded build. Preserve the recorded installed time for the same version
 			// so the copy's file times do not change its ordering. A build replaced under the same version ID is identified by that ID, so a
-			// package of the replacement keeps the installed time too.
+			// package of the replacement keeps the installed time too. Startup gives a version that an earlier AppManager installed without a time
+			// the earliest time, which no build is published with, so such a version takes the time of the package instead.
 			auto &Installed = *State.m_pApplication;
-			if (PackageInfo.m_VersionID == Installed.m_LastInstalledVersion)
+			if (PackageInfo.m_VersionID == Installed.m_LastInstalledVersion && Installed.m_LastInstalledVersionInfo.m_Time != CTimeConvert::fs_FromUnixMilliseconds(0))
 				PackageInfo.m_VersionInfo.m_Time = Installed.m_LastInstalledVersionInfo.m_Time;
 
 			// The versions of another application don't compare with those the update source offers. A package that CloudClient published

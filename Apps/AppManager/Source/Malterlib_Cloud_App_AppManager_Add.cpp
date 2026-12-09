@@ -735,17 +735,37 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		TCSharedPointer<CStr> pDeletePath = fg_Construct();
+		TCSharedPointer<bool> pAddSucceeded = fg_Construct(false);
 		CStr SourcePath;
 
-		auto CleanupDownload = g_BlockingActorSubscription / [pDeletePath]
+		auto CleanupDownload = g_BlockingActorSubscription / [pDeletePath, pAddSucceeded]
 			{
 				if (!*pDeletePath)
 					return;
 
 				try
 				{
+					CStr DownloadRoot = CFile::fs_GetPath(*pDeletePath);
+
+					// A successful add still holds the name of the application, so no other add downloads into the root, which can also hold
+					// the download of an earlier add that a restart interrupted. The cleanup of a failed add that still runs as a retry succeeds
+					// can make this deletion fail, which is logged; the next downloaded update removes the download root with its own download.
+					if (*pAddSucceeded)
+					{
+						if (CFile::fs_FileExists(DownloadRoot))
+							CFile::fs_DeleteDirectoryRecursive(DownloadRoot);
+
+						return;
+					}
+
 					if (CFile::fs_FileExists(*pDeletePath))
 						CFile::fs_DeleteDirectoryRecursive(*pDeletePath);
+
+					// The name of the application is free again before the cleanup of a failed add runs, so a retry of the add can download into
+					// the root meanwhile. The root is removed only when it is empty. A retry that starts right as the root is removed fails and
+					// can be run again: administrators retry a failed add after it reported its failure.
+					if (CFile::fs_FileExists(DownloadRoot) && CFile::fs_FindFiles(DownloadRoot / "*", EFileAttrib_File | EFileAttrib_Directory).f_IsEmpty())
+						CFile::fs_DeleteDirectory(DownloadRoot);
 				}
 				catch (CExceptionFile const &_Exception)
 				{
@@ -779,6 +799,9 @@ namespace NMib::NCloud::NAppManager
 				DownloadDirectoryRoot = Directory / "TempVersionDownload";
 			CStr DownloadDirectory = DownloadDirectoryRoot / fg_FastRandomID();
 
+			// A download that fails or is refused, like one of a version without a time, leaves no files behind.
+			*pDeletePath = DownloadDirectory;
+
 			// The close of encrypted storage waits for the download into the environment storage, whose writes resolve their paths by name.
 			TCSharedPointer<CEnvironment> pDownloadStagingEnvironment;
 			auto EndDownloadStaging = g_OnScopeExit / [&pDownloadStagingEnvironment]
@@ -807,7 +830,6 @@ namespace NMib::NCloud::NAppManager
 				fApplyVersion(VersionID, VersionInfo);
 			}
 
-			*pDeletePath = DownloadDirectoryRoot;
 			SourcePath = DownloadDirectory;
 		}
 
@@ -1075,7 +1097,7 @@ namespace NMib::NCloud::NAppManager
 							AllowExist[Directory + "/.home"];
 							AllowExist[Directory + "/.tmp"];
 							if (!pDeletePath->f_IsEmpty())
-								AllowExist[*pDeletePath];
+								AllowExist[CFile::fs_GetPath(*pDeletePath)];
 							CStr Output = fsp_UnpackApplication
 								(
 									RootDirectory
@@ -1128,7 +1150,10 @@ namespace NMib::NCloud::NAppManager
 			co_return Auditor.f_Exception(fg_Format("Application '{}' would share the environment storage of application '{}'", pApplication->m_Name, Sharing));
 
 		if (CleanupDownload)
+		{
+			*pAddSucceeded = true;
 			co_await CleanupDownload->f_Destroy();
+		}
 
 		pApplication->m_Files = fg_Move(Files);
 
