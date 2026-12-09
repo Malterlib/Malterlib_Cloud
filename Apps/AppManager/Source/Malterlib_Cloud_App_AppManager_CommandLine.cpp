@@ -369,7 +369,10 @@ namespace NMib::NCloud::NAppManager
 						{
 							"Names"_o= _o["--from-file"]
 							, "Default"_o= false
-							, "Description"_o= "Install the application from a local file or directory instead of downloading from version manager."
+							, "Description"_o= "Install the application from a local file or directory instead of downloading from version manager.\n"
+							"The package must contain version info: VersionInfo.json, or a single file named *VersionInfo.json, in the root of a directory, "
+							"or the first file named *VersionInfo.json in an archive. A directory that holds only one .tar, .tar.gz or .tar.zst "
+							"file is read as that archive."
 						}
 						, "EncryptionStorage?"_o=
 						{
@@ -468,7 +471,7 @@ namespace NMib::NCloud::NAppManager
 						{
 							"Type"_o= COneOfType{COneOf{nullptr}, ""}
 							, "Description"_o= "The files needed to run the application.\n"
-							"Can be a version manager application name, a directory, a tar.gz file or null. Will look for version manager applications"
+							"Can be a version manager application name, a directory, a .tar, .tar.gz or .tar.zst file or null. Will look for version manager applications"
 							" by default. Specify --from-file to look for the package on disk. Specifying null will add a application with no package. "
 							"Useful for example when you want to have an encrypted container shared between several applications."
 						}
@@ -818,7 +821,10 @@ namespace NMib::NCloud::NAppManager
 			(
 				{
 					"Names"_o= _o["--application-update-from-file"]
-					, "Description"_o= "Update the application package from file."
+					, "Description"_o= "Update the application package from file.\n"
+					"The package must contain version info: VersionInfo.json, or a single file named *VersionInfo.json, in the root of a directory, "
+					"or the first file named *VersionInfo.json in an archive. A directory that holds only one .tar, .tar.gz or .tar.zst file is "
+					"read as that archive."
 					, "Options"_o=
 					{
 						"Name"_o=
@@ -844,7 +850,7 @@ namespace NMib::NCloud::NAppManager
 						{
 							"Type"_o= ""
 							, "Description"_o= "The files needed to run the application.\n"
-							"Can be a directory, or a tar.gz file."
+							"Can be a directory, or a .tar, .tar.gz or .tar.zst file."
 						}
 					}
 				}
