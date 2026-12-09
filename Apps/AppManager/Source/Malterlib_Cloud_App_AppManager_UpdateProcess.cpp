@@ -1237,10 +1237,7 @@ namespace NMib::NCloud::NAppManager
 		bool bNeedsEncryption = false;
 		if (!State.m_pApplication->f_DependenciesSatisfied(Message, Severity, bNeedsEncryption))
 		{
-			if (State.m_VersionID.f_IsValid())
-				State.m_fOnInfo(fg_Format("Application was successfully updated to version {}. Launch skipped because of missing dependency: {}", State.m_VersionID, Message));
-			else
-				State.m_fOnInfo(fg_Format("Application was successfully updated. Launch skipped because of missing dependency: {}", Message));
+			State.m_fOnInfo(fg_Format("Application was successfully updated to version {}. Launch skipped because of missing dependency: {}", State.m_VersionID, Message));
 
 			fp_SetAppLaunchStatus(State.m_pApplication, Message, Severity);
 
@@ -1271,10 +1268,7 @@ namespace NMib::NCloud::NAppManager
 				co_return DMibErrorInstance(AppLaunchResult.m_StartupError);
 		}
 
-		if (State.m_VersionID.f_IsValid())
-			State.m_fOnInfo(fg_Format("Application was successfully updated to version {}", State.m_VersionID));
-		else
-			State.m_fOnInfo("Application was successfully updated");
+		State.m_fOnInfo(fg_Format("Application was successfully updated to version {}", State.m_VersionID));
 
 		co_return AppLaunchResult.m_bQuitManager;
 	}
