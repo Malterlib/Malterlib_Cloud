@@ -190,7 +190,8 @@ namespace NMib::NCloud::NCloudClient
 							"Names"_o= _o["--time"]
 							, "Default"_o= CTime()
 							, "Description"_o= "The time for this version.\n"
-							"By default the time will be deduced from the modification time of the directory or file uploaded.\n"
+							"By default the time is the modification time of the file uploaded, or of the newest file in the directory uploaded. "
+							"A directory without files needs this option.\n"
 						}
 						, "Force?"_o=
 						{
@@ -829,6 +830,7 @@ namespace NMib::NCloud::NCloudClient
 							DMibError(fg_Format("Source specified does not exist: {}", Source));
 						if (CFile::fs_FileExists(Source, EFileAttrib_File))
 							return CFile::fs_GetWriteTime(Source);
+						// The search skips directories it can't list, as the upload does: the uploading account can read what it uploads.
 						CFile::CFindFilesOptions FindOptions{Source + "/*", true};
 						FindOptions.m_AttribMask = EFileAttrib_File;
 						CTime ReturnTime;
@@ -843,6 +845,9 @@ namespace NMib::NCloud::NCloudClient
 					% "Failed to deduce backup time"
 				)
 			;
+
+			if (!Time.f_IsValid())
+				co_return DMibErrorInstance("Cannot deduce the time of the version, since '{}' contains no files. Specify it with --time."_f << Source);
 		}
 
 		co_await fp_VersionManager_SubscribeToServers().f_Timeout(mp_Timeout, "Timed out waiting for subscriptions for version managers");
