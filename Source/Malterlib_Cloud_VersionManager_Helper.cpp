@@ -571,34 +571,41 @@ namespace NMib::NCloud
 				pState->m_Launch(&CProcessLaunchActor::f_LaunchSimple, fg_Move(Launch))
 				+ g_Dispatch(BlockingActorCheckout) / [=]() -> CPackageInfo
 				{
-					auto Files = CFile::fs_FindFiles(_SourceDirectory + "/*VersionInfo.json", EFileAttrib_File, false);
-					if (Files.f_IsEmpty())
-						DMibError("No VersionInfo.json file found in package source directory");
-					if (Files.f_GetLen() > 1)
-						DMibError("Several VersionInfo.json file found in package source directory");
-
-					CStr VersionInfoFile = Files[0];
-					CEJsonSorted VersionInfoJson = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(VersionInfoFile, true), VersionInfoFile);
-
-					CPackageInfo PackageInfo = fg_ExtractPackageInfo(VersionInfoJson);
-
-					{
-						CFile::CFindFilesOptions FindOptions{_SourceDirectory + "/*", true};
-						FindOptions.m_AttribMask = EFileAttrib_File;
-						CTime Newest;
-						for (auto &FoundFile : CFile::fs_FindFiles(FindOptions))
-						{
-							auto FoundTime = CFile::fs_GetWriteTime(FoundFile.m_Path);
-							if (!Newest.f_IsValid() || FoundTime > Newest)
-								Newest = FoundTime;
-						}
-						PackageInfo.m_VersionInfo.m_Time = CTimeConvert::fs_FromUnixMilliseconds(CTimeConvert(Newest).f_UnixMilliseconds());
-					}
-					return PackageInfo;
+					return fs_GetSourcePackageInfo(_SourceDirectory);
 				}
 			)
 		;
 
 		co_return fg_Move(PackageInfo);
+	}
+
+	// The package info of a package created from _SourceDirectory, which f_CreatePackage returns. Blocks on file I/O and throws when the directory
+	// doesn't have exactly one VersionInfo.json.
+	auto CVersionManagerHelper::fs_GetSourcePackageInfo(NStr::CStr const &_SourceDirectory) -> CPackageInfo
+	{
+		auto Files = CFile::fs_FindFiles(_SourceDirectory + "/*VersionInfo.json", EFileAttrib_File, false);
+		if (Files.f_IsEmpty())
+			DMibError("No VersionInfo.json file found in package source directory");
+		if (Files.f_GetLen() > 1)
+			DMibError("Several VersionInfo.json file found in package source directory");
+
+		CStr VersionInfoFile = Files[0];
+		CEJsonSorted VersionInfoJson = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(VersionInfoFile, true), VersionInfoFile);
+
+		CPackageInfo PackageInfo = fg_ExtractPackageInfo(VersionInfoJson);
+
+		{
+			CFile::CFindFilesOptions FindOptions{_SourceDirectory + "/*", true};
+			FindOptions.m_AttribMask = EFileAttrib_File;
+			CTime Newest;
+			for (auto &FoundFile : CFile::fs_FindFiles(FindOptions))
+			{
+				auto FoundTime = CFile::fs_GetWriteTime(FoundFile.m_Path);
+				if (!Newest.f_IsValid() || FoundTime > Newest)
+					Newest = FoundTime;
+			}
+			PackageInfo.m_VersionInfo.m_Time = CTimeConvert::fs_FromUnixMilliseconds(CTimeConvert(Newest).f_UnixMilliseconds());
+		}
+		return PackageInfo;
 	}
 }
