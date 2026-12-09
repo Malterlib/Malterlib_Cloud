@@ -189,8 +189,9 @@ namespace NMib::NCloud::NCloudClient
 						{
 							"Names"_o= _o["--time"]
 							, "Default"_o= CTime()
-							, "Description"_o= "The time for this version.\n"
-							"By default the time will be deduced from the modification time of the directory or file uploaded.\n"
+							, "Description"_o= "Set the timestamp for this version.\n"
+							"CloudClient uses the file's modification time or the latest modification time it finds when scanning the directory. "
+							"Specify --time if the scan finds no files.\n"
 						}
 						, "Force?"_o=
 						{
@@ -843,6 +844,9 @@ namespace NMib::NCloud::NCloudClient
 					% "Failed to deduce backup time"
 				)
 			;
+
+			if (!Time.f_IsValid())
+				co_return DMibErrorInstance("Cannot determine the version timestamp for '{}'. No files were found. Specify --time."_f << Source);
 		}
 
 		co_await fp_VersionManager_SubscribeToServers().f_Timeout(mp_Timeout, "Timed out waiting for subscriptions for version managers");
