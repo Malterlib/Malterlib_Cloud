@@ -536,7 +536,11 @@ namespace NMib::NCloud
 			if (_DestinationFileName.f_EndsWith(".tar.gz"))
 				Params.f_Insert({"--options", "gzip:compression-level={}"_f << _CompressionLevel});
 			else if (_DestinationFileName.f_EndsWith(".tar.zst"))
-				Params.f_Insert({"--options", "zstd:compression-level={}"_f << _CompressionLevel});
+			{
+				// A worker per core needs memory for each window, a few tens of MB at the levels used. The tests share one package per deployment,
+				// so only suites that start together on a new deployment compress at the same time.
+				Params.f_Insert({"--options", "zstd:compression-level={},zstd:threads=0"_f << _CompressionLevel});
+			}
 
 			Params.f_Insert("-caf");
 		}
