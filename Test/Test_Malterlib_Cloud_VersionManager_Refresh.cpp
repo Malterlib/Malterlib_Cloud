@@ -611,6 +611,66 @@ void CVersionManager_Refresh_Tests::f_DoTests()
 			// The important thing is that the refresh completes without crashing
 		}
 
+		{
+			DMibTestPath("UploadWithoutTime");
+			CVersionManager::CVersionIDAndPlatform VersionID;
+			VersionID.m_VersionID.m_Branch = State.m_PackageInfo.m_VersionID.m_VersionID.m_Branch;
+			VersionID.m_VersionID.m_Major = 9;
+			VersionID.m_VersionID.m_Minor = 0;
+			VersionID.m_VersionID.m_Revision = 0;
+			VersionID.m_Platform = State.m_PackageInfo.m_VersionID.m_Platform;
+
+			CVersionManager::CVersionInformation VersionInfo;
+			VersionInfo.m_Configuration = "Release";
+
+			auto Result = co_await State.m_VersionManagerHelper.f_Upload(State.m_VersionManager, "TestApp", VersionID, VersionInfo, State.m_TestAppArchive).f_Wrap();
+			bool bUploaded = !!Result;
+			DMibAssertFalse(bUploaded);
+			DMibExpectTrue(Result.f_GetExceptionStr().f_Find("The version has no valid time") >= 0);
+
+			auto Versions = co_await fg_CallSafe(fListVersions, "TestApp");
+			DMibExpectFalse(Versions.m_Versions["TestApp"].f_Exists(VersionID));
+		}
+
+		{
+			DMibTestPath("CloudClientUploadOfEmptyDirectory");
+			CVersionManager::CVersionID VersionID = State.m_PackageInfo.m_VersionID.m_VersionID;
+			VersionID.m_Major = 10;
+
+			// Directories have times too, but only files give the time of a directory upload
+			CStr EmptyDirectory = AppManagerTestHelper.f_RootDirectory() / "EmptyVersion";
+			co_await
+				(
+					g_Dispatch / [EmptyDirectory]
+					{
+						CFile::fs_CreateDirectory(EmptyDirectory / "EmptySubdirectory");
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating directory")
+			;
+
+			auto Result = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					State.m_CloudClientDirectory / "MalterlibCloud"
+					,
+					{
+						"--version-manager-upload-version"
+						, "--application"
+						, "TestApp"
+						, "--version"
+						, CStr("{}"_f << VersionID)
+						, "--platform"
+						, State.m_PackageInfo.m_VersionID.m_Platform
+						, EmptyDirectory
+					}
+					, State.m_CloudClientDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out uploading version")
+			;
+			DMibExpect(Result.m_ExitCode, !=, 0u);
+			DMibExpectTrue(Result.f_GetCombinedOut().f_Find("contains no files. Specify it with --time.") >= 0);
+		}
+
 		co_return {};
 	};
 

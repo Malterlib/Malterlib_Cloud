@@ -113,6 +113,10 @@ namespace NMib::NCloud::NVersionManager
 		if (!CVersionManager::fs_IsValidPlatform(_Params.m_VersionIDAndPlatform.m_Platform))
 			co_return Auditor.f_Exception({"Invalid version platform format", "(start upload version)"});
 
+		// Subscribers order versions by time.
+		if (!_Params.m_VersionInfo.m_Time.f_IsValid())
+			co_return Auditor.f_Exception({"The version has no valid time", "(start upload version)"});
+
 		if (_Params.m_QueueSize > mcp_MaxQueueSize)
 			co_return Auditor.f_Exception("Queue size larger than maximum allowed");
 
