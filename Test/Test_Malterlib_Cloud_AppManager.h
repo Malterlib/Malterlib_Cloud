@@ -168,6 +168,7 @@ namespace NMib::NCloud
 
 	private:
 		CFutureCoroutineContextOnResumeScopeAwaiter fp_CheckDestroyedOnResume() const;
+		TCFuture<void> fp_SetupCloudClientTrust();
 		TCVector<CStr> fp_AppManagerParams() const;
 	};
 }
