@@ -536,7 +536,10 @@ namespace NMib::NCloud
 			if (_DestinationFileName.f_EndsWith(".tar.gz"))
 				Params.f_Insert({"--options", "gzip:compression-level={}"_f << _CompressionLevel});
 			else if (_DestinationFileName.f_EndsWith(".tar.zst"))
-				Params.f_Insert({"--options", "zstd:compression-level={}"_f << _CompressionLevel});
+			{
+				// Ask libarchive to choose the zstd worker count from the available processors.
+				Params.f_Insert({"--options", "zstd:compression-level={},zstd:threads=0"_f << _CompressionLevel});
+			}
 
 			Params.f_Insert("-caf");
 		}
