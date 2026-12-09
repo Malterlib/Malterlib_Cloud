@@ -31,6 +31,145 @@ namespace
 
 namespace NMib::NCloud
 {
+	namespace
+	{
+		// Packaging the test application takes over a second of CPU, so the suites of a test deployment share one package of the same files, which
+		// the identity, size and write time of each file tell apart without reading the files.
+		// Suites run in processes of their own at the same time. Each links the package it uses to _DestinationFile, so the suite that publishes
+		// the package of a new deployment can delete the packages of earlier ones while other suites still use them. A suite that misses the
+		// package writes it to a temporary file and publishes it only when no other suite did, so the package of a deployment doesn't change once
+		// published. A suite stopped while it packages leaves its temporary file, which the next run of the suite doesn't reuse. The package
+		// info is read from the deployed files afterwards, so a deployment that lands during the setup of a suite, which isn't a normal path,
+		// can give it the info of the newer files. One account runs the tests of a deployment, so suites can write the cache that others created.
+		TCFuture<CVersionManagerHelper::CPackageInfo> fg_CreateTestAppPackage(CVersionManagerHelper _VersionManagerHelper, CStr _SourceDirectory, CStr _DestinationFile)
+		{
+			CStr CacheDirectory = CFile::fs_GetPath(_SourceDirectory) / ".PackageCache";
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			auto [CacheFile, bLinked] = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [_SourceDirectory, CacheDirectory, _DestinationFile]() -> TCTuple<CStr, bool>
+					{
+						// The archive also holds the directories and the type and permissions of each entry. A deployment writes a changed file to a
+						// new file that replaces it, also when it keeps the size and write time, so the identity of the file changes with its contents
+						// without reading them.
+						CFile::CFindFilesOptions FindOptions{_SourceDirectory + "/*", true};
+						FindOptions.m_AttribMask = EFileAttrib_File | EFileAttrib_Directory;
+
+						TCMap<CStr, CStr> Files;
+						for (auto &File : CFile::fs_FindFiles(FindOptions))
+						{
+							CStr Entry = "{}"_f << uint64(CFile::fs_GetAttributesOnLink(File.m_Path));
+							if (File.m_Attribs & EFileAttrib_File)
+							{
+								auto Identifier = CFile::fs_GetUniqueIdentifierOnLink(File.m_Path);
+								Entry
+									+= " {} {} {} {} {}"_f
+									<< CFile::fs_GetFileSize(File.m_Path)
+									<< NTime::CTimeConvert(CFile::fs_GetWriteTime(File.m_Path)).f_UnixMilliseconds()
+									<< Identifier.m_VolumeID
+									<< uint64(Identifier.m_FileID >> 64)
+									<< uint64(Identifier.m_FileID)
+								;
+							}
+							Files[File.m_Path] = Entry;
+						}
+
+						CStr Fingerprint;
+						for (auto &File : Files)
+							Fingerprint += "{} {}\n"_f << Files.fs_GetKey(File) << File;
+
+						CStr CacheFile = CacheDirectory / (NCryptography::CHash_SHA256::fs_DigestFromData(Fingerprint.f_GetStr(), Fingerprint.f_GetLen()).f_GetString() + ".tar.zst");
+
+						CFile::fs_CreateDirectory(CacheDirectory);
+
+						// A missing package, also one that a suite publishing a newer deployment deleted, is packaged again
+						try
+						{
+							CFile::fs_CreateHardLink(CacheFile, _DestinationFile);
+							return {CacheFile, true};
+						}
+						catch (NFile::CExceptionFile const &)
+						{
+							return {CacheFile, false};
+						}
+					}
+				)
+			;
+
+			if (!bLinked)
+			{
+				CStr TempFile = CacheDirectory / ("Temp{}.tar.zst"_f << NCryptography::fg_FastRandomID());
+				auto PackageResult = co_await _VersionManagerHelper.f_CreatePackage(_SourceDirectory, TempFile, 4).f_Wrap();
+
+				co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [TempFile, CacheFile, CacheDirectory, _DestinationFile, bPackaged = !!PackageResult]
+						{
+							auto RemoveTempFile = g_OnScopeExit / [TempFile]
+								{
+									try
+									{
+										if (CFile::fs_FileExists(TempFile))
+											CFile::fs_DeleteFile(TempFile);
+									}
+									catch (NFile::CExceptionFile const &_Exception)
+									{
+										DMibLogWithCategory(Test, Info, "Failed to delete temporary package: {}", _Exception.f_GetErrorStr());
+									}
+								}
+							;
+
+							if (!bPackaged)
+								return;
+
+							CFile::fs_CreateHardLink(TempFile, _DestinationFile);
+
+							// The package of another suite that published first stays, since suites can be using it
+							try
+							{
+								CFile::fs_CreateHardLink(TempFile, CacheFile);
+							}
+							catch (NFile::CExceptionFile const &_Exception)
+							{
+								DMibLogWithCategory(Test, Info, "Not publishing the package, which another suite published: {}", _Exception.f_GetErrorStr());
+							}
+
+							// Packages of earlier deployments are no longer used. Temporary files belong to suites that are still packaging.
+							for (auto &File : CFile::fs_FindFiles(CacheDirectory / "*.tar.zst", EFileAttrib_File, false))
+							{
+								if (File == CacheFile || CFile::fs_GetFile(File).f_StartsWith("Temp"))
+									continue;
+
+								try
+								{
+									CFile::fs_DeleteFile(File);
+								}
+								catch (NFile::CExceptionFile const &_Exception)
+								{
+									DMibLogWithCategory(Test, Info, "Failed to delete package of an earlier build: {}", _Exception.f_GetErrorStr());
+								}
+							}
+						}
+					)
+				;
+
+				if (!PackageResult)
+					co_return PackageResult.f_GetException();
+			}
+
+			co_return co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [_SourceDirectory]
+					{
+						return CVersionManagerHelper::fs_GetSourcePackageInfo(_SourceDirectory);
+					}
+				)
+			;
+		}
+	}
+
 	void CTestStateChanges::f_Changed()
 	{
 		++m_Generation;
@@ -414,14 +553,26 @@ namespace NMib::NCloud
 			bool bAllFinished = true;
 			CStr VersionManagers;
 			CStr CloudManagers;
+
+			TCFutureMap<CStr, CStr> VersionManagerListResults;
+			TCFutureMap<CStr, CStr> CloudManagerListResults;
 			for (auto &AppManager : State.m_AppManagerInfos)
 			{
 				CStr ExecutableName = AppManager.m_RootDirectory / "AppManager";
 #ifdef DPlatformFamily_Windows
 				ExecutableName += ".exe";
 #endif
-				CStr AppManagerVersionManagers = co_await f_LaunchTool(ExecutableName, {"--version-manager-list", "--no-color", "--table-type", "tab-separated"});
-				CStr AppManagerCloudManagers = co_await f_LaunchTool(ExecutableName, {"--cloud-manager-list", "--no-color", "--table-type", "tab-separated"});
+				f_LaunchTool(ExecutableName, {"--version-manager-list", "--no-color", "--table-type", "tab-separated"}) > VersionManagerListResults[AppManager.m_Name];
+				f_LaunchTool(ExecutableName, {"--cloud-manager-list", "--no-color", "--table-type", "tab-separated"}) > CloudManagerListResults[AppManager.m_Name];
+			}
+
+			auto VersionManagerLists = co_await fg_AllDone(VersionManagerListResults);
+			auto CloudManagerLists = co_await fg_AllDone(CloudManagerListResults);
+
+			for (auto &AppManager : State.m_AppManagerInfos)
+			{
+				CStr const &AppManagerVersionManagers = VersionManagerLists[AppManager.m_Name];
+				CStr const &AppManagerCloudManagers = CloudManagerLists[AppManager.m_Name];
 
 				VersionManagers += "{}:\n{}\n"_f << AppManager.m_Name << AppManagerVersionManagers;
 				CloudManagers += "{}:\n{}\n"_f << AppManager.m_Name << AppManagerCloudManagers;
@@ -691,6 +842,53 @@ namespace NMib::NCloud
 		co_return {};
 	}
 
+	TCFuture<void> CAppManagerTestHelper::fp_SetupCloudClientTrust()
+	{
+		auto &State = *m_pState;
+
+		DMibTestMark;
+		State.m_CloudClientHostID = (co_await f_LaunchTool(State.m_CloudClientDirectory + "/MalterlibCloud", fg_CreateVector<CStr>("--trust-host-id"))).f_Trim();
+		if (State.m_Options & EOption_EnableVersionManager)
+		{
+			auto Ticket = co_await State.m_VersionManagerLaunch->m_pTrustInterface->f_CallActor(&CDistributedActorTrustManagerInterface::f_GenerateConnectionTicket)
+				(CDistributedActorTrustManagerInterface::CGenerateConnectionTicket{State.m_VersionManagerServerAddress})
+				.f_Timeout(State.m_Timeout, "Timed out waiting for version manager ticket generation (cloud client)")
+			;
+			DMibTestMark;
+			co_await f_LaunchTool
+				(
+					State.m_CloudClientDirectory + "/MalterlibCloud"
+					, {"--trust-connection-add", "--trusted-namespaces", _[CVersionManager::mc_pDefaultNamespace].f_ToString(nullptr), Ticket.m_Ticket.f_ToStringTicket()}
+				)
+			;
+			DMibTestMark;
+			co_await State.m_VersionManagerLaunch->m_pTrustInterface->f_CallActor(&CDistributedActorTrustManagerInterface::f_AddPermissions)
+				(fs_Permissions(State.m_CloudClientHostID, State.m_VersionManagerPermissionsForTest))
+				.f_Timeout(State.m_Timeout, "Timed out waiting for version manager add permission (cloud clien)")
+			;
+		}
+		{
+			auto Ticket = co_await State.m_CloudManagerLaunch->m_pTrustInterface->f_CallActor(&CDistributedActorTrustManagerInterface::f_GenerateConnectionTicket)
+				(CDistributedActorTrustManagerInterface::CGenerateConnectionTicket{State.m_CloudManagerServerAddress})
+				.f_Timeout(State.m_Timeout, "Timed out waiting for cloud manager generate ticket (cloud client)")
+			;
+			DMibTestMark;
+			co_await f_LaunchTool
+				(
+					State.m_CloudClientDirectory + "/MalterlibCloud"
+					, {"--trust-connection-add", "--trusted-namespaces", _[CCloudManager::mc_pDefaultNamespace].f_ToString(nullptr), Ticket.m_Ticket.f_ToStringTicket()}
+				)
+			;
+			DMibTestMark;
+			co_await State.m_CloudManagerLaunch->m_pTrustInterface->f_CallActor(&CDistributedActorTrustManagerInterface::f_AddPermissions)
+				(fs_Permissions(State.m_CloudClientHostID, State.m_CloudManagerPermissionsForTest))
+				.f_Timeout(State.m_Timeout, "Timed out waiting for cloud manager add permission (cloud client)")
+			;
+		}
+
+		co_return {};
+	}
+
 	TCFuture<void> CAppManagerTestHelper::f_Setup(umint _nAppManagers)
 	{
 		auto &State = *m_pState;
@@ -712,6 +910,32 @@ namespace NMib::NCloud
 		}
 
 		CFile::fs_CreateDirectory(State.m_RootDirectory);
+
+		// Packaging the test application can take a while, so it runs while the applications start.
+		State.m_TestAppArchive = State.m_RootDirectory / "TestApp.tar.zst";
+		TCFuture<CVersionManagerHelper::CPackageInfo> CreatePackageResult = fg_CreateTestAppPackage
+			(
+				State.m_VersionManagerHelper
+				, State.m_ProgramDirectory / "TestApps/TestApp"
+				, State.m_TestAppArchive
+			)
+		;
+		auto JoinCreatePackage = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					auto ToJoin = fg_Move(CreatePackageResult);
+					if (!ToJoin.f_IsValid())
+						co_return {};
+
+					auto Result = co_await fg_Move(ToJoin).f_Wrap();
+					if (!Result)
+						DMibLogWithCategory(Test, Info, "Test app packaging of a failed setup failed: {}", Result.f_GetExceptionStr());
+
+					co_return {};
+				}
+			)
+		;
 
 		State.m_LogForwarder = fg_Construct(fg_Construct(State.m_RootDirectory, !!(fg_TestAnsiEncodingFlags() & NCommandLine::EAnsiEncodingFlag_Color)), "Log Forwarder Actor");
 		co_await State.m_LogForwarder(&CDistributedAppLogForwarder::f_StartMonitoring).f_Timeout(State.m_Timeout, "Timed out waiting for log forwarder to start");
@@ -752,6 +976,8 @@ namespace NMib::NCloud
 				)
 			;
 		}
+		// The version manager, the cloud manager and the AppManagers launch at the same time.
+		TCFuture<CDistributedApp_LaunchInfo> VersionManagerLaunchResult;
 		if (State.m_Options & EOption_EnableVersionManager)
 		{
 			// Launch VersionManager
@@ -759,7 +985,7 @@ namespace NMib::NCloud
 			CFile::fs_CreateDirectory(State.m_VersionManagerDirectory);
 			CFile::fs_DiffCopyFileOrDirectory(State.m_ProgramDirectory + "/TestApps/VersionManager", State.m_VersionManagerDirectory, nullptr);
 
-			State.m_VersionManagerLaunch = co_await State.m_LaunchHelper
+			VersionManagerLaunchResult = State.m_LaunchHelper
 				(
 					&CDistributedApp_LaunchHelper::f_LaunchInProcess
 					, "VersionManager"
@@ -769,9 +995,8 @@ namespace NMib::NCloud
 				)
 				.f_Timeout(State.m_Timeout, "Timed out waiting for version manager launch")
 			;
-
-			DMibExpect(State.m_VersionManagerLaunch->m_HostID, !=, "");
 		}
+		TCFuture<void> CloudManagerLaunchResult;
 		{
 			// Launch CloudManager
 			State.m_CloudManagerDirectory = State.m_RootDirectory + "/CloudManager";
@@ -780,9 +1005,7 @@ namespace NMib::NCloud
 
 			NCloudManager::g_MaxDatabaseSize = constant_uint64(1) * 1024 * 1024 * 1024; // Limit due to asan for example taking too much memory
 
-			co_await f_StartCloudManager();
-
-			DMibExpect(State.m_CloudManagerLaunch->m_HostID, !=, "");
+			CloudManagerLaunchResult = f_StartCloudManager();
 		}
 		{
 			// Copy Cloud Client for debugging
@@ -840,6 +1063,15 @@ namespace NMib::NCloud
 		}
 		if (State.m_Options & EOption_EnableVersionManager)
 		{
+			State.m_VersionManagerLaunch = co_await fg_Move(VersionManagerLaunchResult);
+			DMibExpect(State.m_VersionManagerLaunch->m_HostID, !=, "");
+		}
+		{
+			co_await fg_Move(CloudManagerLaunchResult);
+			DMibExpect(State.m_CloudManagerLaunch->m_HostID, !=, "");
+		}
+		if (State.m_Options & EOption_EnableVersionManager)
+		{
 			State.m_VersionManagerHostID = State.m_VersionManagerLaunch->m_HostID;
 
 			// Add listen socket that app managers can connect to
@@ -861,48 +1093,26 @@ namespace NMib::NCloud
 				.f_Timeout(State.m_Timeout, "Timed out waiting for cloud manager add listen")
 			;
 		}
-		{
-			// Add trust to cloud client
-			DMibTestMark;
-			State.m_CloudClientHostID = (co_await f_LaunchTool(State.m_CloudClientDirectory + "/MalterlibCloud", fg_CreateVector<CStr>("--trust-host-id"))).f_Trim();
-			if (State.m_Options & EOption_EnableVersionManager)
-			{
-				auto Ticket = co_await State.m_VersionManagerLaunch->m_pTrustInterface->f_CallActor(&CDistributedActorTrustManagerInterface::f_GenerateConnectionTicket)
-					(CDistributedActorTrustManagerInterface::CGenerateConnectionTicket{State.m_VersionManagerServerAddress})
-					.f_Timeout(State.m_Timeout, "Timed out waiting for version manager ticket generation (cloud client)")
-				;
-				DMibTestMark;
-				co_await f_LaunchTool
-					(
-						State.m_CloudClientDirectory + "/MalterlibCloud"
-						, {"--trust-connection-add", "--trusted-namespaces", _[CVersionManager::mc_pDefaultNamespace].f_ToString(nullptr), Ticket.m_Ticket.f_ToStringTicket()}
-					)
-				;
-				DMibTestMark;
-				co_await State.m_VersionManagerLaunch->m_pTrustInterface->f_CallActor(&CDistributedActorTrustManagerInterface::f_AddPermissions)
-					(fs_Permissions(State.m_CloudClientHostID, State.m_VersionManagerPermissionsForTest))
-					.f_Timeout(State.m_Timeout, "Timed out waiting for version manager add permission (cloud clien)")
-				;
-			}
-			{
-				auto Ticket = co_await State.m_CloudManagerLaunch->m_pTrustInterface->f_CallActor(&CDistributedActorTrustManagerInterface::f_GenerateConnectionTicket)
-					(CDistributedActorTrustManagerInterface::CGenerateConnectionTicket{State.m_CloudManagerServerAddress})
-					.f_Timeout(State.m_Timeout, "Timed out waiting for cloud manager generate ticket (cloud client)")
-				;
-				DMibTestMark;
-				co_await f_LaunchTool
-					(
-						State.m_CloudClientDirectory + "/MalterlibCloud"
-						, {"--trust-connection-add", "--trusted-namespaces", _[CCloudManager::mc_pDefaultNamespace].f_ToString(nullptr), Ticket.m_Ticket.f_ToStringTicket()}
-					)
-				;
-				DMibTestMark;
-				co_await State.m_CloudManagerLaunch->m_pTrustInterface->f_CallActor(&CDistributedActorTrustManagerInterface::f_AddPermissions)
-					(fs_Permissions(State.m_CloudClientHostID, State.m_CloudManagerPermissionsForTest))
-					.f_Timeout(State.m_Timeout, "Timed out waiting for cloud manager add permission (cloud client)")
-				;
-			}
-		}
+		// The cloud client is only used by tests, so its trust is set up while the rest of the setup continues. It uses this helper and its
+		// state, so a setup that fails waits for it before the test tears the helper down.
+		TCFuture<void> CloudClientTrustResult = fp_SetupCloudClientTrust();
+		auto JoinCloudClientTrust = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					auto ToJoin = fg_Move(CloudClientTrustResult);
+					if (!ToJoin.f_IsValid())
+						co_return {};
+
+					auto Result = co_await fg_Move(ToJoin).f_Wrap();
+					if (!Result)
+						DMibLogWithCategory(Test, Info, "Cloud client trust setup of a failed setup failed: {}", Result.f_GetExceptionStr());
+
+					co_return {};
+				}
+			)
+		;
+
 		if (State.m_Options & EOption_EnableVersionManager)
 		{
 			// Setup trust between VersionManager and Test
@@ -946,19 +1156,11 @@ namespace NMib::NCloud
 		State.m_CloudManager = co_await State.m_Subscriptions->f_SubscribeAsync<CCloudManager>();
 
 		{
-			State.m_TestAppArchive = State.m_RootDirectory / "TestApp.tar.zst";
-
 			DMibTestMark;
 
-			State.m_PackageInfo = co_await
-				(
-					g_Dispatch / [VersionManagerHelper = State.m_VersionManagerHelper, Directory = State.m_ProgramDirectory + "/TestApps/TestApp", TestAppArchive = State.m_TestAppArchive]
-					{
-						return VersionManagerHelper.f_CreatePackage(Directory, TestAppArchive, 4);
-					}
-				)
-				.f_Timeout(State.m_Timeout, "Timed out waiting for create test app package")
-			;
+			// Packaging isn't given a timeout of its own: the setup has to join it before the suite directory is removed, and the timeout of the
+			// suite bounds it.
+			State.m_PackageInfo = co_await fg_Move(CreatePackageResult);
 			State.m_PackageInfo.m_VersionInfo.m_Tags["TestTag"];
 
 			DMibTestMark;
@@ -1015,6 +1217,9 @@ namespace NMib::NCloud
 		co_await f_InstallTestApp().f_Timeout(State.m_Timeout, "Timed out waiting for install test app");
 		DMibTestMark;
 		co_await f_CheckCloudManager(0).f_Timeout(State.m_Timeout, "Timed out waiting for check cloud manager");
+		DMibTestMark;
+		// Each step of the trust setup has its own timeout, and a timeout here would leave it running
+		co_await fg_Move(CloudClientTrustResult);
 		DMibTestMark;
 
 		co_return {};

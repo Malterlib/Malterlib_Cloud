@@ -166,6 +166,7 @@ namespace NMib::NCloud
 		TCSharedPointer<CState> m_pState;
 
 	private:
+		TCFuture<void> fp_SetupCloudClientTrust();
 		TCVector<CStr> fp_AppManagerParams() const;
 	};
 }
