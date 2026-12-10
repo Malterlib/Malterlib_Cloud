@@ -8,6 +8,7 @@
 namespace NMib::NCloud
 {
 	DMibImpErrorClassImplement(CExceptionBackupManagerHashMismatch);
+	DMibImpErrorClassImplement(CExceptionBackupManagerRSyncCancelled);
 
 	CBackupManagerBackup::CManifestChange_Change::CManifestChange_Change() = default;
 
@@ -43,6 +44,7 @@ namespace NMib::NCloud
 		DMibPublishActorFunction(CBackupManagerBackup::f_AppendData);
 		DMibPublishActorFunction(CBackupManagerBackup::f_InitialBackupFinished);
 		DMibConcurrencyRegisterException(CExceptionBackupManagerHashMismatch);
+		DMibConcurrencyRegisterException(CExceptionBackupManagerRSyncCancelled);
 	}
 
 	namespace

@@ -28,6 +28,10 @@ namespace NMib::NCloud
 #define DMibErrorBackupManagerHashMismatch(d_Description) DMibImpError(NMib::NCloud::CExceptionBackupManagerHashMismatch, d_Description)
 #define DMibErrorInstanceBackupManagerHashMismatch(d_Description) DMibImpErrorInstance(NMib::NCloud::CExceptionBackupManagerHashMismatch, d_Description)
 
+	DMibImpErrorClassDefine(CExceptionBackupManagerRSyncCancelled, NException::CException); ///< A backup client that stops fails the packets of its rsyncs with it
+
+#define DMibErrorBackupManagerRSyncCancelled(d_Description) DMibImpError(NMib::NCloud::CExceptionBackupManagerRSyncCancelled, d_Description)
+
 //#	define DMibCloudBackupManagerDebug
 
 #if defined(DMibCloudBackupManagerDebug)
