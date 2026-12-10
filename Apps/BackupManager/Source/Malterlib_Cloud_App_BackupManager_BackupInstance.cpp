@@ -97,6 +97,15 @@ namespace NMib::NCloud::NBackupManager
 
 		CLogError LogError("Mib/Cloud/BackupManager");
 
+		// A client that disconnects can destroy the instance before the subscriptions of its rsyncs end, so the rsyncs that remain close their
+		// files and delete their staging files here
+		TCVector<CStr> RSyncIDs;
+		for (auto &RSyncContext : Internal.m_RSyncContexts)
+			RSyncIDs.f_Insert(RSyncContext.f_GetSyncID());
+
+		for (auto &RSyncID : RSyncIDs)
+			Internal.f_DiscardRSyncContext(RSyncID);
+
 		if (Internal.m_BackupSourceSubscription)
 			co_await Internal.m_BackupSourceSubscription->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy backup source subscription");
 
