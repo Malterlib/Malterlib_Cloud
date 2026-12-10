@@ -26,12 +26,17 @@ namespace NMib::NCloud
 
 		auto SequenceSubscription = co_await m_ManifestSequencer.f_Sequence();
 
+		if (m_pThis->f_IsDestroyed())
+			co_return DMibErrorInstance("The backup client stopped before the manifest could be updated");
+
 		auto BlockingActorCheckout = fg_BlockingActor();
 
 		CUpdateManifestResult Result = co_await
 			(
-				g_Dispatch(BlockingActorCheckout) / [_FileName, _OriginalFileName, Config = m_Config, pAppendState, bDirty]() mutable -> CUpdateManifestResult
+				g_Dispatch(BlockingActorCheckout) / [_FileName, _OriginalFileName, Config = m_Config, pAppendState, bDirty, pDestroyed = m_pDestroyed]() mutable -> CUpdateManifestResult
 				{
+					fs_CheckDestroy(pDestroyed);
+
 					auto AbsoluteFileName = CFile::fs_AppendPath(Config.m_ManifestConfig.m_Root, _OriginalFileName);
 
 					if (pAppendState && !bDirty && !pAppendState->m_bIsLink && pAppendState->m_bIsValid && pAppendState->m_File.f_IsValid())
@@ -56,6 +61,8 @@ namespace NMib::NCloud
 
 							while (AppendState.m_ChecksumState.m_Position < AppendState.m_ManifestFile.m_Length)
 							{
+								fs_CheckDestroy(pDestroyed);
+
 								auto BufferResult = Buffer.f_UseBuffer(AppendState.m_ManifestFile.m_Length - AppendState.m_File.f_GetPosition());
 								AppendState.m_File.f_Read(BufferResult.m_pBuffer, BufferResult.m_nBytes);
 								AppendState.m_ChecksumState.m_DigestState.f_AddData(BufferResult.m_pBuffer, BufferResult.m_nBytes);

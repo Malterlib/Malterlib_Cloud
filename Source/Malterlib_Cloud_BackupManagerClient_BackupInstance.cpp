@@ -29,6 +29,7 @@ namespace NMib::NCloud::NPrivate
 			, TCWeakActor<CBackupManagerClient> const &_BackupManagerClient
 			, CBackupManager::CBackupKey const &_BackupKey
 			, bool _bFinishedStarting
+			, TCSharedPointer<NAtomic::TCAtomic<bool>> const &_pClientDestroyed
 		)
 		: mp_BackupManager(_BackupManager)
 		, mp_Manifest(_Manifest)
@@ -36,6 +37,7 @@ namespace NMib::NCloud::NPrivate
 		, mp_ActorInfo(_ActorInfo)
 		, mp_BackupManagerClient(_BackupManagerClient)
 		, mp_BackupKey(_BackupKey)
+		, mp_pClientDestroyed(_pClientDestroyed)
 		, mp_bFinishedStarting(_bFinishedStarting)
 	{
 		for (auto &ChecksumState : _InitialChecksumState)
@@ -67,6 +69,58 @@ namespace NMib::NCloud::NPrivate
 	TCFuture<void> CBackupManagerClient_Instance::fp_Destroy()
 	{
 		CLogError LogError(mp_Config.m_LogCategory);
+
+		// Waiting for append replies can delay shutdown on a slow connection. A request already in flight can still extend the server's copy
+		// after the next backup starts. That backup uses rsync for any file the server reports as out of date.
+		TCVector<TCSharedPointerSupportWeak<CRunningSyncState>> AppendSyncs;
+		for (auto &PendingFile : mp_PendingFiles)
+		{
+			auto pRunningState = PendingFile.m_pRunningState.f_Lock();
+			if (pRunningState && pRunningState->m_AppendPromise && !pRunningState->m_AppendPromise->f_IsSet())
+				AppendSyncs.f_Insert(fg_Move(pRunningState));
+		}
+
+		for (auto &pRunningState : AppendSyncs)
+		{
+			pRunningState->m_bEndedByDestroy = true;
+			pRunningState->m_pCanDestroyTracker.f_Clear();
+			pRunningState->m_AppendPromise->f_SetException(DMibErrorInstance("Backup client destroyed"));
+		}
+
+		// The server sends no packets while it verifies the file, so a cancellation check in the packet handler alone can leave shutdown waiting.
+		// Only end file rsync subscriptions early if the server discards incomplete transfers. Older servers may commit a partial file.
+		bool bCanEndRSyncs = mp_Backup && mp_Backup->f_InterfaceVersion() >= EBackupManagerProtocolVersion_RSyncCompleted;
+		for (auto &PendingFile : mp_PendingFiles)
+		{
+			auto pRunningState = PendingFile.m_pRunningState.f_Lock();
+			if (!bCanEndRSyncs || !pRunningState || !pRunningState->m_pRSyncServer || pRunningState->m_bEndedByDestroy)
+				continue;
+
+			// The sender can mark the file finished before the server verifies it. Clear that flag so cleanup cannot report success during shutdown.
+			pRunningState->m_bEndedByDestroy = true;
+			pRunningState->m_pCanDestroyTracker.f_Clear();
+			pRunningState->m_File.m_File.f_Close(false);
+			PendingFile.m_bFinished = false;
+
+			if (!PendingFile.m_RSyncSubscription)
+				continue;
+
+			fg_Exchange(PendingFile.m_RSyncSubscription, nullptr)->f_Destroy() > [LogCategory = mp_Config.m_LogCategory](TCAsyncResult<void> &&_Result)
+				{
+					if (_Result)
+						return;
+
+					DMibLogCategoryStr(LogCategory);
+					DMibLog(Info, "The rsync subscription ended during backup client shutdown. {}", _Result.f_GetExceptionStr());
+				}
+			;
+		}
+
+		// Pending callbacks retain the cached files but stop reading once the promises are set. Close the handles now so the application can unmount its storage.
+		for (auto &pFile : mp_AppendFileCache)
+			pFile->m_File.f_Close(false);
+		mp_AppendFileCache.f_Clear();
+
 		{
 			auto pCanDestroyTracker = fg_Move(mp_pCanDestroyTracker);
 			DMibCheck(pCanDestroyTracker);
@@ -174,7 +228,7 @@ namespace NMib::NCloud::NPrivate
 						else
 							DestroyResult.f_SetResult();
 
-						if (auto *pPendingFile = mp_PendingFiles.f_FindEqual(FileName))
+						if (auto *pPendingFile = mp_PendingFiles.f_FindEqual(FileName); pPendingFile && !pRunningState->m_bEndedByDestroy)
 						{
 							if (!DestroyResult)
 							{
@@ -204,15 +258,35 @@ namespace NMib::NCloud::NPrivate
 
 								CFileIoTempBuffer Buffer;
 
-								for (auto Position = 0; Position < AppendState.m_Position;)
+								// The file may have shrunk since rsync read it. A failed read or a digest mismatch queues a refresh of this file's manifest entry.
+								bool bReadFailed = false;
+								bool bClientDestroyed = false;
+								try
 								{
-									auto BufferResult = Buffer.f_UseBuffer(AppendState.m_Position - Position);
-									RunningState.m_LimitedFile.f_ConsumeBytes(BufferResult.m_pBuffer, BufferResult.m_nBytes);
-									AppendState.m_DigestState.f_AddData(BufferResult.m_pBuffer, BufferResult.m_nBytes);
-									Position += BufferResult.m_nBytes;
+									for (uint64 Position = 0; Position < AppendState.m_Position;)
+									{
+										if (mp_pClientDestroyed->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+										{
+											bClientDestroyed = true;
+											break;
+										}
+
+										auto BufferResult = Buffer.f_UseBuffer(AppendState.m_Position - Position);
+										RunningState.m_LimitedFile.f_ConsumeBytes(BufferResult.m_pBuffer, BufferResult.m_nBytes);
+										AppendState.m_DigestState.f_AddData(BufferResult.m_pBuffer, BufferResult.m_nBytes);
+										Position += BufferResult.m_nBytes;
+									}
+									RunningState.m_LimitedFile.f_SetPosition(0);
 								}
-								RunningState.m_LimitedFile.f_SetPosition(0);
-								if (RunningState.m_ManifestFile.m_Digest && AppendState.m_DigestState.f_GetDigest() != *RunningState.m_ManifestFile.m_Digest)
+								catch ([[maybe_unused]] NException::CException const &_Exception)
+								{
+									DMibLog(Info, "Could not read '{}' after rsync. Requesting another sync of the file. {}", FileName, _Exception);
+									bReadFailed = true;
+								}
+
+								if (bClientDestroyed)
+									AppendState.m_bDirty = true;
+								else if (bReadFailed || (RunningState.m_ManifestFile.m_Digest && AppendState.m_DigestState.f_GetDigest() != *RunningState.m_ManifestFile.m_Digest))
 								{
 									DMibLog(Info, "Reschedule (Append mismatch): {}", FileName);
 									AppendState.m_bDirty = true;
@@ -231,28 +305,28 @@ namespace NMib::NCloud::NPrivate
 						co_return {};
 					}
 				)
-				/ [this, pRunningState, FileName](CIOByteVector _Packet) mutable -> TCFuture<CIOByteVector>
+				// The backup instance doesn't wait for the end of a transfer when it is destroyed
+				/ [this, pRunningState, FileName, AllowDestroy = g_AllowWrongThreadDestroy](CIOByteVector _Packet) mutable -> TCFuture<CIOByteVector>
 				{
 					auto CaptureScope = co_await g_CaptureExceptions;
+
+					// Check before accessing the file because shutdown may have closed it while the packet was queued.
+					// The client can also signal shutdown from another actor while f_ProcessPacket computes checksums.
+					auto fCheckCancelled = [this]
+						{
+							if (f_IsDestroyed() || mp_pClientDestroyed->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+								DMibErrorBackupManagerRSyncCancelled("The backup client stopped");
+						}
+					;
+
+					fCheckCancelled();
 
 					NContainer::CIOByteVector ToSendToClient;
 					auto *pPendingFile = mp_PendingFiles.f_FindEqual(FileName);
 
-					if
-					(
-						pRunningState->m_pRSyncServer->f_ProcessPacket
-						(
-							_Packet
-							, ToSendToClient
-							, [this]
-							{
-								if (f_IsDestroyed())
-									DMibError("Aborted");
-							}
-						)
-					)
+					if (pRunningState->m_pRSyncServer->f_ProcessPacket(_Packet, ToSendToClient, fCheckCancelled))
 					{
-						if (pPendingFile)
+						if (pPendingFile && !pRunningState->m_bEndedByDestroy)
 							pPendingFile->m_bFinished = true;
 					}
 
@@ -371,6 +445,7 @@ namespace NMib::NCloud::NPrivate
 				{
 					auto &RunningState = *pRunningState;
 					RunningState.m_PendingQueue -= ThisTime;
+					--RunningState.m_nPendingAppends;
 
 					auto *pPendingFile = mp_PendingFiles.f_FindEqual(RunningState.m_FileName);
 
@@ -407,9 +482,11 @@ namespace NMib::NCloud::NPrivate
 			;
 			Position += ThisTime;
 			RunningState.m_PendingQueue += ThisTime;
+			++RunningState.m_nPendingAppends;
 		}
 
-		if (RunningState.m_PendingQueue == 0 && Position >= _Length)
+		// A request that updates only metadata adds no bytes to m_PendingQueue but still needs a reply.
+		if (RunningState.m_nPendingAppends == 0 && Position >= _Length)
 		{
 			if (!_Promise.f_IsSet())
 				_Promise.f_SetResult(true);
@@ -425,6 +502,7 @@ namespace NMib::NCloud::NPrivate
 		auto pRunningState = _pRunningState;
 
 		TCPromiseFuturePair<bool> Promise;
+		RunningState.m_AppendPromise = Promise.m_Promise;
 		try
 		{
 			auto pFileCache = fp_GetAppendFileCache(RunningState.m_ManifestFile.m_OriginalPath);
@@ -442,6 +520,13 @@ namespace NMib::NCloud::NPrivate
 
 		fg_Move(Promise.m_Future) > [=, this](TCAsyncResult<bool> &&_Result)
 			{
+				if (!_Result && pRunningState->m_bEndedByDestroy)
+				{
+					DMibCloudBackupManagerDebugOut("The backup client stopped while appending to '{}'.\n", FileName);
+					pRunningState->m_OnScopeExit.f_Clear();
+					return;
+				}
+
 				if (!_Result)
 				{
 					fp_ReportBackupError(fg_Format("Failed to append sync for '{}': {}", pRunningState->m_FileName, _Result.f_GetExceptionStr()), false);
@@ -687,7 +772,7 @@ namespace NMib::NCloud::NPrivate
 						co_return {};
 					}
 				)
-				/ [this](CIOByteVector _Packet) mutable -> TCFuture<CIOByteVector>
+				/ [this, AllowDestroy = g_AllowWrongThreadDestroy](CIOByteVector _Packet) mutable -> TCFuture<CIOByteVector>
 				{
 					if (!mp_pManifestSyncState)
 						co_return DMibErrorInstance("Aborted");
@@ -787,6 +872,10 @@ namespace NMib::NCloud::NPrivate
 										DMibLog(Error, "Non-file sent as not up to date: {}", FileName);
 										continue;
 									}
+
+									// Appending from the local end of the file would skip any bytes missing on the server. Mark the file dirty to force rsync.
+									if (pManifestFile->m_Flags & EDirectoryManifestSyncFlag_Append)
+										mp_AppendFileState[FileName].m_bDirty = true;
 
 									TCVector<CStr> FilesToSequenceWrite = {FileName};
 									TCVector<CStr> FilesToSequenceRead = {};
@@ -907,6 +996,13 @@ namespace NMib::NCloud::NPrivate
 						break;
 					}
 #endif
+					// A queued change could send a stale digest after shutdown cancels an append. The next backup sends the manifest again.
+					if (f_IsDestroyed())
+					{
+						ChangePromise.f_SetResult();
+						return;
+					}
+
 					auto *pManifestFile = mp_Manifest.m_Files.f_FindEqual(SourceFile);
 					bool bFile;
 

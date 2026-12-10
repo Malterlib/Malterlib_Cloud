@@ -468,6 +468,11 @@ namespace NMib::NCloud
 		// We inject a change notification with dirty forced to force new hash to be calculated
 
 		auto &Internal = *mp_pInternal;
+
+		// Hashing the file again would keep the application's storage busy after the client has stopped accepting changes.
+		if (f_IsDestroyed())
+			return;
+
 		auto &ManifestConfig = Internal.m_Config.m_ManifestConfig;
 
 		CFileChangeNotification::CNotification Notification;
@@ -585,6 +590,10 @@ namespace NMib::NCloud
 			(TCAsyncResult<CUpdateManifestResult> &&_Change, TCAsyncResult<CUpdateManifestResult> &&_ChangeFrom)
 			{
 				(void)Active;
+				// Updates that wait when the client is destroyed fail at once, before those that are running
+				if (m_pThis->f_IsDestroyed())
+					return;
+
 				DMibCheck(Sequence > m_LastSeenNotificationSequence);
 				m_LastSeenNotificationSequence = Sequence;
 

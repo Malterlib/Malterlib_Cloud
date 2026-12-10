@@ -28,7 +28,7 @@ namespace NMib::NCloud
 								co_return {};
 							auto &BackupInstance = m_RunningBackupInstances[_Actor].m_Instance2 = fg_Construct
 								(
-									fg_Construct(_Actor, m_Manifest, m_ChecksumState, m_Config, _ActorInfo, fg_ThisActor(m_pThis), m_BackupKey, m_bBackupFinishedStarting)
+									fg_Construct(_Actor, m_Manifest, m_ChecksumState, m_Config, _ActorInfo, fg_ThisActor(m_pThis), m_BackupKey, m_bBackupFinishedStarting, m_pDestroyed)
 									, fg_Format("Backup for '{}'", _ActorInfo.m_HostInfo.f_GetDesc())
 								)
 							;
