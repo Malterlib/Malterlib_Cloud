@@ -97,6 +97,13 @@ namespace NMib::NCloud::NBackupManager
 
 		CLogError LogError("Mib/Cloud/BackupManager");
 
+		TCVector<CStr> RSyncIDs;
+		for (auto &RSyncContext : Internal.m_RSyncContexts)
+			RSyncIDs.f_Insert(RSyncContext.f_GetSyncID());
+
+		for (auto &RSyncID : RSyncIDs)
+			Internal.f_DiscardRSyncContext(RSyncID);
+
 		if (Internal.m_BackupSourceSubscription)
 			co_await Internal.m_BackupSourceSubscription->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy backup source subscription");
 

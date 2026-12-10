@@ -17,6 +17,7 @@ namespace NMib::NCloud::NBackupManager
 
 			CStr m_RelativeFileName;
 			CStr m_AbsoluteFileName;
+			CStr m_StagingFileName; ///< Only a successful transfer replaces m_AbsoluteFileName with this file.
 			uint64 m_FileLength = 0;
 
 			TCBinaryStreamFile<> m_File;
@@ -37,6 +38,7 @@ namespace NMib::NCloud::NBackupManager
 			uint64 m_BytesTransferredOut = 0;
 
 			bool m_bFailedHash = false;
+			bool m_bCompleted = false; ///< A completed transfer can still fail the digest check.
 		};
 
 		struct CSequencedSync
@@ -62,6 +64,8 @@ namespace NMib::NCloud::NBackupManager
 			)
 		;
 		void f_RunRSyncProtocol(CRSyncContext &_Context, CIOByteVector &&_ServerPacket);
+		void f_DiscardRSyncContext(CStr const &_SyncID);
+		static void fs_DeleteRSyncTempFiles(TCVector<CStr> const &_TempFileNames);
 		CExceptionPointer f_CheckFileName(CStr const &_FileName, CDirectoryManifestFile **o_pManifestFile);
 		CStr f_GetTempPath(CStr const &_Path);
 		CStr f_GetCurrentPath(CStr const &_Path);
@@ -119,6 +123,7 @@ namespace NMib::NCloud::NBackupManager
 
 		CActorSubscription m_BackupSourceSubscription;
 
+		bool m_bRSyncStagingCleaned = false;
 		bool m_bManifestSyncStarted = false;
 		bool m_bManifestSyncDone = false;
 		bool m_bBackupStarted = false;

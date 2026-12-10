@@ -19,7 +19,8 @@ namespace NMib::NCloud
 		EBackupManagerProtocolVersion_Min              = 0x101
 		, EBackupManagerProtocolVersion_UseSHA256      = 0x106
 		, EBackupManagerProtocolVersion_OptionalDigest = 0x107
-		, EBackupManagerProtocolVersion_Current        = 0x107
+		, EBackupManagerProtocolVersion_RSyncCompleted = 0x108 // The server discards incomplete transfers when the rsync subscription ends.
+		, EBackupManagerProtocolVersion_Current        = 0x108
 	};
 
 	DMibImpErrorClassDefine(CExceptionBackupManagerHashMismatch, NException::CException);

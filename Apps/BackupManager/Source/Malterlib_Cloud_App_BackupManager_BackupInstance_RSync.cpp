@@ -13,6 +13,38 @@ namespace NMib::NCloud::NBackupManager
 		return TCMap<CStr, CRSyncContext>::fs_GetKey(*this);
 	}
 
+	void CBackupInstance::CInternal::fs_DeleteRSyncTempFiles(TCVector<CStr> const &_TempFileNames)
+	{
+		for (auto &TempFileName : _TempFileNames)
+		{
+			try
+			{
+				if (CFile::fs_FileExists(TempFileName))
+					CFile::fs_DeleteFile(TempFileName);
+			}
+			catch (CExceptionFile const &_Exception)
+			{
+				[[maybe_unused]] auto &Exception = _Exception;
+				DMibLogWithCategory(Mib/Cloud/BackupManager, Error, "Failed to cleanup tempfile for rsync: {}", Exception);
+			}
+		}
+	}
+
+	void CBackupInstance::CInternal::f_DiscardRSyncContext(CStr const &_SyncID)
+	{
+		// _SyncID can refer to the map key that f_Remove destroys.
+		CStr SyncID = _SyncID;
+
+		auto pContext = m_RSyncContexts.f_FindEqual(SyncID);
+		if (!pContext)
+			return;
+
+		TCVector<CStr> TempFiles = fg_Move(pContext->m_TempFileNames);
+		m_RSyncContexts.f_Remove(SyncID);
+
+		fs_DeleteRSyncTempFiles(TempFiles);
+	}
+
 	void CBackupInstance::CInternal::f_RunRSyncProtocol(CRSyncContext &_Context, CIOByteVector &&_ServerPacket)
 	{
 		_Context.m_BytesTransferredIn += _ServerPacket.f_GetLen();
@@ -46,7 +78,7 @@ namespace NMib::NCloud::NBackupManager
 			catch (CException const &_Exception)
 			{
 				DMibLogWithCategory(Mib/Cloud/BackupManager, Error, "Exception running RSync protocol: {}", _Exception.f_GetErrorStr());
-				m_RSyncContexts.f_Remove(_Context.f_GetSyncID());
+				f_DiscardRSyncContext(_Context.f_GetSyncID());
 				return;
 			}
 
@@ -64,7 +96,8 @@ namespace NMib::NCloud::NBackupManager
 						if (!_ServerPacket)
 						{
 							DMibLogWithCategory(Mib/Cloud/BackupManager, Error, "Failed run RSync protocol: {}", _ServerPacket.f_GetExceptionStr());
-							m_RSyncContexts.f_Remove(SyncID);
+
+							f_DiscardRSyncContext(SyncID);
 							return;
 						}
 
@@ -78,14 +111,30 @@ namespace NMib::NCloud::NBackupManager
 		{
 			try
 			{
-				auto ActualDigest = CFile::fs_GetFileChecksum_SHA256(_Context.m_AbsoluteFileName);
+				_Context.m_File.f_Flush(true);
+				auto ActualDigest = CFile::fs_GetFileChecksum_SHA256(_Context.m_StagingFileName);
 				if (_Context.m_ExpectedDigest && *_Context.m_ExpectedDigest != ActualDigest)
+				{
 					_Context.m_bFailedHash = true;
+
+					DMibLogWithCategory
+						(
+							Mib/Cloud/BackupManager
+							, Error
+							, "The digest of '{}' is {} after rsync. Expected {}"
+							, _Context.m_RelativeFileName
+							, ActualDigest
+							, *_Context.m_ExpectedDigest
+						)
+					;
+				}
+
+				_Context.m_bCompleted = true;
 			}
 			catch (CException const &_Exception)
 			{
 				DMibLogWithCategory(Mib/Cloud/BackupManager, Error, "Exception running RSync protocol: {}", _Exception.f_GetErrorStr());
-				m_RSyncContexts.f_Remove(_Context.f_GetSyncID());
+				f_DiscardRSyncContext(_Context.f_GetSyncID());
 				return;
 			}
 
@@ -157,6 +206,7 @@ namespace NMib::NCloud::NBackupManager
 
 				bool bFailedHash = false;
 				bool bGeneralFailure = false;
+				bool bIncomplete = false;
 
 				auto pRsyncContext = m_RSyncContexts.f_FindEqual(RSyncID);
 
@@ -165,9 +215,33 @@ namespace NMib::NCloud::NBackupManager
 				if (pRsyncContext)
 				{
 					bFailedHash = pRsyncContext->m_bFailedHash;
+					bIncomplete = !pRsyncContext->m_bCompleted;
 
 					TempFiles = fg_Move(pRsyncContext->m_TempFileNames);
 					DestroyFuture = fg_Move(pRsyncContext->m_fRunProtocol).f_Destroy();
+
+					try
+					{
+						pRsyncContext->m_pClient.f_Clear();
+						pRsyncContext->m_File.f_Close();
+						pRsyncContext->m_SourceFile.f_Close();
+						pRsyncContext->m_TempFile.f_Close();
+
+						if (!bIncomplete && !bFailedHash)
+						{
+							CFile::fs_AtomicReplaceFile(pRsyncContext->m_StagingFileName, pRsyncContext->m_AbsoluteFileName);
+
+							// The cached handle still points to the old file. Discard it while the context holds the file's sequencer
+							// so the next append opens the replacement.
+							m_AppendStates.f_Remove(pRsyncContext->m_RelativeFileName);
+						}
+					}
+					catch (CExceptionFile const &_Exception)
+					{
+						[[maybe_unused]] auto &Exception = _Exception;
+						DMibLogWithCategory(Mib/Cloud/BackupManager, Error, "Failed to close rsync files or replace the backup file. {}", Exception);
+						bGeneralFailure = true;
+					}
 				}
 				else
 				{
@@ -177,19 +251,7 @@ namespace NMib::NCloud::NBackupManager
 
 				m_RSyncContexts.f_Remove(RSyncID);
 
-				for (auto &TempFileName : TempFiles)
-				{
-					try
-					{
-						if (CFile::fs_FileExists(TempFileName))
-							CFile::fs_DeleteFile(TempFileName);
-					}
-					catch (CExceptionFile const &_Exception)
-					{
-						[[maybe_unused]] auto &Exception = _Exception;
-						DMibLogWithCategory(Mib/Cloud/BackupManager, Error, "Failed to cleanup tempfile for rsync: {}", Exception);
-					}
-				}
+				fs_DeleteRSyncTempFiles(TempFiles);
 
 				auto DestroyResult = co_await fg_Move(DestroyFuture).f_Wrap();
 
@@ -197,6 +259,13 @@ namespace NMib::NCloud::NBackupManager
 				{
 					TCAsyncResult<void> Result;
 					Result.f_SetException(DMibErrorInstanceBackupManagerHashMismatch("General failure for RSync"));
+					fg_CallSafe(fg_Move(fOnDone), Result).f_DiscardResult();
+					co_return fg_Move(Result);
+				}
+				else if (bIncomplete)
+				{
+					TCAsyncResult<void> Result;
+					Result.f_SetException(DMibErrorInstanceBackupManagerHashMismatch("RSync ended before the transfer completed"));
 					fg_CallSafe(fg_Move(fOnDone), Result).f_DiscardResult();
 					co_return fg_Move(Result);
 				}
@@ -243,28 +312,51 @@ namespace NMib::NCloud::NBackupManager
 			if (_ProtocolVersion >= EBackupManagerProtocolVersion_UseSHA256)
 				RSyncFlags |= ERSyncFlag_UseSHA256;
 
+			// Keep staging files on the destination file system so they can be renamed into place. Store them outside Files so cleanup cannot delete backup data.
+			// A resumed backup can inherit staging files after a crash. Clean up once, before this instance starts its first transfer.
+			CStr StagingDirectory = CFile::fs_AppendPath(m_BackupDirectory, CStr{"RSyncStaging"});
+			if (!m_bRSyncStagingCleaned)
+			{
+				m_bRSyncStagingCleaned = true;
+				try
+				{
+					if (CFile::fs_FileExists(StagingDirectory))
+						CFile::fs_DeleteDirectoryRecursive(StagingDirectory);
+				}
+				catch (CExceptionFile const &_Exception)
+				{
+					DMibLogWithCategory(Mib/Cloud/BackupManager, Warning, "Failed to delete abandoned rsync staging files: {}", _Exception);
+				}
+			}
+			CFile::fs_CreateDirectory(StagingDirectory);
+
+			CStr StagingFileName = CFile::fs_AppendPath(StagingDirectory, fg_Format("{}.rsync", fg_FastRandomID()));
+
 			RSyncContext.m_TempFileNames.f_Insert(_TempFileName);
+			RSyncContext.m_TempFileNames.f_Insert(StagingFileName);
 
 			CFile::fs_CreateDirectory(CFile::fs_GetPath(_FileName));
 
 			RSyncContext.m_RelativeFileName = _RelativeFileName;
 			RSyncContext.m_AbsoluteFileName = _FileName;
+			RSyncContext.m_StagingFileName = StagingFileName;
 			RSyncContext.m_FileLength = _FileLength;
 			[[maybe_unused]] bool bUseOld = false;
-			bool bNewExists = CFile::fs_FileExists(_FileName);
-			bool bOldExists = !_OldFileName.f_IsEmpty() && CFile::fs_FileExists(_OldFileName);
-			if (bNewExists || !bOldExists)
+			bool bNewExists = CFile::fs_FileExists(_FileName, EFileAttrib_File);
+			bool bOldExists = !_OldFileName.f_IsEmpty() && CFile::fs_FileExists(_OldFileName, EFileAttrib_File);
+
+			// Writing in place could also change the backup in Latest because the current file can be a hard link to that backup.
+			RSyncContext.m_File.f_Open(StagingFileName, EFileOpen_Read | EFileOpen_Write | EFileOpen_DontTruncate | EFileOpen_ShareAll);
+			if (bNewExists || bOldExists)
 			{
-				RSyncContext.m_File.f_Open(_FileName, EFileOpen_Read | EFileOpen_Write | EFileOpen_DontTruncate | EFileOpen_ShareAll);
-				RSyncContext.m_TempFile.f_Open(_TempFileName, EFileOpen_Read | EFileOpen_Write | EFileOpen_DontTruncate | EFileOpen_ShareAll);
-				RSyncContext.m_pClient = fg_Construct(RSyncContext.m_File, RSyncContext.m_File, 256, 4 * 1024 * 1024, 8 * 1024 * 1024, mcp_QueueSize, &RSyncContext.m_TempFile, RSyncFlags);
+				bUseOld = !bNewExists;
+				RSyncContext.m_SourceFile.f_Open(bNewExists ? _FileName : _OldFileName, EFileOpen_Read | EFileOpen_ShareAll);
+				RSyncContext.m_pClient = fg_Construct(RSyncContext.m_SourceFile, RSyncContext.m_File, 256, 4 * 1024 * 1024, 8 * 1024 * 1024, mcp_QueueSize, nullptr, RSyncFlags);
 			}
 			else
 			{
-				bUseOld = true;
-				RSyncContext.m_File.f_Open(_FileName, EFileOpen_Read | EFileOpen_Write | EFileOpen_DontTruncate | EFileOpen_ShareAll);
-				RSyncContext.m_SourceFile.f_Open(_OldFileName, EFileOpen_Read | EFileOpen_ShareAll);
-				RSyncContext.m_pClient = fg_Construct(RSyncContext.m_SourceFile, RSyncContext.m_File, 256, 4 * 1024 * 1024, 8 * 1024 * 1024, mcp_QueueSize, nullptr, RSyncFlags);
+				RSyncContext.m_TempFile.f_Open(_TempFileName, EFileOpen_Read | EFileOpen_Write | EFileOpen_DontTruncate | EFileOpen_ShareAll);
+				RSyncContext.m_pClient = fg_Construct(RSyncContext.m_File, RSyncContext.m_File, 256, 4 * 1024 * 1024, 8 * 1024 * 1024, mcp_QueueSize, &RSyncContext.m_TempFile, RSyncFlags);
 			}
 
 			DMibLogWithCategory
