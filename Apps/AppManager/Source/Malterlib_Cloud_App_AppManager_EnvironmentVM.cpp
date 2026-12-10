@@ -8,10 +8,6 @@
 #include <Mib/Cryptography/RandomData>
 #include <Mib/Daemon/Daemon>
 
-#ifdef DPlatformFamily_macOS
-#	include <signal.h>
-#endif
-
 #include "Malterlib_Cloud_App_AppManager.h"
 
 namespace NMib::NCloud
@@ -424,6 +420,7 @@ namespace NMib::NCloud::NAppManager
 			TCFuture<void> mp_ExitFuture;        /// Resolves when the window host exits or cannot launch.
 			NVirtualization::EVirtualMachineState mp_State = NVirtualization::EVirtualMachineState_Stopped;
 			bool mp_bHostLaunchFinished = false; /// The window host failed to launch or exited and cannot be signalled.
+			umint mp_nForceStops = 0;            /// Lets a start that waits before it launches the window host see a force-stop meanwhile.
 		};
 
 		CVMWindowHostActor::CVMWindowHostActor(CStr &&_ConfigPath, CStr &&_WorkingDirectory, CStr &&_LogName)
@@ -442,6 +439,7 @@ namespace NMib::NCloud::NAppManager
 
 			mp_State = EVirtualMachineState_Starting;
 			mp_bHostLaunchFinished = false;
+			umint nForceStops = mp_nForceStops;
 
 			// A stale window host can still hold the VM's auxiliary storage lock. Attempt to stop it before launching another.
 			{
@@ -476,6 +474,13 @@ namespace NMib::NCloud::NAppManager
 					.f_Wrap()
 					> fg_LogError("Malterlib/Cloud/AppManager", "Failed to stop a stale virtual machine window host")
 				;
+			}
+
+			// A force-stop during the wait found no window host to kill, so the start must not launch one afterwards
+			if (mp_nForceStops != nForceStops)
+			{
+				mp_State = EVirtualMachineState_Stopped;
+				co_return DMibErrorInstance("The virtual machine was force-stopped while it started");
 			}
 
 			TCPromiseFuturePair<CStr> RunningPromise;
@@ -589,6 +594,8 @@ namespace NMib::NCloud::NAppManager
 		{
 			using namespace NVirtualization;
 
+			++mp_nForceStops;
+
 			if (!mp_Launch)
 			{
 				mp_State = EVirtualMachineState_Stopped;
@@ -599,12 +606,11 @@ namespace NMib::NCloud::NAppManager
 
 			if (!mp_bHostLaunchFinished)
 			{
-				// Killing the window host also kills its VM.
-				co_await fg_TempCopy(mp_Launch)(&CProcessLaunchActor::f_Signal, int32(SIGKILL)).f_Wrap()
+				// Killing the window host also kills its VM. A launch that hasn't reported its process yet queues the kill, where a signal would be
+				// dropped and a stop would only ask the guest to shut down.
+				co_await fg_TempCopy(mp_Launch)(&CProcessLaunchActor::f_TerminateProcessTree).f_Wrap()
 					> fg_LogError("Malterlib/Cloud/AppManager", "Failed to kill the virtual machine window host")
 				;
-
-				co_await fg_TempCopy(mp_Launch)(&CProcessLaunchActor::f_StopProcess).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to stop the virtual machine window host");
 			}
 
 			co_await fg_Move(mp_Launch).f_Destroy().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to destroy the virtual machine window host launch");
@@ -1839,6 +1845,13 @@ namespace NMib::NCloud::NAppManager
 		if (pEnvironment->m_bWindowOpen)
 		{
 			co_await _pCommandLine->f_StdErr("Environment '{}' is already open in a window\n"_f << Name);
+			co_return 1;
+		}
+
+		// The window boots the VM itself, so it refuses the data that a removal partly deleted as a start does.
+		if (pEnvironment->m_bDataRemovalStarted)
+		{
+			co_await _pCommandLine->f_StdErr("A removal of environment '{}' deleted part of its data. Remove it again with --delete-application-data.\n"_f << Name);
 			co_return 1;
 		}
 

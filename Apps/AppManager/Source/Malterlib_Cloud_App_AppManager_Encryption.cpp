@@ -209,6 +209,20 @@ namespace NMib::NCloud::NAppManager
 			auto &KeyManagerInfo = *mp_KeyManagerSubscription.m_Actors.f_FindAny();
 			static constexpr umint c_KeyBits = 512;
 			Key = co_await KeyManagerInfo.m_Actor.f_CallActor(&CKeyManager::f_RequestKey)(pEncryptionApplication->m_Name, c_KeyBits / 8);
+
+			// The stops of the shutdown skip the close of storage that isn't open yet, so storage whose key arrives after the shutdown began
+			// is neither set up nor opened. A setup or open script that already runs when the shutdown begins finishes, and leaves the storage
+			// open when AppManager exits.
+			if (mp_State.m_bStoppingApp || mp_bStoppingApp || mp_bLaunchesEndedAtShutdown)
+			{
+				co_return DMibErrorInstance
+					(
+						"The AppManager is shutting down, so the encrypted storage of '{}' is not {}"_f
+						<< pEncryptionApplication->m_Name
+						<< (_Operation == EEncryptOperation_Setup ? "set up" : "opened")
+					)
+				;
+			}
 		}
 
 		CStr UniqueName = CHash_SHA256::fs_DigestFromData(mp_State.m_RootDirectory.f_GetStr(), mp_State.m_RootDirectory.f_GetLen()).f_GetString().f_Left(8);

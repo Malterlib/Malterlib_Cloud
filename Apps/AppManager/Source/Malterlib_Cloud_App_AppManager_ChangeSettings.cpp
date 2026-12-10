@@ -239,11 +239,13 @@ namespace NMib::NCloud::NAppManager
 
 		ChangedSettings = Application.m_Settings.f_ChangedSettings(NewSettings);
 
-		if ((ChangedSettings & EApplicationSetting_LaunchEnvironment) && !NewSettings.m_LaunchEnvironment.f_IsEmpty() && !fp_EnvironmentAcceptsApplications(NewSettings.m_LaunchEnvironment))
-			co_return Auditor.f_Exception(fg_Format("Launch environment '{}' does not exist. Add it with --environment-add.", NewSettings.m_LaunchEnvironment));
-
 		if ((ChangedSettings & EApplicationSetting_LaunchEnvironment) && !NewSettings.m_LaunchEnvironment.f_IsEmpty())
+		{
+			if (CStr Error = fp_CheckEnvironmentAcceptsApplications(NewSettings.m_LaunchEnvironment); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
+
 			co_await fp_CheckEnvironmentAccess(NewSettings.m_LaunchEnvironment, _CallingHostInfo);
+		}
 
 		if (ChangedSettings & (EApplicationSetting_RunAsUser | EApplicationSetting_ParentApplication))
 		{
@@ -379,8 +381,11 @@ namespace NMib::NCloud::NAppManager
 				co_return Auditor.f_Exception("Failed to exit old application, aborting update");
 
 			// Recheck the destination after stopping the application. It can be removed until the application settings reference it.
-			if (!NewSettings.m_LaunchEnvironment.f_IsEmpty() && !fp_EnvironmentAcceptsApplications(NewSettings.m_LaunchEnvironment))
-				co_return Auditor.f_Exception(fg_Format("Launch environment '{}' was removed while the settings changed", NewSettings.m_LaunchEnvironment));
+			if (!NewSettings.m_LaunchEnvironment.f_IsEmpty())
+			{
+				if (CStr EnvironmentError = fp_CheckEnvironmentAcceptsApplications(NewSettings.m_LaunchEnvironment); !EnvironmentError.f_IsEmpty())
+					co_return Auditor.f_Exception(EnvironmentError);
+			}
 
 			// Recheck Local environment account restrictions because an environment can begin using this application while it stops.
 			if (ChangedSettings & (EApplicationSetting_RunAsUser | EApplicationSetting_ParentApplication))

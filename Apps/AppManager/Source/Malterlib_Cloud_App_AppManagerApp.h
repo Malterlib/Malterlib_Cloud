@@ -54,6 +54,8 @@ namespace NMib::NCloud
 	NContainer::TCVector<NStr::CStr> fg_AppManager_BuildContainerRunArguments(CAppManagerContainerLaunch const &_Launch);
 	bool fg_AppManager_ContainerErrorReportsMissing(NStr::CStr const &_RuntimeExecutable, NStr::CStr const &_ErrorOutput);
 	bool fg_AppManager_ContainerVolumeErrorReportsMissing(NStr::CStr const &_RuntimeExecutable, NStr::CStr const &_ErrorOutput);
+	NStr::CStr fg_AppManager_EnvironmentContainerName(NStr::CStr const &_TransformedEnvironmentName);
+	NStr::CStr fg_AppManager_DataDeleteContainerName(NStr::CStr const &_TransformedEnvironmentName);
 
 	/// Bounds how long a container or VM guest can defer host reboots, the stops that wait for its updates and the waits for its configuration.
 	/// Idle waits bound guest work with deadlines of their own, and shutdown doesn't wait for guest work. A deferral that begins within
@@ -125,6 +127,7 @@ namespace NMib::NCloud
 			, NContainer::TCSet<NStr::CStr> const &_RelativeDirectories
 			, NStr::CStr const &_User
 			, NStr::CStr const &_Group
+			, NAtomic::TCAtomic<bool> const *_pAbort = nullptr
 		)
 	;
 #ifndef DPlatformFamily_Windows
@@ -141,6 +144,7 @@ namespace NMib::NCloud
 			, NStr::CStr const &_SourceDirectory
 			, NContainer::TCVector<NStr::CStr> const &_OldFiles
 			, NContainer::TCVector<NStr::CStr> const &_Files
+			, NAtomic::TCAtomic<bool> const *_pAbort = nullptr
 		)
 		-> NContainer::TCVector<NStr::CStr>
 	;

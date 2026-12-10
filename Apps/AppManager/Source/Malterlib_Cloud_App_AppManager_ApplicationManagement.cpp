@@ -51,21 +51,154 @@ namespace NMib::NCloud::NAppManager
 		;
 	}
 
+	// Returns the archive of a package, or empty when the package is a directory. A directory that holds nothing but an archive is that archive,
+	// as the download of a package from a version manager is. Blocks on the file system.
+	CStr CAppManagerActor::fsp_FindPackageArchive(CStr const &_Source)
+	{
+		if (!CFile::fs_FileExists(_Source, EFileAttrib_Directory))
+			return _Source;
+
+		auto Files = CFile::fs_FindFiles(_Source + "/*");
+		if (Files.f_GetLen() != 1 || !(Files[0].f_EndsWith(".tar.gz") || Files[0].f_EndsWith(".tar.zst") || Files[0].f_EndsWith(".tar")))
+			return {};
+
+		return Files[0];
+	}
+
+	// Returns the directory that holds the files of the package for fsp_UnpackApplication: the package itself when it is a directory, or empty
+	// when it is an archive, which is extracted into _ArchiveDestination.
+	//
+	// Extracting a large archive takes long, so the extraction runs as a launch that shutdown ends with its process tree instead of waiting for it,
+	// and that it refuses once it began. _ArchiveDestination then holds part of the package, which the caller deletes.
+	TCFuture<CStr> CAppManagerActor::fp_PreparePackageSource(CStr _Source, CStr _ArchiveDestination, CStr _ApplicationName, TCFunction<void (CStr const &_Info)> _fOnInfo)
+	{
+		CStr Archive;
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+			Archive = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [_Source, _ArchiveDestination]() -> CStr
+					{
+						CStr Archive = fsp_FindPackageArchive(_Source);
+						if (!Archive.f_IsEmpty())
+							CFile::fs_CreateDirectory(_ArchiveDestination);
+
+						return Archive;
+					}
+				)
+			;
+		}
+
+		if (Archive.f_IsEmpty())
+			co_return _Source;
+
+		CProcessLaunchActor::CSimpleLaunch Launch
+			(
+				mp_State.m_RootDirectory / "bin/bsdtar"
+				, fg_CreateVector<CStr>("--no-same-owner", "--no-xattr", "-xf", Archive)
+				, _ArchiveDestination
+				, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
+			)
+		;
+		Launch.m_Params.m_bMergeEnvironment = true;
+		Launch.m_LogName = "Application/{}/Extract"_f << _ApplicationName;
+
+		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "[{}] Extracting application", _ApplicationName);
+
+		auto Result = co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(Launch)).f_Wrap();
+		if (!Result)
+			co_return DMibErrorInstance("[{}] Extracting application failed: {}"_f << _ApplicationName << Result.f_GetExceptionStr());
+
+		if (CStr Output = Result->f_GetCombinedOut().f_Trim(); !Output.f_IsEmpty())
+			_fOnInfo(Output);
+
+		co_return {};
+	}
+
+#ifndef DPlatformFamily_Windows
+	static constexpr EFileAttrib gc_PackagePermissions
+		= EFileAttrib_UserRead
+		| EFileAttrib_UserWrite
+		| EFileAttrib_UserExecute
+		| EFileAttrib_GroupRead
+		| EFileAttrib_GroupWrite
+		| EFileAttrib_GroupExecute
+		| EFileAttrib_EveryoneRead
+		| EFileAttrib_EveryoneWrite
+		| EFileAttrib_EveryoneExecute
+	;
+	static constexpr EFileAttrib gc_OwnerAccess = EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute;
+#endif
+
+	// Gives the owner full access to the directories inside _Directory, which moving and deleting their entries needs. Links aren't followed, so
+	// nothing outside _Directory changes. Setting *_pAbort ends the pass with the error of an aborted unpack before
+	// its next directory.
+	void CAppManagerActor::fsp_GiveOwnerAccessToDirectories(CStr const &_Directory, NAtomic::TCAtomic<bool> const *_pAbort)
+	{
+#ifndef DPlatformFamily_Windows
+		auto fCheckAbort = [_pAbort]
+			{
+				if (_pAbort && _pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+					DMibError("The unpacking of the application was aborted");
+			}
+		;
+
+		CFile::CFindFilesOptions DirectoryOptions(_Directory + "/*", true);
+		DirectoryOptions.m_AttribMask = EFileAttrib_Directory | EFileAttrib_Link;
+		DirectoryOptions.m_fCheckAbort = fCheckAbort;
+
+		for (auto &Found : CFile::fs_FindFiles(DirectoryOptions))
+		{
+			fCheckAbort();
+
+			if (!(Found.m_Attribs & EFileAttrib_Directory) || (Found.m_Attribs & EFileAttrib_Link))
+				continue;
+
+			auto Attributes = CFile::fs_GetAttributes(Found.m_Path);
+			if ((Attributes & gc_OwnerAccess) != gc_OwnerAccess)
+				CFile::fs_SetAttributes(Found.m_Path, EFileAttrib_UnixAttributesValid | gc_OwnerAccess | (Attributes & gc_PackagePermissions));
+		}
+#endif
+	}
+
+	// An empty _Source means that _Destination already holds the package, which fp_PreparePackageSource extracted there. Archives are extracted
+	// by fp_PreparePackageSource, so _Source is otherwise a directory. With _bMoveSourceFiles, _Source is an extracted archive on the file system
+	// of _Destination, whose files are moved into place instead of copied: they keep the modes and hard links of the package from when they
+	// appear, and large files aren't read into memory. Setting *_pAbort ends the check of a forced install, the copy and the ownership changes
+	// with an error before their next entry.
 	auto CAppManagerActor::fsp_UnpackApplication
 		(
-			CStr const &_ApplicationRootDirectory
-			, CStr const &_Source
+			CStr const &_Source
 			, CStr const &_Destination
-			, CStr const &_ApplicationName
 			, CApplicationSettings const &_Settings
 			, TCVector<CStr> &o_Files
 			, TCSet<CStr> const &_AllowExist
 			, bool _bForceInstall
+			, bool _bMoveSourceFiles
 			, bool _bEnvironmentManagedStorage
 			, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
+			, NAtomic::TCAtomic<bool> const *_pAbort
 		)
-		-> CStr
+		-> void
 	{
+		auto fCheckAbort = [&]
+			{
+				if (_pAbort && _pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+					DMibError("The unpacking of the application was aborted");
+			}
+		;
+
+		if (!_Source.f_IsEmpty() && !CFile::fs_FileExists(_Source, EFileAttrib_Directory))
+			DMibError("The package '{}' isn't a directory, so it has to be extracted first"_f << _Source);
+
+#ifndef DPlatformFamily_Windows
+		// Moving a file out of an extracted directory needs write access to that directory, as does deleting the extraction after a refusal
+		// below, and the package can leave it out. The installed directories get the owner access from gc_OwnerAccess anyway, so adding it to
+		// the extracted directories doesn't change what is installed.
+		if (_bMoveSourceFiles && !_Source.f_IsEmpty())
+			fsp_GiveOwnerAccessToDirectories(_Source, _pAbort);
+#endif
+
 		// The allowed paths are matched by whole path components, so a package file such as .Environment.toml isn't taken for the .Environment
 		// directory.
 		auto fIsAllowedToExist = [&](CStr const &_Path)
@@ -80,8 +213,7 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		CStr Return;
-		if (!_bForceInstall && CFile::fs_FileExists(_Destination))
+		if (!_bForceInstall && !_Source.f_IsEmpty() && CFile::fs_FileExists(_Destination))
 		{
 			auto FoundFiles = CFile::fs_FindFiles(_Destination + "/*");
 			for (auto &File : FoundFiles)
@@ -95,23 +227,120 @@ namespace NMib::NCloud::NAppManager
 				if (!CFile::fs_FileExists(_Path, EFileAttrib_Directory) || CFile::fs_FileExists(_Path, EFileAttrib_Link))
 					return {};
 
-				if (CFile::fs_FindFiles(_Path + "/*", EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link, false, false).f_IsEmpty())
+				CFile::CFindFilesOptions Options(_Path + "/*", false);
+				Options.m_AttribMask = EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link;
+				Options.m_fCheckAbort = fCheckAbort;
+
+				if (CFile::fs_FindFiles(Options).f_IsEmpty())
 					return {};
 
 				return "The package has a file or link at '{}', where a directory with files exists. Move the directory away to install the package."_f << _Path;
 			}
 		;
 
-		// A forced install refuses a package that replaces a directory with files before it changes anything, so the refusal leaves the
-		// destination as it was.
-		if (_bForceInstall && CFile::fs_FileExists(_Source, EFileAttrib_Directory) && CFile::fs_FileExists(_Destination, EFileAttrib_Directory))
+		// The parents of a package entry are directories in the package, so the copy replaces a link of the destination among them before it
+		// copies the entry, and what the link points to stays as it is
+		auto fIsBelowLink = [&](CStr const &_DestinationPath)
+			{
+				for (CStr Parent = CFile::fs_GetPath(_DestinationPath); Parent.f_GetLen() > _Destination.f_GetLen(); Parent = CFile::fs_GetPath(Parent))
+				{
+					if (CFile::fs_FileExists(Parent, EFileAttrib_Link))
+						return true;
+				}
+
+				return false;
+			}
+		;
+
+		// An extracted archive installs the entries under the allowed paths that the destination doesn't have, and the copy creates the parents
+		// of an entry and reads its files before it reports it, so the entries whose destination the install keeps under the allowed paths are
+		// removed from the extraction with what is below them first, before anything changes the destination: a file or a link, also one that
+		// takes the place of a directory of the package, and a directory where the package has a file or link. Nothing is then written through a
+		// kept link or below a kept file, and a kept file isn't read. Only directories on both sides stay, so their missing entries are installed.
+		if (_bMoveSourceFiles && !_Source.f_IsEmpty() && CFile::fs_FileExists(_Destination, EFileAttrib_Directory))
 		{
+			// Deleting needs write access only to the parent directory, which the extracted directories have from above. Making a read-only
+			// entry writable would change the mode of what a link of the package points to, like a file that the package installs elsewhere.
+			// Windows refuses to delete read-only files, and sets the attributes of a link on the link itself.
+			auto fDeleteEntry = [&](CFile::CFoundFile const &_Entry)
+				{
+					if ((_Entry.m_Attribs & EFileAttrib_Directory) && !(_Entry.m_Attribs & EFileAttrib_Link))
+					{
+						CFile::fs_DeleteDirectory(_Entry.m_Path);
+						return;
+					}
+
+#ifdef DPlatformFamily_Windows
+					if (_Entry.m_Attribs & EFileAttrib_ReadOnly)
+						CFile::fs_MakeFileWritable(_Entry.m_Path);
+#endif
+					CFile::fs_DeleteFile(_Entry.m_Path);
+				}
+			;
+
+			// A staged tree can be large, so it is deleted an entry at a time with the abort checks of the scans. The search reports a directory
+			// after what is below it and doesn't follow links.
+			auto fDeleteTree = [&](CFile::CFoundFile const &_Root)
+				{
+					CFile::CFindFilesOptions Options(_Root.m_Path + "/*", true);
+					Options.m_AttribMask = EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link | EFileAttrib_FindDirectoryLast;
+					Options.m_fCheckAbort = fCheckAbort;
+
+					for (auto &Entry : CFile::fs_FindFiles(Options))
+					{
+						fCheckAbort();
+						fDeleteEntry(Entry);
+					}
+
+					fDeleteEntry(_Root);
+				}
+			;
+
 			CFile::CFindFilesOptions SourceOptions(_Source + "/*", true);
 			SourceOptions.m_AttribMask = EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link;
+			SourceOptions.m_fCheckAbort = fCheckAbort;
 
 			umint SourcePrefixLen = _Source.f_GetLen() + 1;
 			for (auto &Found : CFile::fs_FindFiles(SourceOptions))
 			{
+				fCheckAbort();
+
+				// An entry below a removed one is gone with it
+				if (!CFile::fs_FileExists(Found.m_Path) && !CFile::fs_FileExists(Found.m_Path, EFileAttrib_Link))
+					continue;
+
+				CStr DestinationPath = _Destination / Found.m_Path.f_Extract(SourcePrefixLen);
+				if (!fIsAllowedToExist(DestinationPath))
+					continue;
+
+				bool bDestinationLink = CFile::fs_FileExists(DestinationPath, EFileAttrib_Link);
+				if (!bDestinationLink && !CFile::fs_FileExists(DestinationPath))
+					continue;
+
+				bool bSourceDirectory = (Found.m_Attribs & EFileAttrib_Directory) && !(Found.m_Attribs & EFileAttrib_Link);
+				if (bSourceDirectory && !bDestinationLink && CFile::fs_FileExists(DestinationPath, EFileAttrib_Directory))
+					continue;
+
+				if (bSourceDirectory)
+					fDeleteTree(Found);
+				else
+					fDeleteEntry(Found);
+			}
+		}
+
+		// A forced install refuses a package that replaces a directory with files before it changes anything, so the refusal leaves the
+		// destination as it was.
+		if (_bForceInstall && !_Source.f_IsEmpty() && CFile::fs_FileExists(_Destination, EFileAttrib_Directory))
+		{
+			CFile::CFindFilesOptions SourceOptions(_Source + "/*", true);
+			SourceOptions.m_AttribMask = EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link;
+			SourceOptions.m_fCheckAbort = fCheckAbort;
+
+			umint SourcePrefixLen = _Source.f_GetLen() + 1;
+			for (auto &Found : CFile::fs_FindFiles(SourceOptions))
+			{
+				fCheckAbort();
+
 				if ((Found.m_Attribs & EFileAttrib_Directory) && !(Found.m_Attribs & EFileAttrib_Link))
 					continue;
 
@@ -119,27 +348,65 @@ namespace NMib::NCloud::NAppManager
 				if (fIsAllowedToExist(DestinationPath))
 					continue;
 
-				// The parents of a package entry are directories in the package, so the copy replaces a link of the destination among them before it
-				// copies the entry, and what the link points to stays as it is
-				bool bBelowLink = false;
-				for (CStr Parent = CFile::fs_GetPath(DestinationPath); Parent.f_GetLen() > _Destination.f_GetLen(); Parent = CFile::fs_GetPath(Parent))
-				{
-					if (CFile::fs_FileExists(Parent, EFileAttrib_Link))
-					{
-						bBelowLink = true;
-						break;
-					}
-				}
-
-				if (bBelowLink)
+				if (fIsBelowLink(DestinationPath))
 					continue;
 
 				if (CStr Error = fDirectoryReplacementError(DestinationPath); !Error.f_IsEmpty())
 					DMibError(Error);
 			}
+
+#ifndef DPlatformFamily_Windows
+			// A directory that the destination keeps gets the mode of the package before files are moved or copied into it, as a created one,
+			// so a private directory of the package stays private. The owner keeps access while the copy fills it, and the ownership pass below
+			// removes write access for others.
+			for (auto &Found : CFile::fs_FindFiles(SourceOptions))
+			{
+				fCheckAbort();
+
+				if (!(Found.m_Attribs & EFileAttrib_Directory) || (Found.m_Attribs & EFileAttrib_Link))
+					continue;
+
+				CStr DestinationPath = _Destination / Found.m_Path.f_Extract(SourcePrefixLen);
+				if (fIsAllowedToExist(DestinationPath) || fIsBelowLink(DestinationPath))
+					continue;
+
+				if (!CFile::fs_FileExists(DestinationPath, EFileAttrib_Directory) || CFile::fs_FileExists(DestinationPath, EFileAttrib_Link))
+					continue;
+
+				CFile::fs_SetAttributes(DestinationPath, EFileAttrib_UnixAttributesValid | gc_OwnerAccess | (CFile::fs_GetAttributes(Found.m_Path) & gc_PackagePermissions));
+			}
+#endif
+
+			// The files of the package that replace files of the destination are moved before the copy, which would otherwise compare their
+			// bytes in memory. The copy then finds them only in the destination, which a forced install keeps.
+			if (_bMoveSourceFiles)
+			{
+				for (auto &Found : CFile::fs_FindFiles(SourceOptions))
+				{
+					fCheckAbort();
+
+					if (!(Found.m_Attribs & EFileAttrib_File) || (Found.m_Attribs & EFileAttrib_Link))
+						continue;
+
+					CStr DestinationPath = _Destination / Found.m_Path.f_Extract(SourcePrefixLen);
+					if (fIsAllowedToExist(DestinationPath) || fIsBelowLink(DestinationPath))
+						continue;
+
+					if (!CFile::fs_FileExists(DestinationPath, EFileAttrib_File) || CFile::fs_FileExists(DestinationPath, EFileAttrib_Link))
+						continue;
+
+					CFile::fs_AtomicReplaceFile(Found.m_Path, DestinationPath);
+				}
+			}
 		}
 
-		if (CFile::fs_FileExists(_Source, EFileAttrib_Directory))
+#ifndef DPlatformFamily_Windows
+		TCMap<CStr, CStr> CopiedFiles;
+#endif
+
+		// The copy of a directory package holds a file in memory to compare or copy it. Large packages come as archives, whose files are moved.
+		// The copy reads each file before it reports it, also one it moves, so the files of a package must be readable by the AppManager.
+		if (!_Source.f_IsEmpty())
 		{
 			CFile::fs_DiffCopyFileOrDirectory
 				(
@@ -147,6 +414,8 @@ namespace NMib::NCloud::NAppManager
 					, _Destination
 					, [&](CFile::EDiffCopyChange _Change, NStr::CStr const &_Source, NStr::CStr const &_Destination, NStr::CStr const &_Link) -> CFile::EDiffCopyChangeAction
 					{
+						fCheckAbort();
+
 						// A forced install keeps the files that only the destination has. Deletions with a source replace a destination entry of
 						// another type, or a link with another target, with the entry of the package.
 						if
@@ -159,27 +428,52 @@ namespace NMib::NCloud::NAppManager
 							return CFile::EDiffCopyChangeAction_Skip;
 						}
 
+						// An extracted archive installs the entries under the allowed paths that the destination doesn't have, like the seed files of
+						// .home, as an extraction into place did. What the destination has there stays, and the allowed paths stay out of the
+						// package files.
 						if (fIsAllowedToExist(_Destination))
+						{
+							bool bCreated
+								= _Change == CFile::EDiffCopyChange_FileCreated || _Change == CFile::EDiffCopyChange_DirectoryCreated || _Change == CFile::EDiffCopyChange_LinkCreated
+							;
+
+							if (!_bMoveSourceFiles || !bCreated || CFile::fs_FileExists(_Destination) || CFile::fs_FileExists(_Destination, EFileAttrib_Link))
+								return CFile::EDiffCopyChangeAction_Skip;
+						}
+
+						if (_bMoveSourceFiles && (_Change == CFile::EDiffCopyChange_FileCreated || _Change == CFile::EDiffCopyChange_FileChanged))
+						{
+							CFile::fs_AtomicReplaceFile(_Source, _Destination);
 							return CFile::EDiffCopyChangeAction_Skip;
+						}
 
 #ifndef DPlatformFamily_Windows
 						// A file that a forced install finds with the bytes of the package keeps its attributes, so it gets the mode of the package, and
 						// a private file of the package stays private. The ownership pass below removes write access for others.
 						if (_Change == CFile::EDiffCopyChange_NoChange)
 						{
-							constexpr EFileAttrib c_Permissions
-								= EFileAttrib_UserRead
-								| EFileAttrib_UserWrite
-								| EFileAttrib_UserExecute
-								| EFileAttrib_GroupRead
-								| EFileAttrib_GroupWrite
-								| EFileAttrib_GroupExecute
-								| EFileAttrib_EveryoneRead
-								| EFileAttrib_EveryoneWrite
-								| EFileAttrib_EveryoneExecute
-							;
-							CFile::fs_SetAttributes(_Destination, EFileAttrib_UnixAttributesValid | (CFile::fs_GetAttributes(_Source) & c_Permissions));
+							CFile::fs_SetAttributes(_Destination, EFileAttrib_UnixAttributesValid | (CFile::fs_GetAttributes(_Source) & gc_PackagePermissions));
 							return CFile::EDiffCopyChangeAction_Perform;
+						}
+
+						// The copy writes a file with default permissions, so it gets the mode of the package after the copy
+						if (_Change == CFile::EDiffCopyChange_FileCreated || _Change == CFile::EDiffCopyChange_FileChanged)
+							CopiedFiles[_Destination] = _Source;
+
+						// A directory gets the mode of the package, so a private directory of the package stays private. The owner keeps access
+						// while the copy fills it, and the ownership pass below removes write access for others. Package permissions are the mode bits,
+						// so ACLs that an archive restored on its directories aren't installed, as for directory packages.
+						if (_Change == CFile::EDiffCopyChange_DirectoryCreated)
+						{
+							CFile::fs_CreateDirectory
+								(
+									_Destination
+									, EFileAttrib_UnixAttributesValid | gc_OwnerAccess | (CFile::fs_GetAttributes(_Source) & gc_PackagePermissions)
+									, EFileAttrib_UnixAttributesValid | gc_OwnerAccess
+								)
+							;
+
+							return CFile::EDiffCopyChangeAction_Skip;
 						}
 #endif
 
@@ -198,21 +492,14 @@ namespace NMib::NCloud::NAppManager
 				)
 			;
 		}
-		else
-		{
-			CFile::fs_CreateDirectory(_Destination);
-			TCVector<CStr> Options;
 
-			CStr Output = fsp_RunTool
-				(
-					CStr::CFormat("[{}] Extracting application") << _ApplicationName
-					, _ApplicationRootDirectory / "bin/bsdtar"
-					, _Destination
-					, fg_CreateVector<CStr>("--no-same-owner", "--no-xattr", "-xf", _Source)
-				)
-			;
-			Return = Output;
+#ifndef DPlatformFamily_Windows
+		for (auto &Source : CopiedFiles)
+		{
+			fCheckAbort();
+			CFile::fs_SetAttributes(CopiedFiles.fs_GetKey(Source), EFileAttrib_UnixAttributesValid | (CFile::fs_GetAttributes(Source) & gc_PackagePermissions));
 		}
+#endif
 
 		auto &Settings = _Settings;
 
@@ -243,6 +530,7 @@ namespace NMib::NCloud::NAppManager
 
 		CFile::CFindFilesOptions FindOptions(_Destination + "/*", true);
 		FindOptions.m_AttribMask = EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link | EFileAttrib_FindDirectoryLast;
+		FindOptions.m_fCheckAbort = fCheckAbort;
 
 		auto Files = CFile::fs_FindFiles(FindOptions);
 
@@ -254,6 +542,8 @@ namespace NMib::NCloud::NAppManager
 		umint PrefixLen = _Destination.f_GetLen() + 1;
 		for (auto &File : Files)
 		{
+			fCheckAbort();
+
 			if (fIsAllowedToExist(File.m_Path))
 				continue;
 
@@ -273,8 +563,6 @@ namespace NMib::NCloud::NAppManager
 
 			o_Files.f_Insert(File.m_Path.f_Extract(PrefixLen));
 		}
-
-		return Return;
 	}
 
 	TCFuture<void> CAppManagerActor::fp_UpdateApplicationJson(TCSharedPointer<CApplication> _pApplication)
@@ -440,6 +728,7 @@ namespace NMib::NCloud::NAppManager
 
 		ApplicationJson["PreventLaunchUser"] = Application.m_bPreventLaunch_User;
 		ApplicationJson["PreventLaunchUpdate"] = Application.m_bPreventLaunch_Update;
+		ApplicationJson["SelfUpdatePending"] = Settings.m_bSelfUpdateSource && Application.m_bJustUpdated;
 		ApplicationJson["AppManagerVersion"] = Settings.m_AppManagerVersion;
 		ApplicationJson["LaunchInProcess"] = Settings.m_bLaunchInProcess;
 		ApplicationJson["LaunchEnvironment"] = Settings.m_LaunchEnvironment;
@@ -498,7 +787,8 @@ namespace NMib::NCloud::NAppManager
 	// dependencies. _FilesVersionInfo is the version info of the files in _ApplicationDir, which names the low port executables.
 	// _ReassignFileOwners selects with EApplicationSetting_RunAsUser and EApplicationSetting_RunAsGroup the parts of the account of _Settings
 	// that the regular files and the package directories of _Files get, for entries that an install or update brings, a changed account or a
-	// forced update of the permissions; otherwise those entries keep the owners an administrator can have given them
+	// forced update of the permissions; otherwise those entries keep the owners an administrator can have given them. Setting *_pAbort ends the
+	// pass over the files with an error.
 	auto CAppManagerActor::fsp_UpdateApplicationFilePermissions
 		(
 			CStr const &_ApplicationDir
@@ -509,10 +799,16 @@ namespace NMib::NCloud::NAppManager
 			, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 			, TCFunction<void (CStr const &_Info)> const &_fLogInfo
 			, EApplicationSetting _ReassignFileOwners
+			, NAtomic::TCAtomic<bool> const *_pAbort
 		)
 		-> TCMap<CStr, CStr>
 	{
 		TCMap<CStr, CStr> LowPortExecutablesToGrant;
+
+		// Once the abort is set, shutdown can close the encrypted storage of a parent application, after which the paths resolve on the mount point,
+		// so the pass creates nothing in the application directory after it
+		if (_pAbort && _pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+			DMibError("The update of the application file permissions was aborted");
 
 #ifdef DPlatformFamily_Windows
 		// Windows leaves ownership unchanged. All reparse points count as links there, including file-provider placeholders that do not redirect
@@ -549,6 +845,9 @@ namespace NMib::NCloud::NAppManager
 		TCSet<CStr> ReassignedEntries;
 		for (auto &File : _Files)
 		{
+			if (_pAbort && _pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+				DMibError("The update of the application file permissions was aborted");
+
 			// Give new empty package directories and retained files the new account as needed. Unpacking can create directories as root and
 			// retained files can still belong to the old account. A package directory that an update keeps gets the account too, so other
 			// accounts get access through directories that the package doesn't list.
@@ -564,9 +863,9 @@ namespace NMib::NCloud::NAppManager
 				ReassignedEntries[File];
 		}
 
-		fg_AppManager_SetApplicationDirectoryOwners(LinkDirectory, _ApplicationDir, Directories, User, Group);
+		fg_AppManager_SetApplicationDirectoryOwners(LinkDirectory, _ApplicationDir, Directories, User, Group, _pAbort);
 		if (!ReassignedEntries.f_IsEmpty())
-			fg_AppManager_SetApplicationDirectoryOwners(LinkDirectory, _ApplicationDir, ReassignedEntries, ReassignUser, ReassignGroup);
+			fg_AppManager_SetApplicationDirectoryOwners(LinkDirectory, _ApplicationDir, ReassignedEntries, ReassignUser, ReassignGroup, _pAbort);
 #endif
 
 #ifdef DPlatformFamily_Linux
@@ -575,8 +874,13 @@ namespace NMib::NCloud::NAppManager
 		// package files are lost here, as they are when an update replaces the files.
 		if (auto pLowPortExetutables = _FilesVersionInfo.m_ExtraInfo.f_GetMember("LowPortExecutables", EJsonType_Array))
 		{
+			// The pass stops before its next executable once shutdown aborts it. The setcap of one executable, and the digest of one that setcap
+			// failed for, aren't interrupted: like a single file operation of a copy, they take seconds at most.
 			for (auto &Executable : pLowPortExetutables->f_Array())
 			{
+				if (_pAbort && _pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+					DMibError("The update of the application file permissions was aborted");
+
 				if (!Executable.f_IsString())
 					continue;
 

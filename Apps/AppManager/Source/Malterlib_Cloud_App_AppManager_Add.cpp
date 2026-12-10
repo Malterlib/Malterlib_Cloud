@@ -5,6 +5,8 @@
 #include <Mib/Cryptography/RandomID>
 #include <Mib/Concurrency/ActorSubscription>
 #include <Mib/Concurrency/AsyncDestroy>
+#include <Mib/Concurrency/LogError>
+#include <Mib/File/FileBeneath>
 
 #include "Malterlib_Cloud_App_AppManager.h"
 
@@ -574,8 +576,11 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
-		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty() && !fp_EnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment))
-			co_return Auditor.f_Exception(fg_Format("Launch environment '{}' does not exist. Add it with --environment-add.", pApplication->m_Settings.m_LaunchEnvironment));
+		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
+		{
+			if (CStr Error = fp_CheckEnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
+		}
 
 		// For environment-managed storage, the host stages the package and the agent applies it in the application directory.
 		auto pRemoteStorageEnvironment = fp_ApplicationRemoteStorageEnvironment(*pApplication);
@@ -611,9 +616,24 @@ namespace NMib::NCloud::NAppManager
 			pApplication->m_pParentApplication->m_Children.f_Insert(*pApplication);
 		}
 
-		auto Cleanup = g_OnScopeExitActor / [pApplication]
+		// The backup of the parent application reads its children as it starts, and leaves out the staging directory of an archive add of each.
+		// The add of a child restarts it once: before it extracts an archive, or after the application is added. A failed add that restarted it
+		// restarts it again once the child and its staging directory are deleted, so the backup no longer leaves out that directory of the parent.
+		TCSharedPointer<bool> pParentBackupRestarted = fg_Construct(false);
+
+		auto Cleanup = g_OnScopeExitActor / [this, pApplication, pParentBackupRestarted]
 			{
 				pApplication->f_Delete();
+
+				if (!*pParentBackupRestarted)
+					return;
+
+				if (auto *pParent = mp_Applications.f_FindEqual(pApplication->m_Settings.m_ParentApplication))
+				{
+					fp_RestartApplicationBackup(*pParent)
+						> fg_LogError("Malterlib/Cloud/AppManager", "Failed to restart the backup of application '{}'"_f << pApplication->m_Settings.m_ParentApplication)
+					;
+				}
 			}
 		;
 
@@ -816,8 +836,11 @@ namespace NMib::NCloud::NAppManager
 				// The pin also keeps the environment from being removed until the download ends, since closing encryption only waits for the
 				// stagings of the environments that exist. The setup of the encryption above can suspend while a removal starts.
 				auto *pCurrentEnvironment = mp_Environments.f_FindEqual(pRemoteStorageEnvironment->m_Name);
-				if (!pCurrentEnvironment || *pCurrentEnvironment != pRemoteStorageEnvironment || pRemoteStorageEnvironment->m_bRemoving)
+				if (!pCurrentEnvironment || *pCurrentEnvironment != pRemoteStorageEnvironment)
 					co_return Auditor.f_Exception(fg_Format("Launch environment '{}' is being removed", pRemoteStorageEnvironment->m_Name));
+
+				if (CStr Error = fp_CheckEnvironmentAcceptsApplications(pRemoteStorageEnvironment->m_Name); !Error.f_IsEmpty())
+					co_return Auditor.f_Exception(Error);
 
 				pDownloadStagingEnvironment = pRemoteStorageEnvironment;
 				++pDownloadStagingEnvironment->m_nHostStagings;
@@ -834,11 +857,13 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		// Recheck the launch environment and access after applying package settings because the package can select a different environment.
-		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty() && !fp_EnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment))
-			co_return Auditor.f_Exception(fg_Format("Launch environment '{}' does not exist. Add it with --environment-add.", pApplication->m_Settings.m_LaunchEnvironment));
-
 		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
+		{
+			if (CStr Error = fp_CheckEnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
+
 			co_await fp_CheckEnvironmentAccess(pApplication->m_Settings.m_LaunchEnvironment, _CallingHostInfo);
+		}
 
 		// The package can select a different launch environment after automatic platform selection.
 		if (auto *pEnvironment = mp_Environments.f_FindEqual(pApplication->m_Settings.m_LaunchEnvironment))
@@ -875,8 +900,8 @@ namespace NMib::NCloud::NAppManager
 		TCSharedPointer<CEnvironment> pPendingInstallEnvironment;
 		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
 		{
-			if (!fp_EnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment))
-				co_return Auditor.f_Exception(fg_Format("Launch environment '{}' is being removed", pApplication->m_Settings.m_LaunchEnvironment));
+			if (CStr Error = fp_CheckEnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
 
 			// Shutdown stops the environments without waiting for the installs in them. The distributed app marks the shutdown before the
 			// AppManager does, and a local package sets up its encryption below.
@@ -895,7 +920,14 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		if (!_FromLocalFile.f_IsEmpty())
+		{
+			// Shutdown aborts the extraction of a package, so a local package is refused during shutdown before it sets up encryption that the
+			// refusal would leave mounted, also for an application without a launch environment.
+			if ((mp_bStoppingApp || mp_State.m_bStoppingApp) && (!bNullApplication || !pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty()))
+				co_return Auditor.f_Exception("The AppManager is shutting down");
+
 			co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, _bForceOverwrite) % Auditor);
+		}
 
 		mp_AddingApplicationsInStorage[pApplication->m_Name] = pApplication;
 
@@ -951,38 +983,37 @@ namespace NMib::NCloud::NAppManager
 				{
 					auto BlockingActorCheckout = fg_BlockingActor();
 
+					co_await
+						(
+							g_Dispatch(BlockingActorCheckout)
+							/ [=]
+							{
+								if (CFile::fs_FileExists(UnpackRoot))
+									CFile::fs_DeleteDirectoryRecursive(UnpackRoot);
+							}
+							% "Failed to unpack application"
+							% Auditor
+						)
+					;
+				}
+
+				CStr UnpackSource = co_await (fp_PreparePackageSource(SourcePath, UnpackDirectory, pApplication->m_Name, _fOnInfo) % "Failed to unpack application" % Auditor);
+
+				{
+					auto BlockingActorCheckout = fg_BlockingActor();
+
 					Files = co_await
 						(
 							g_Dispatch(BlockingActorCheckout)
-							/
-							[
-								=
-								, Settings = pApplication->m_Settings
-								, ApplicationName = pApplication->m_Name
-								, pUniqueUserGroup = mp_pUniqueUserGroup
-								, RootDirectory = mp_State.m_RootDirectory
-							]
-							() mutable
+							/ [=, Settings = pApplication->m_Settings, pUniqueUserGroup = mp_pUniqueUserGroup, pAbort = mp_pAbortFileReplacements]() mutable
 							{
 								// Leave ownership unset during host unpacking. The agent resolves the guest users and groups and assigns
 								// ownership.
 								Settings.m_RunAsUser = {};
 								Settings.m_RunAsGroup = {};
 
-								if (CFile::fs_FileExists(SourcePath, EFileAttrib_Directory))
-								{
-									auto SourceFiles = CFile::fs_FindFiles(SourcePath + "/*");
-									if (SourceFiles.f_GetLen() == 1 && (SourceFiles[0].f_EndsWith(".tar.gz") || SourceFiles[0].f_EndsWith(".tar.zst") || SourceFiles[0].f_EndsWith(".tar")))
-										SourcePath = SourceFiles[0];
-								}
-
-								if (CFile::fs_FileExists(UnpackRoot))
-									CFile::fs_DeleteDirectoryRecursive(UnpackRoot);
-
 								TCVector<CStr> Files;
-								CStr Output = fsp_UnpackApplication(RootDirectory, SourcePath, UnpackDirectory, ApplicationName, Settings, Files, {}, false, true, pUniqueUserGroup);
-								if (!Output.f_IsEmpty())
-									_fOnInfo(Output.f_TrimRight());
+								fsp_UnpackApplication(UnpackSource, UnpackDirectory, Settings, Files, {}, false, false, true, pUniqueUserGroup, pAbort.f_Get());
 								return Files;
 							}
 							% "Failed to unpack application"
@@ -1069,10 +1100,153 @@ namespace NMib::NCloud::NAppManager
 		}
 		else
 		{
+			// An archive is extracted next to the files it is installed over and then installed like a directory package, so a forced install
+			// checks the whole package against the destination before it changes anything there. Its files are moved into place, since the
+			// extraction is on the file system of the destination.
+			CStr ArchiveUnpackRoot = Directory / "TempVersionUnpack";
+			CStr ArchiveUnpackName = fg_FastRandomID();
+			CStr ArchiveUnpackDirectory = ArchiveUnpackRoot / ArchiveUnpackName;
+			CStr UnpackSource;
+
+			// The name of the application is free again before the cleanup of a failed add runs, so a retry of the add can unpack into the root
+			// meanwhile. The cleanup deletes only its own directory, and the root only when it is empty, as for downloads. An extraction that
+			// failed before the install gave the owner access to its directories can have left directories without write access, which deleting
+			// their entries needs. Shutdown ends the cleanup before its next directory or entry, which leaves the rest of the staging directory
+			// under TempVersionUnpack, where backups leave it out and installs allow it to exist. Windows has no CFileBeneath, so there the
+			// staging directory is deleted in one call that runs to its end.
+			auto CleanupArchiveUnpack = g_BlockingActorSubscription / [ArchiveUnpackRoot, ArchiveUnpackName, ArchiveUnpackDirectory, pAbort = mp_pAbortFileReplacements]
+				{
+					try
+					{
+						if (CFile::fs_FileExists(ArchiveUnpackDirectory, EFileAttrib_Directory))
+							fsp_GiveOwnerAccessToDirectories(ArchiveUnpackDirectory, pAbort.f_Get());
+
+						if (CFile::fs_FileExists(ArchiveUnpackDirectory, EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link))
+						{
+#ifdef DPlatformFamily_Windows
+							CFile::fs_DeleteDirectoryRecursive(ArchiveUnpackDirectory);
+#else
+							auto fCheckAbort = [&]
+								{
+									if (pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+										DMibError("The AppManager is stopping");
+								}
+							;
+
+							CFileBeneath::fs_DeleteRecursive(ArchiveUnpackRoot, ArchiveUnpackName, fCheckAbort);
+#endif
+						}
+
+						if (CFile::fs_FileExists(ArchiveUnpackRoot) && CFile::fs_FindFiles(ArchiveUnpackRoot / "*", EFileAttrib_File | EFileAttrib_Directory).f_IsEmpty())
+							CFile::fs_DeleteDirectory(ArchiveUnpackRoot);
+					}
+					catch (CExceptionFile const &_Exception)
+					{
+						[[maybe_unused]] auto &Exception = _Exception;
+						DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up the application unpack: {}", Exception);
+					}
+					catch (NException::CException const &_Exception)
+					{
+						if (!pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+							throw;
+
+						[[maybe_unused]] auto &Exception = _Exception;
+						DMibLogWithCategory
+							(
+								Malterlib/Cloud/AppManager
+								, Info
+								, "The AppManager is stopping, so the application unpack '{}' is left partly deleted: {}"
+								, ArchiveUnpackDirectory
+								, Exception
+							)
+						;
+					}
+				}
+			;
+
+			// A failed add unlinks the child before its staging directory is deleted, and the backup that the add restarts then doesn't leave
+			// that directory out, so a failed add that restarted the backup of the parent restarts it again only once the staging is deleted.
+			auto RestartParentBackupAfterUnpackCleanup = co_await fg_AsyncDestroy
+				(
+					[this, &CleanupArchiveUnpack, pParentBackupRestarted, ParentName = pApplication->m_Settings.m_ParentApplication]() -> TCFuture<void>
+					{
+						if (!*pParentBackupRestarted)
+							co_return {};
+
+						*pParentBackupRestarted = false;
+						auto CleanupUnpack = fg_Move(CleanupArchiveUnpack);
+						CStr LocalParentName = ParentName;
+
+						auto CleanupResult = co_await CleanupUnpack->f_Destroy().f_Wrap();
+						if (!CleanupResult)
+							DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up the application unpack: {}", CleanupResult.f_GetExceptionStr());
+
+						// The stops of the shutdown end the backup of the parent, so a restart would only start a backup that they then have to end
+						if (mp_bStoppingApp || mp_State.m_bStoppingApp)
+							co_return {};
+
+						if (auto *pParent = mp_Applications.f_FindEqual(LocalParentName))
+							fp_RestartApplicationBackup(*pParent) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to restart the backup of application '{}'"_f << LocalParentName);
+
+						co_return {};
+					}
+				)
+			;
+
+			if (!bNullApplication)
+			{
+				// The package was validated above, so an add that fails its validation leaves the backup of the parent running. For an archive the
+				// restart is awaited, so the backup that ends doesn't read the extraction. A directory package has no extraction, so its add doesn't
+				// wait for the backup to end, and restarts it after the application is added. A parent whose stop has begun keeps its backup
+				// until the stop ends it after the pre-stop hook, so the restart leaves it, and an extraction during that hook can be read by
+				// its last backup run. That run then only holds extra staging files under TempVersionUnpack of the child, which aren't
+				// application data.
+				if (auto *pParent = mp_Applications.f_FindEqual(pApplication->m_Settings.m_ParentApplication); pApplication->f_IsChildApp() && pParent && (*pParent)->m_BackupClient)
+				{
+					CStr Archive;
+					{
+						auto BlockingActorCheckout = fg_BlockingActor();
+						Archive = co_await
+							(
+								g_Dispatch(BlockingActorCheckout) / [SourcePath]() -> CStr
+								{
+									return fsp_FindPackageArchive(SourcePath);
+								}
+								% "Failed to read the application package" % Auditor
+							)
+						;
+					}
+
+					if (auto *pParentNow = mp_Applications.f_FindEqual(pApplication->m_Settings.m_ParentApplication); !Archive.f_IsEmpty() && pParentNow)
+					{
+						*pParentBackupRestarted = true;
+						co_await fp_RestartApplicationBackup(*pParentNow).f_Wrap()
+							> fg_LogError("Malterlib/Cloud/AppManager", "Failed to restart the backup of application '{}'"_f << pApplication->m_Settings.m_ParentApplication)
+						;
+					}
+
+					// A removal of the parent during the waits above closes its encrypted storage, so the extraction would write to the unencrypted mount
+					// point. A close in progress at this check, or begun after it, isn't awaited: adding a child and removing its parent are manual commands not run at
+					// the same time.
+					if (!pApplication->m_pParentApplication || !pApplication->m_pParentApplication->f_EncryptionOpened())
+					{
+						co_return Auditor.f_Exception
+							(
+								fg_Format("Parent application '{}' was removed or closed its encrypted storage while the application was added", pApplication->m_Settings.m_ParentApplication)
+							)
+						;
+					}
+				}
+
+				UnpackSource = co_await (fp_PreparePackageSource(SourcePath, ArchiveUnpackDirectory, pApplication->m_Name, _fOnInfo) % "Failed to unpack application" % Auditor);
+				if (UnpackSource.f_IsEmpty())
+					UnpackSource = ArchiveUnpackDirectory;
+			}
+
 			auto BlockingActorCheckout = fg_BlockingActor();
 			auto [UnpackedFiles, LowPortExecutablesToGrant] = co_await
 				(
-					g_Dispatch(BlockingActorCheckout) / [=, pUniqueUserGroup = mp_pUniqueUserGroup, RootDirectory = mp_State.m_RootDirectory]
+					g_Dispatch(BlockingActorCheckout) / [=, pUniqueUserGroup = mp_pUniqueUserGroup, pAbort = mp_pAbortFileReplacements]
 					() mutable -> TCTuple<TCVector<CStr>, TCMap<CStr, CStr>>
 					{
 						auto &Settings = pApplication->m_Settings;
@@ -1082,12 +1256,6 @@ namespace NMib::NCloud::NAppManager
 
 						if (!bNullApplication)
 						{
-							if (CFile::fs_FileExists(SourcePath, EFileAttrib_Directory))
-							{
-								auto Files = CFile::fs_FindFiles(SourcePath + "/*");
-								if (Files.f_GetLen() == 1 && (Files[0].f_EndsWith(".tar.gz") || Files[0].f_EndsWith(".tar.zst") || Files[0].f_EndsWith(".tar")))
-									SourcePath = Files[0];
-							}
 							TCSet<CStr> AllowExist;
 							// Environments and VM images whose parent this application is keep their storage here, also after their removal kept it,
 							// so a forced install over that storage doesn't list it as package files that the next update deletes.
@@ -1096,24 +1264,23 @@ namespace NMib::NCloud::NAppManager
 							AllowExist[Directory + "/lost+found"];
 							AllowExist[Directory + "/.home"];
 							AllowExist[Directory + "/.tmp"];
+							AllowExist[ArchiveUnpackRoot];
 							if (!pDeletePath->f_IsEmpty())
 								AllowExist[CFile::fs_GetPath(*pDeletePath)];
-							CStr Output = fsp_UnpackApplication
+							fsp_UnpackApplication
 								(
-									RootDirectory
-									, SourcePath
+									UnpackSource
 									, Directory
-									, pApplication->m_Name
 									, pApplication->m_Settings
 									, Files
 									, AllowExist
 									, _bForceInstall
+									, UnpackSource == ArchiveUnpackDirectory
 									, false
 									, pUniqueUserGroup
+									, pAbort.f_Get()
 								)
 							;
-							if (!Output.f_IsEmpty())
-								_fOnInfo(Output.f_TrimRight());
 						}
 
 						auto LowPortExecutablesToGrant = fsp_UpdateApplicationFilePermissions
@@ -1126,6 +1293,7 @@ namespace NMib::NCloud::NAppManager
 								, pUniqueUserGroup
 								, _fOnInfo
 								, EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup
+								, pAbort.f_Get()
 							)
 						;
 
@@ -1137,6 +1305,9 @@ namespace NMib::NCloud::NAppManager
 
 			Files = fg_Move(UnpackedFiles);
 			pApplication->m_LowPortExecutablesToGrant = fg_Move(LowPortExecutablesToGrant);
+
+			RestartParentBackupAfterUnpackCleanup.f_Clear();
+			co_await CleanupArchiveUnpack->f_Destroy();
 		}
 
 		if (auto *pApplicationsState = mp_State.m_StateDatabase.m_Data.f_GetMember("Applications"))
@@ -1178,6 +1349,14 @@ namespace NMib::NCloud::NAppManager
 
 		fp_OnApplicationAdded(pApplication);
 
+		// An add that extracted an archive restarted the backup of the parent before the extraction
+		if (auto *pParent = mp_Applications.f_FindEqual(pApplication->m_Settings.m_ParentApplication); pApplication->f_IsChildApp() && pParent && !*pParentBackupRestarted)
+		{
+			fp_RestartApplicationBackup(*pParent)
+				> fg_LogError("Malterlib/Cloud/AppManager", "Failed to restart the backup of application '{}'"_f << pApplication->m_Settings.m_ParentApplication)
+			;
+		}
+
 		// Subscriptions can omit this agent distribution's platform, and a resubscription or a version manager that connects while the package
 		// is read or downloaded can send its versions before the application is published. List its platform explicitly after publication so
 		// automatic updates see its versions.
@@ -1197,9 +1376,10 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
+		// A self update source saves that its self-update is pending, which a launch refused during shutdown leaves for the next start.
+		pApplication->m_bJustUpdated = true;
 		co_await (fp_UpdateApplicationJson(pApplication) % "Failed to save state" % Auditor);
 
-		pApplication->m_bJustUpdated = true;
 		CAppLaunchResult AppLaunchResult = co_await (fp_LaunchApp(pApplication, false) % "Failed to launch app. Will retry periodically" % Auditor);
 
 		_fOnInfo("Application was successfully added");
@@ -1249,10 +1429,7 @@ namespace NMib::NCloud::NAppManager
 		{
 			// Use the first match so lookup agrees with version uploads. Only the metadata is read, not the whole archive: a truncated archive
 			// fails its extraction, and the operator retries with the complete archive and --force-install, which replaces what the failed
-			// extraction left.
-			TCActor<CProcessLaunchActor> LaunchActor(fg_Construct());
-			auto AutoDestroyLaunch = co_await fg_AsyncDestroy(LaunchActor);
-
+			// extraction left. Shutdown ends the read with its process tree, as a large archive can take long to read.
 			CProcessLaunchActor::CSimpleLaunch Launch
 				{
 					mp_State.m_RootDirectory / "bin/bsdtar"
@@ -1267,7 +1444,7 @@ namespace NMib::NCloud::NAppManager
 				}
 			;
 
-			auto LaunchResult = co_await (LaunchActor(&CProcessLaunchActor::f_LaunchSimple, fg_Move(Launch)) % "Failed to extract VersionInfo.json from the package");
+			auto LaunchResult = co_await (fp_LaunchSimpleEndedAtShutdown(fg_Move(Launch)) % "Failed to extract VersionInfo.json from the package");
 
 			// CloudClient uploads an archive with the time of the archive file, in milliseconds as the version manager records it. A copy that
 			// discards that time gets the copy's time unless the version manager offers the version. Update selection compares that time only

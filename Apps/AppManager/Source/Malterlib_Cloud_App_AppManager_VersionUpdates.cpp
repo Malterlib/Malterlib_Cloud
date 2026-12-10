@@ -422,6 +422,38 @@ namespace NMib::NCloud::NAppManager
 		mp_VersionManagers.f_Remove(_VersionManager);
 	}
 
+	// Shutdown doesn't wait for the version manager to reply, so the request ends when shutdown starts, and isn't sent once it started.
+	auto CAppManagerActor::fp_StartVersionDownload(TCDistributedActor<CVersionManager> _Manager, CVersionManager::CStartDownloadVersion _StartDownload)
+		-> TCFuture<CVersionManager::CStartDownloadVersion::CResult>
+	{
+		if (mp_bStoppingApp || mp_State.m_bStoppingApp)
+			co_return DMibErrorInstance("Failed to start download on remote server: The AppManager is shutting down");
+
+		uint64 iShutdownWait = 0;
+		auto ShutdownWait = fp_WaitForShutdownStart(iShutdownWait);
+		auto EndShutdownWait = g_OnScopeExit / [this, iShutdownWait]
+			{
+				fp_EndShutdownStartWait(iShutdownWait);
+			}
+		;
+
+		auto [Result, ShutdownResult] = co_await
+			(
+				fg_AnyDone
+				(
+					_Manager.f_CallActor(&CVersionManager::f_DownloadVersion)(fg_Move(_StartDownload)).f_Timeout(60.0, "Timed out waiting for version manager to reply")
+					, fg_Move(ShutdownWait)
+				)
+				% "Failed to start download on remote server"
+			)
+		;
+
+		if (!Result)
+			co_return DMibErrorInstance("Failed to start download on remote server: The AppManager is shutting down");
+
+		co_return fg_Move(*Result);
+	}
+
 	auto CAppManagerActor::fp_DownloadApplicationFromManager
 		(
 			TCDistributedActor<CVersionManager> _Manager
@@ -434,7 +466,7 @@ namespace NMib::NCloud::NAppManager
 		using namespace NStr;
 
 		// Shutdown ends the downloads in mp_Downloads, so none may start after it.
-		if (mp_bStoppingApp)
+		if (mp_bStoppingApp || mp_State.m_bStoppingApp)
 			co_return DMibErrorInstance("AppManager stopped");
 
 		auto const DownloadID = fg_RandomID(mp_Downloads);
@@ -478,12 +510,7 @@ namespace NMib::NCloud::NAppManager
 			StartDownload.m_VersionIDAndPlatform = _VersionID;
 			StartDownload.m_Subscription = co_await DownloadState.m_DownloadVersionReceive.f_Bind<&CFileTransferReceive::f_GetAbortSubscription>();
 
-			auto Result = co_await
-				(
-					_Manager.f_CallActor(&CVersionManager::f_DownloadVersion)(fg_Move(StartDownload)).f_Timeout(60.0, "Timed out waiting for version manager to reply")
-					% "Failed to start download on remote server"
-				)
-			;
+			auto Result = co_await fp_StartVersionDownload(_Manager, fg_Move(StartDownload));
 
 			if (!Result.m_FilesGenerator)
 				co_return DMibErrorInstance("Internal error: invalid files generator");
@@ -534,12 +561,7 @@ namespace NMib::NCloud::NAppManager
 			if (_Manager->f_InterfaceVersion() >= CVersionManager::EProtocolVersion_RefactorToActorFunctorsUploadDownload)
 				StartDownload.m_Subscription = co_await DownloadState.m_DownloadVersionReceive.f_Bind<&CFileTransferReceive::f_GetAbortSubscription>();
 
-			auto Result = co_await
-				(
-					_Manager.f_CallActor(&CVersionManager::f_DownloadVersion)(fg_Move(StartDownload)).f_Timeout(60.0, "Timed out waiting for version manager to reply")
-					% "Failed to start download on remote server"
-				)
-			;
+			auto Result = co_await fp_StartVersionDownload(_Manager, fg_Move(StartDownload));
 
 			DownloadState.m_Subscription = fg_Move(Result.m_Subscription);
 

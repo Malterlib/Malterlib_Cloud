@@ -244,10 +244,130 @@ namespace NMib::NCloud::NAppManager
 			CAppLaunchResult Result;
 			if (_pApplication->m_bJustUpdated)
 			{
+				// The self-update replaces the files of the running installation and can start a replacement AppManager, so it doesn't start
+				// during shutdown or a destroy. The saved state keeps it for the next start.
+				if (mp_State.m_bStoppingApp || mp_bLaunchesEndedAtShutdown)
+					co_return DMibErrorInstance("The AppManager is shutting down. The self update runs when it starts again.");
+
+				// The update attempt of a self-update that shutdown deferred (fp_UpdateApplication_DeferSelfUpdateToNextStart) is handed to the
+				// replacement AppManager, which reports its result, with the same save
+				auto fMoveSelfUpdateRecord = [this, Name = _pApplication->m_Name](CStr const &_From, CStr const &_To)
+					{
+						auto &StateData = mp_State.m_StateDatabase.m_Data;
+						auto *pRecord = StateData.f_GetMember(_From, EJsonType_Object);
+						if (!pRecord || pRecord->f_GetMemberValue("Name", "").f_String() != Name)
+							return;
+
+						auto Record = fg_Move(*pRecord);
+						StateData.f_RemoveMember(_From);
+						StateData[_To] = fg_Move(Record);
+					}
+				;
+
+				// A deferred attempt belongs to the build that its update installed. An install of another build since, as of an update while the
+				// source was stopped, replaced it, so the record is dropped with the save below instead of being handed to the replacement.
+				auto *pDeferredRecord = mp_State.m_StateDatabase.m_Data.f_GetMember("DeferredSelfUpdateProcess", EJsonType_Object);
+				if (pDeferredRecord && pDeferredRecord->f_GetMemberValue("Name", "").f_String() == _pApplication->m_Name)
+				{
+					CPendingSelfupdate Deferred;
+					{
+						auto CaptureScope = co_await (g_CaptureExceptions % "Failed to read the record of the deferred self update");
+						Deferred = fsp_PendingSelfUpdateFromRecord(*pDeferredRecord);
+					}
+
+					if
+					(
+						Deferred.m_VersionID != _pApplication->m_LastInstalledVersion
+						|| Deferred.m_VersionTime != _pApplication->m_LastInstalledVersionInfo.m_Time
+						|| Deferred.m_VersionRetrySequence != _pApplication->m_LastInstalledVersionInfo.m_RetrySequence
+					)
+					{
+						DMibLogWithCategory
+							(
+								Malterlib/Cloud/AppManager
+								, Warning
+								, "Dropping the deferred self update of '{}' to {}, since {} was installed after it"
+								, _pApplication->m_Name
+								, Deferred.m_VersionID
+								, _pApplication->m_LastInstalledVersion
+							)
+						;
+						mp_State.m_StateDatabase.m_Data.f_RemoveMember("DeferredSelfUpdateProcess");
+					}
+				}
+
+				// The self-update ends with a restart, which would run it again if the state still asked for it. A shutdown, stop or removal during
+				// the save is handled below, and the copy of the files is dispatched without a suspension after that check and runs to its end, so
+				// only a crash of this process leaves the handed over attempt without its files installed.
 				_pApplication->m_bJustUpdated = false;
+				fMoveSelfUpdateRecord("DeferredSelfUpdateProcess", "PendingSelfUpdateProcess");
+				co_await (fp_UpdateApplicationJson(_pApplication) % "Failed to save the state of the self update source");
+
+				if (_pApplication->m_bDeleted)
+				{
+					auto &StateData = mp_State.m_StateDatabase.m_Data;
+					if (auto *pRecord = StateData.f_GetMember("PendingSelfUpdateProcess", EJsonType_Object))
+					{
+						if (pRecord->f_GetMemberValue("Name", "").f_String() == _pApplication->m_Name)
+						{
+							StateData.f_RemoveMember("PendingSelfUpdateProcess");
+							co_await (fp_SaveStateDatabase() % "Failed to remove the record of the self update of the removed source");
+						}
+					}
+
+					co_return DMibErrorInstance("The self update source was removed before its self update ran");
+				}
+
+				if (mp_State.m_bStoppingApp || mp_bLaunchesEndedAtShutdown || _pApplication->m_bStopped)
+				{
+					_pApplication->m_bJustUpdated = true;
+					fMoveSelfUpdateRecord("PendingSelfUpdateProcess", "DeferredSelfUpdateProcess");
+					co_await (fp_UpdateApplicationJson(_pApplication) % "Failed to save the state of the self update source");
+					if (mp_State.m_bStoppingApp || mp_bLaunchesEndedAtShutdown)
+						co_return DMibErrorInstance("The AppManager is shutting down. The self update runs when it starts again.");
+
+					co_return DMibErrorInstance("The self update source was stopped. The self update runs when it is started again.");
+				}
 
 				fp_AppLaunchStateChanged(_pApplication, "Self update source - running self update", CAppManagerInterface::EStatusSeverity_Warning);
-				Result.m_bQuitManager = co_await fp_SelfUpdate(_pApplication);
+				auto SelfUpdateResult = co_await fp_SelfUpdate(_pApplication).f_Wrap();
+				if (!SelfUpdateResult || !*SelfUpdateResult)
+				{
+					// No replacement starts to report the handed over attempt, so this AppManager reports it as a replacement would, with the result
+					// of its startup, which this launch fails when the self-update failed. Without changes to install, this AppManager already
+					// runs the files of the update.
+					if (auto *pRecord = mp_State.m_StateDatabase.m_Data.f_GetMember("PendingSelfUpdateProcess", EJsonType_Object))
+					{
+						CPendingSelfupdate PendingSelfUpdate;
+						{
+							auto CaptureScope = co_await (g_CaptureExceptions % "Failed to read the record of the deferred self update");
+							PendingSelfUpdate = fsp_PendingSelfUpdateFromRecord(*pRecord);
+						}
+
+						mp_State.m_StateDatabase.m_Data.f_RemoveMember("PendingSelfUpdateProcess");
+
+						if (mp_InitialStartupResultFuture.f_IsValid() && !mp_InitialStartupResult.f_IsSet())
+							fp_StartPendingSelfUpdateReporting(PendingSelfUpdate);
+						else
+						{
+							DMibLogWithCategory
+								(
+									Malterlib/Cloud/AppManager
+									, Warning
+									, "Not recording the result of the deferred self update of '{}', since the startup of the AppManager ended or reports another one"
+									, _pApplication->m_Name
+								)
+							;
+						}
+
+						co_await fp_SaveStateDatabase().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to remove the record of the deferred self update");
+					}
+				}
+
+				if (!SelfUpdateResult)
+					co_return SelfUpdateResult.f_GetException();
+
+				Result.m_bQuitManager = *SelfUpdateResult;
 				if (Result.m_bQuitManager)
 					fp_AppLaunchStateChanged(_pApplication, "Self update source - restarting self", CAppManagerInterface::EStatusSeverity_Warning);
 				else
@@ -267,6 +387,12 @@ namespace NMib::NCloud::NAppManager
 			_pApplication->m_bLaunched = true;
 			co_return CAppLaunchResult{};
 		}
+
+		// Shutdown stops the applications once, from a list it takes when it starts, so an application that launches after that, like one that an
+		// add in progress launches, would miss both its stop and the termination of its process tree. A destroy without a shutdown terminates the
+		// launchers it finds as it starts. The check directly precedes the launch.
+		if (mp_State.m_bStoppingApp || mp_bLaunchesEndedAtShutdown)
+			co_return DMibErrorInstance("The AppManager is shutting down");
 
 		if (!Application.m_Settings.m_LaunchEnvironment.f_IsEmpty())
 		{
@@ -301,6 +427,9 @@ namespace NMib::NCloud::NAppManager
 			Application.m_Settings.m_AppManagerVersion = mcp_CurrentAppMangerVersion;
 			co_await fp_UpdateApplicationJson(_pApplication);
 		}
+
+		if (mp_State.m_bStoppingApp || mp_bLaunchesEndedAtShutdown)
+			co_return DMibErrorInstance("The AppManager is shutting down");
 
 		fp_AppLaunchStateChanged(_pApplication, "Launching", CAppManagerInterface::EStatusSeverity_Warning);
 
@@ -364,19 +493,53 @@ namespace NMib::NCloud::NAppManager
 				)
 			;
 
-			auto HostID = co_await Application.m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>()
-				(&CDistributedAppInProcessActor::f_Launch, ApplicationDirectory, fg_Move(fFactory), fg_TempCopy(Application.m_Settings.m_ExecutableParameters))
-				.f_Wrap()
+			if (mp_bStoppingApp)
+				fp_SetInProcessDestroyDeadline(Application);
+
+			// The launch waits for the startup of the application, which shutdown doesn't wait for. The application stop of the shutdown destroys
+			// the in-process launcher.
+			uint64 iShutdownWait = 0;
+			auto ShutdownWait = fp_WaitForShutdownStart(iShutdownWait);
+			auto EndShutdownWait = g_OnScopeExit / [this, iShutdownWait]
+				{
+					fp_EndShutdownStartWait(iShutdownWait);
+				}
 			;
 
-			if (!HostID)
-			{
-				fp_AppLaunchStateChanged(_pApplication, fg_Format("Failed launch: {}", HostID.f_GetExceptionStr()), CAppManagerInterface::EStatusSeverity_Error);
+			TCPromiseFuturePair<CStr> Launch;
+			Application.m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>()
+				(&CDistributedAppInProcessActor::f_Launch, ApplicationDirectory, fg_Move(fFactory), fg_TempCopy(Application.m_Settings.m_ExecutableParameters))
+				> fg_Move(Launch.m_Promise)
+			;
 
-				if (!_pApplication->m_bStopped)
+			auto LaunchResult = co_await fg_AnyDone(fg_Move(Launch.m_Future), fg_Move(ShutdownWait)).f_Wrap();
+
+			EndShutdownWait.f_Clear();
+			fp_EndShutdownStartWait(iShutdownWait);
+
+			TCAsyncResult<void> Launched;
+			if (!LaunchResult)
+				Launched.f_SetException(LaunchResult.f_GetException());
+			else if (!fg_Get<0>(*LaunchResult))
+				Launched.f_SetException(DMibErrorInstance("The AppManager is shutting down"));
+			else
+				Launched.f_SetResult();
+
+			if (!Launched)
+			{
+				fp_AppLaunchStateChanged(_pApplication, fg_Format("Failed launch: {}", Launched.f_GetExceptionStr()), CAppManagerInterface::EStatusSeverity_Error);
+
+				// The application stop of the shutdown runs the pre-stop hook of an application that registered while its startup still runs,
+				// through the launcher and the registered interface, which a relaunch or the launch cleanup would clear
+				if (mp_bStoppingApp || mp_State.m_bStoppingApp)
+				{
+					if (_pApplication->m_AppInterface)
+						_pApplication->m_bDistributedStartupFinished = true;
+				}
+				else if (!_pApplication->m_bStopped)
 					fp_ScheduleRelaunchApp(_pApplication);
 
-				co_return HostID.f_GetException();
+				co_return Launched.f_GetException();
 			}
 
 			if (_pApplication->m_bDeleted)
@@ -384,11 +547,7 @@ namespace NMib::NCloud::NAppManager
 
 			if (!_pApplication->m_AppInterface)
 			{
-				auto Result = co_await _pApplication->m_OnRegisterDistributedApp.f_Insert()
-					.f_Future()
-					.f_Timeout(60.0 * 60.0, "Timed out waiting for application to register (1 hour)")
-					.f_Wrap()
-				;
+				auto Result = co_await fp_WaitForApplicationRegistration(*_pApplication).f_Timeout(60.0 * 60.0, "Timed out waiting for application to register (1 hour)").f_Wrap();
 
 				if (_pApplication->m_bDeleted)
 					co_return {};
@@ -407,10 +566,7 @@ namespace NMib::NCloud::NAppManager
 
 			fp_AppLaunchStateChanged(_pApplication, "Launched (waiting for app to fully start)", CAppManagerInterface::EStatusSeverity_Warning);
 
-			auto StartResult = co_await _pApplication->m_AppInterface.f_CallActor(&CDistributedAppInterfaceClient::f_GetAppStartResult)()
-				.f_Timeout(60.0 * 60.0, "Timed out waiting for application start result (1 hour)")
-				.f_Wrap()
-			;
+			auto StartResult = co_await fp_WaitForApplicationStartResult(_pApplication).f_Wrap();
 
 			if (_pApplication->m_bDeleted)
 				co_return {};
@@ -466,7 +622,7 @@ namespace NMib::NCloud::NAppManager
 										RegisterPromise.m_Promise.f_SetResult();
 									else
 									{
-										_pApplication->m_OnRegisterDistributedApp.f_Insert().f_Future().f_Timeout(60.0 * 60.0, "Timed out waiting for application to register (1 hour)")
+										fp_WaitForApplicationRegistration(*_pApplication).f_Timeout(60.0 * 60.0, "Timed out waiting for application to register (1 hour)")
 											> fg_Move(RegisterPromise.m_Promise)
 										;
 									}
@@ -502,9 +658,7 @@ namespace NMib::NCloud::NAppManager
 
 											fp_AppLaunchStateChanged(_pApplication, "Launched (waiting for app to fully start)", CAppManagerInterface::EStatusSeverity_Warning);
 											DMibFastCheck(!!_pApplication->m_AppInterface);
-											_pApplication->m_AppInterface.f_CallActor(&CDistributedAppInterfaceClient::f_GetAppStartResult)()
-												.f_Timeout(60.0 * 60.0, "Timed out waiting for application start result (1 hour)")
-												> [this, pState, LaunchPromise, _pApplication](TCAsyncResult<void> &&_Result)
+											fp_WaitForApplicationStartResult(_pApplication) > [this, pState, LaunchPromise, _pApplication](TCAsyncResult<void> &&_Result)
 												{
 													if (_pApplication->m_bLaunching)
 														_pApplication->m_bDistributedStartupFinished = true;
