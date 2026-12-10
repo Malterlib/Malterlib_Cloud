@@ -605,6 +605,177 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
 		}
 
+#ifndef DPlatformFamily_Windows
+		{
+			DMibTestPath("Add Keeps The Mode Of Private Package Files And Directories");
+
+			CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / "PrivateDirectoryPackage";
+			CStr ApplicationDirectory = AppManagerInfo.m_RootDirectory / "App/PrivateDirectory";
+			constexpr EFileAttrib c_Private = EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute;
+			constexpr EFileAttrib c_PrivateFile = EFileAttrib_UserRead | EFileAttrib_UserWrite;
+			constexpr EFileAttrib c_PublicFile = EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_GroupRead | EFileAttrib_EveryoneRead;
+			constexpr EFileAttrib c_ReadOnlyFile = EFileAttrib_UserRead | EFileAttrib_GroupRead | EFileAttrib_EveryoneRead;
+			constexpr EFileAttrib c_PublicDirectory = c_Private | EFileAttrib_GroupRead | EFileAttrib_GroupExecute | EFileAttrib_EveryoneRead | EFileAttrib_EveryoneExecute;
+			constexpr EFileAttrib c_ReadOnlyDirectory
+				= EFileAttrib_UserRead | EFileAttrib_UserExecute | EFileAttrib_GroupRead | EFileAttrib_GroupExecute | EFileAttrib_EveryoneRead | EFileAttrib_EveryoneExecute
+			;
+
+			// The forced install finds Config.ini with the bytes of the package and the Private directory, both readable by everyone, as a
+			// removed application left them
+			co_await
+				(
+					g_Dispatch / [PackageDirectory, ApplicationDirectory]
+					{
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "PrivateDirectory";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = "TestPlatform";
+
+						CFile::fs_CreateDirectory(PackageDirectory / "Private");
+						CFile::fs_WriteStringToFile(PackageDirectory / "PrivateDirectoryVersionInfo.json", VersionInfo.f_ToString());
+						CFile::fs_WriteStringToFile(PackageDirectory / "Private/Secret.txt", "Secret");
+						CFile::fs_WriteStringToFile(PackageDirectory / "Config.ini", "Secret");
+						CFile::fs_SetAttributes(PackageDirectory / "Private/Secret.txt", EFileAttrib_UnixAttributesValid | c_PrivateFile);
+						CFile::fs_SetAttributes(PackageDirectory / "Config.ini", EFileAttrib_UnixAttributesValid | c_PrivateFile);
+						CFile::fs_SetAttributes(PackageDirectory / "Private", EFileAttrib_UnixAttributesValid | c_Private);
+
+						CFile::fs_CreateDirectory(ApplicationDirectory / "Private");
+						CFile::fs_SetAttributes(ApplicationDirectory / "Private", EFileAttrib_UnixAttributesValid | c_PublicDirectory);
+						CFile::fs_WriteStringToFile(ApplicationDirectory / "Config.ini", "Secret");
+						CFile::fs_SetAttributes(ApplicationDirectory / "Config.ini", EFileAttrib_UnixAttributesValid | c_PublicFile);
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating package")
+			;
+
+			auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", PackageDirectory, "--name", "PrivateDirectory", "--force-install"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+			DMibAssert(AddResult.m_ExitCode, ==, 0u);
+
+			auto Attributes = co_await
+				(
+					g_Dispatch / [ApplicationDirectory]
+					{
+						return fg_CreateVector<EFileAttrib>
+							(
+								CFile::fs_GetAttributes(ApplicationDirectory / "Private") & EFileAttrib_AllUnixPermissions
+								, CFile::fs_GetAttributes(ApplicationDirectory / "Private/Secret.txt") & EFileAttrib_AllUnixPermissions
+								, CFile::fs_GetAttributes(ApplicationDirectory / "Config.ini") & EFileAttrib_AllUnixPermissions
+							)
+						;
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out reading application files")
+			;
+			DMibExpect(Attributes[0], ==, c_Private);
+			DMibExpect(Attributes[1], ==, c_PrivateFile);
+			DMibExpect(Attributes[2], ==, c_PrivateFile);
+
+			auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-remove", "PrivateDirectory"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing application")
+			;
+			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
+
+			{
+				DMibTestPath("Archive");
+
+				// The archive also has a hard link, which the install keeps, and a directory without write access, which the install moves the
+				// files out of. Its .home/config directory, which the install leaves out for the link that the destination keeps there, has a link
+				// to a read-only file of the package.
+				CStr PackageArchive = AppManagerTestHelper.f_RootDirectory() / "PrivateDirectoryPackage.tar";
+				auto BlockingActorCheckout = fg_BlockingActor();
+				co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [PackageDirectory, PackageArchive, ApplicationDirectory, BsdTar = AppManagerInfo.m_RootDirectory / "bin/bsdtar"]
+						{
+							CFile::fs_CreateHardLink(PackageDirectory / "Private/Secret.txt", PackageDirectory / "Private/Alias.txt");
+							CFile::fs_CreateDirectory(PackageDirectory / "ReadOnly");
+							CFile::fs_WriteStringToFile(PackageDirectory / "ReadOnly/Data.txt", "Data");
+							CFile::fs_SetAttributes(PackageDirectory / "ReadOnly", EFileAttrib_UnixAttributesValid | c_ReadOnlyDirectory);
+							CFile::fs_WriteStringToFile(PackageDirectory / "ReadOnly.ini", "ReadOnly");
+							CFile::fs_SetAttributes(PackageDirectory / "ReadOnly.ini", EFileAttrib_UnixAttributesValid | c_ReadOnlyFile);
+							CFile::fs_CreateDirectory(PackageDirectory / ".home/config");
+							CFile::fs_CreateSymbolicLink("../../ReadOnly.ini", PackageDirectory / ".home/config/ReadOnly.ini", EFileAttrib_File, ESymbolicLinkFlag_None);
+							CProcessLaunch::fs_LaunchTool(BsdTar, {"-cf", PackageArchive, "-C", PackageDirectory, "."});
+							CFile::fs_SetAttributes(PackageDirectory / "ReadOnly", EFileAttrib_UnixAttributesValid | c_PublicDirectory);
+
+							CFile::fs_CreateDirectory(ApplicationDirectory / ".home");
+							CFile::fs_CreateSymbolicLink("../Private", ApplicationDirectory / ".home/config", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+							CFile::fs_CreateDirectory(ApplicationDirectory / "Private");
+							CFile::fs_SetAttributes(ApplicationDirectory / "Private", EFileAttrib_UnixAttributesValid | c_PublicDirectory);
+							CFile::fs_WriteStringToFile(ApplicationDirectory / "Config.ini", "Secret");
+							CFile::fs_SetAttributes(ApplicationDirectory / "Config.ini", EFileAttrib_UnixAttributesValid | c_PublicFile);
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out creating archive package")
+				;
+
+				auto ArchiveAddResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-add", "--from-file", PackageArchive, "--name", "PrivateDirectory", "--force-install"}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out adding application")
+				;
+				DMibAssert(ArchiveAddResult.m_ExitCode, ==, 0u);
+
+				auto [ArchiveAttributes, bKeptConfigLink, bHardLinked, ReadOnlyData] = co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [ApplicationDirectory]() -> TCTuple<TCVector<EFileAttrib>, bool, bool, CStr>
+						{
+							return
+								{
+									fg_CreateVector<EFileAttrib>
+									(
+										CFile::fs_GetAttributes(ApplicationDirectory / "Private") & EFileAttrib_AllUnixPermissions
+										, CFile::fs_GetAttributes(ApplicationDirectory / "Private/Secret.txt") & EFileAttrib_AllUnixPermissions
+										, CFile::fs_GetAttributes(ApplicationDirectory / "Config.ini") & EFileAttrib_AllUnixPermissions
+										, CFile::fs_GetAttributes(ApplicationDirectory / "ReadOnly") & EFileAttrib_AllUnixPermissions
+										, CFile::fs_GetAttributes(ApplicationDirectory / "ReadOnly.ini") & EFileAttrib_AllUnixPermissions
+									)
+									, CFile::fs_FileExists(ApplicationDirectory / ".home/config", EFileAttrib_Link)
+									, CFile::fs_GetUniqueIdentifier(ApplicationDirectory / "Private/Secret.txt") == CFile::fs_GetUniqueIdentifier(ApplicationDirectory / "Private/Alias.txt")
+									, CFile::fs_ReadStringFromFile(ApplicationDirectory / "ReadOnly/Data.txt")
+								}
+							;
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out reading application files")
+				;
+				DMibExpect(ArchiveAttributes[0], ==, c_Private);
+				DMibExpect(ArchiveAttributes[1], ==, c_PrivateFile);
+				DMibExpect(ArchiveAttributes[2], ==, c_PrivateFile);
+				DMibExpect(ArchiveAttributes[3], ==, c_PublicDirectory);
+				DMibExpect(ArchiveAttributes[4], ==, c_ReadOnlyFile);
+				DMibExpectTrue(bKeptConfigLink);
+				DMibExpectTrue(bHardLinked);
+				DMibExpect(ReadOnlyData, ==, "Data");
+
+				auto ArchiveRemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-remove", "PrivateDirectory"}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out removing application")
+				;
+				DMibExpect(ArchiveRemoveResult.m_ExitCode, ==, 0u);
+			}
+		}
+#endif
+
 		{
 			DMibTestPath("Host Update Deletes Files Of Previous Update");
 
@@ -1854,6 +2025,10 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
 
+		// The shutdown at the end force-stops the environment that an application holds, which a short shutdown budget lets it do soon
+		constexpr fp64 c_ShutdownTimeout = 12.0;
+		AppManagerTestHelper.m_pState->m_ExtraAppManagerParams.f_Insert("--shutdown-timeout={}"_f << c_ShutdownTimeout);
+
 		co_await AppManagerTestHelper.f_Setup(1);
 
 		auto &AppManagerInfo = *AppManagerTestHelper.m_pState->m_AppManagerInfos.f_FindAny();
@@ -2350,6 +2525,216 @@ void CAppManager_Environment_Tests::f_DoTests()
 			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("ConfinedEnv").f_Timeout(g_Timeout, "Timed out removing environment");
 		}
 
+#ifndef DPlatformFamily_Windows
+		{
+			DMibTestPath("Shutdown Doesn't Wait For Work In An Environment");
+
+			// The pre-update script holds the update far longer than the test waits for the shutdown. Shutdown doesn't wait for the work in the
+			// environment: it stops the environment, which ends the script. An application in the environment ignores the stop, which holds the
+			// graceful stop of the environment, so the shutdown force-stops it at its deadline.
+			CStr TestDirectory = AppManagerTestHelper.f_RootDirectory() / "HeldUpdate";
+			CStr ScriptPath = TestDirectory / "PreUpdate.sh";
+			CStr ScriptStartedPath = TestDirectory / "PreUpdate.Started";
+			CStr ScriptCommandIDPath = TestDirectory / "PreUpdate.CommandID";
+			CStr StubbornDirectory = TestDirectory / "Stubborn";
+			CStr StubbornStartedPath = TestDirectory / "Stubborn.Started";
+			CStr StubbornCommandIDPath = TestDirectory / "Stubborn.CommandID";
+
+			TCSharedPointer<CTestStateChanges> pScriptChanges = fg_Construct();
+			co_await AppManagerTestHelper.f_SignalFileChanges(pScriptChanges, "PreUpdate.Started");
+
+			TCSharedPointer<CTestStateChanges> pStubbornChanges = fg_Construct();
+			co_await AppManagerTestHelper.f_SignalFileChanges(pStubbornChanges, "Stubborn.Started");
+
+			co_await
+				(
+					g_Dispatch / [=, HostPlatform = AppManagerTestHelper.m_pState->m_PackageInfo.m_VersionID.m_Platform]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						for (auto &Version : {CStr("1.0.0"), CStr("1.0.1")})
+						{
+							CStr PackageDirectory = TestDirectory / Version;
+
+							CEJsonSorted VersionInfo;
+							VersionInfo["Application"] = "HeldUpdate";
+							VersionInfo["Version"] = "master/{}"_f << Version;
+							VersionInfo["Platform"] = HostPlatform;
+
+							CFile::fs_CreateDirectory(PackageDirectory);
+							CFile::fs_WriteStringToFile(PackageDirectory / "HeldUpdateVersionInfo.json", VersionInfo.f_ToString());
+						}
+
+						// The script waits for a command it runs, which keeps the output of the script open until the command ends. The command runs
+						// before the script reports that it started, so the shutdown has a command to end.
+						CFile::fs_WriteStringToFile
+							(
+								ScriptPath
+								, "#!/bin/bash\n"
+								"sleep 600 &\n"
+								"echo $! > '{}'\n"
+								"touch '{}'\n"
+								"wait\n"_f
+								<< ScriptCommandIDPath
+								<< ScriptStartedPath
+								, false
+							)
+						;
+
+						{
+							CEJsonSorted VersionInfo;
+							VersionInfo["Application"] = "Stubborn";
+							VersionInfo["Version"] = "master/1.0.0";
+							VersionInfo["Platform"] = HostPlatform;
+
+							CFile::fs_CreateDirectory(StubbornDirectory);
+							CFile::fs_WriteStringToFile(StubbornDirectory / "StubbornVersionInfo.json", VersionInfo.f_ToString());
+
+							// The application and the command it waits for ignore the stop
+							CStr ExecutablePath = StubbornDirectory / "Stubborn.sh";
+							CFile::fs_WriteStringToFile
+								(
+									ExecutablePath
+									, "#!/bin/bash\n"
+									"trap '' TERM\n"
+									"sleep 600 &\n"
+									"echo $! > '{}'\n"
+									"touch '{}'\n"
+									"wait\n"_f
+									<< StubbornCommandIDPath
+									<< StubbornStartedPath
+									, false
+								)
+							;
+							CFile::fs_SetAttributes(ExecutablePath, EFileAttrib_UnixAttributesValid | EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute);
+						}
+
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating packages")
+			;
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Local;
+			Settings.m_AutoStart = false;
+			Settings.m_AgentApplication = CStr("Agent");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("ShutdownEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			// Commands that still run would keep the output of the test open, so they are killed also when the test fails before the shutdown or
+			// the shutdown fails. A command that didn't start has no command ID file.
+			auto KillCommands = co_await fg_AsyncDestroy
+				(
+					[&]() -> TCFuture<void>
+					{
+						TCVector<CStr> CommandIDPaths{ScriptCommandIDPath, StubbornCommandIDPath};
+						for (auto &CommandIDPath : CommandIDPaths)
+							co_await CAppManagerTestHelper::fs_KillCommandIfRunning(CommandIDPath).f_Timeout(g_Timeout, "Timed out killing the command");
+						co_return {};
+					}
+				)
+			;
+
+			auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					,
+					{
+						"--application-add"
+						, "--from-file"
+						, TestDirectory / "1.0.0"
+						, "--name"
+						, "HeldUpdate"
+						, "--launch-environment"
+						, "ShutdownEnv"
+						, "--update-script-pre-update"
+						, ScriptPath
+					}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+			DMibAssert(AddResult.m_ExitCode, ==, 0u);
+
+			auto AddStubbornResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					,
+					{
+						"--application-add"
+						, "--from-file"
+						, StubbornDirectory
+						, "--name"
+						, "Stubborn"
+						, "--executable"
+						, "Stubborn.sh"
+						, "--launch-environment"
+						, "ShutdownEnv"
+					}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+			DMibAssert(AddStubbornResult.m_ExitCode, ==, 0u);
+
+			auto fWaitForFile = [&](CStr const &_Path, TCSharedPointer<CTestStateChanges> const &_pChanges) -> TCUnsafeFuture<bool>
+				{
+					// The scripts create their markers without a notification from the AppManager. The file notifications of the marker in _pChanges
+					// wake the wait.
+					NTime::CStopwatch Stopwatch{true};
+					while (true)
+					{
+						umint Generation = _pChanges->m_Generation;
+						bool bExists = co_await
+							(
+								g_Dispatch / [_Path]()
+								{
+									return CFile::fs_FileExists(_Path);
+								}
+							)
+						;
+						if (bExists || !co_await _pChanges->f_WaitForChange(Generation, g_Timeout - Stopwatch.f_GetTime()))
+							co_return bExists;
+					}
+				}
+			;
+
+			DMibAssertTrue(co_await fWaitForFile(StubbornStartedPath, pStubbornChanges));
+
+			auto HeldUpdate = AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-update-from-file", "--name", "HeldUpdate", TestDirectory / "1.0.1"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out updating application")
+			;
+
+			DMibAssertTrue(co_await fWaitForFile(ScriptStartedPath, pScriptChanges));
+
+			// The force-stops end by an eighteenth of the budget before it, and the teardown after them ends the host connections at the budget.
+			// The in-process launcher only logs a stop that runs past five sixths of the budget, and its destroy then ends the Local agent too, so
+			// this checks the shutdown as the launcher runs it: within the budget and with no command left running.
+			NTime::CStopwatch Stopwatch{true};
+			co_await AppManagerInfo.m_Launch->f_Destroy().f_Timeout(g_Timeout, "Timed out stopping the AppManager");
+			AppManagerInfo.m_Launch.f_Clear();
+			DMibExpect(Stopwatch.f_GetTime(), <, c_ShutdownTimeout + 5.0);
+
+			auto UpdateResult = co_await fg_Move(HeldUpdate);
+			DMibExpect(UpdateResult.m_ExitCode, !=, 0u);
+
+			// The shutdown ended the commands with their processes, so they are gone or zombies
+			for (auto &CommandIDPath : {ScriptCommandIDPath, StubbornCommandIDPath})
+			{
+				DMibTestPath(CFile::fs_GetFile(CommandIDPath));
+
+				bool bCommandRunning = co_await CAppManagerTestHelper::fs_KillCommandIfRunning(CommandIDPath).f_Timeout(g_Timeout, "Timed out checking the command");
+				DMibExpectFalse(bCommandRunning);
+			}
+		}
+#endif
+
 		co_return {};
 	};
 
@@ -2630,6 +3015,25 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 			DMibExpectTrue(CFile::fs_FileExists(OutsideDirectory / "Unpack/Secret.txt", EFileAttrib_File));
 			DMibExpectFalse(CFile::fs_FileExists(ApplicationDirectory / "Secret.txt"));
+		}
+
+		{
+			DMibTestPath("Aborted Replacement");
+
+			CStr AbortSource = RootDirectory / "AbortSource";
+			CFile::fs_CreateDirectory(AbortSource);
+			CFile::fs_WriteStringToFile(AbortSource / "Aborted.txt", "New", false);
+
+			NAtomic::TCAtomic<bool> bAbort(true);
+			DMibExpectException
+				(
+					fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, AbortSource, {"Top.txt"}, {"Aborted.txt"}, &bAbort)
+					, DMibErrorInstance("The replacement of the application files was aborted")
+				)
+			;
+
+			DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Top.txt"), ==, "Top");
+			DMibExpectFalse(CFile::fs_FileExists(ApplicationDirectory / "Aborted.txt"));
 		}
 
 		{
@@ -3646,6 +4050,13 @@ void CAppManager_Environment_Tests::f_DoTests()
 				)
 			;
 			DMibExpectFalse(fg_AppManager_ContainerErrorReportsMissing("container", "Error: internalError: \"failed to stop container\""));
+		}
+
+		{
+			DMibTestPath("Data Delete Container Names");
+
+			DMibExpect(fg_AppManager_DataDeleteContainerName("analytics"), !=, fg_AppManager_EnvironmentContainerName("analytics-data-delete"));
+			DMibExpectFalse(fg_AppManager_DataDeleteContainerName("analytics").f_StartsWith(fg_AppManager_EnvironmentContainerName("")));
 		}
 
 		{

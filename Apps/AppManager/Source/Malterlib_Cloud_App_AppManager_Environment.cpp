@@ -1560,6 +1560,8 @@ namespace NMib::NCloud::NAppManager
 				Settings.m_bAutoStart = pValue->f_Boolean();
 			if (auto pValue = EnvironmentJson.f_GetMember("StoppedManually", EJsonType_Boolean))
 				Environment.m_bStoppedManually = pValue->f_Boolean();
+			if (auto pValue = EnvironmentJson.f_GetMember("DataRemovalStarted", EJsonType_Boolean))
+				Environment.m_bDataRemovalStarted = pValue->f_Boolean();
 
 			if (auto pValue = EnvironmentJson.f_GetMember("ContainerRuntime", EJsonType_String))
 				Settings.m_ContainerRuntime = pValue->f_String();
@@ -1653,6 +1655,7 @@ namespace NMib::NCloud::NAppManager
 		EnvironmentJson["ParentApplication"] = Settings.m_ParentApplication;
 		EnvironmentJson["AutoStart"] = Settings.m_bAutoStart;
 		EnvironmentJson["StoppedManually"] = Environment.m_bStoppedManually;
+		EnvironmentJson["DataRemovalStarted"] = Environment.m_bDataRemovalStarted;
 
 		EnvironmentJson["ContainerRuntime"] = Settings.m_ContainerRuntime;
 		EnvironmentJson["ContainerImage"] = Settings.m_ContainerImage;
@@ -1990,6 +1993,11 @@ namespace NMib::NCloud::NAppManager
 		if (pEnvironment->m_bWindowOpen)
 			co_return Auditor.f_Exception(fg_Format("Close the window of environment '{}' before removing it", _Name));
 
+		// The guard against starts goes with the environment, so only a removal that finishes the deletion removes it. A container runtime can go
+		// on deleting a named volume after shutdown ended the command that removes it.
+		if (pEnvironment->m_bDataRemovalStarted && !_bDeleteApplicationData)
+			co_return Auditor.f_Exception(fg_Format("A removal of environment '{}' deleted part of its data. Remove it again with --delete-application-data.", _Name));
+
 		pEnvironment->m_bRemoving = true;
 		auto ClearRemoving = g_OnScopeExit / [pEnvironment]
 			{
@@ -2035,25 +2043,75 @@ namespace NMib::NCloud::NAppManager
 		// requires the runtime, so removal can start it. The use of a Colima VM is taken after the stop, which can wait for a start that waits for
 		// a restart of the VM.
 		COnScopeExitShared ContainerSystemUse;
-		if (bContainer && (!pEnvironment->m_ContainerFingerprint.f_IsEmpty() || _bDeleteApplicationData))
+		if (bContainer && (!pEnvironment->m_ContainerFingerprint.f_IsEmpty() || _bDeleteApplicationData || pEnvironment->m_bDataRemovalStarted))
 			ContainerSystemUse = co_await (fp_EnsureContainerSystem(pEnvironment) % "Failed to start the container system" % Auditor);
 
 		if (bContainer)
 			co_await fp_RemoveEnvironmentContainer(pEnvironment);
 
-		// Delete the stored data after stopping the container or VM so guest processes cannot change files during deletion.
+		// Delete the stored data after stopping the container or VM so guest processes cannot change files during deletion. A deletion that
+		// fails or that shutdown ends can leave part of the data, and the cleanup container of a container runtime can still delete it, so the
+		// environment refuses to start until a removal finishes. Each deleting step records that guard right before it begins
+		// (fp_RunEnvironmentDataDeletion), so a removal that fails before then, as when Colima can't unmount the data image, leaves the
+		// environment startable with its data, and a step that shutdown keeps from beginning drops a guard it set. The guard of an earlier removal
+		// stays. The runtime can go on deleting after shutdown ends its command, so a container data deletion counts as begun once its command is
+		// run.
 		if (_bDeleteApplicationData)
 		{
-			if (bContainer && fp_UseOwnColimaSystem(pEnvironment))
+			auto fStopping = [this]
+				{
+					return mp_bStoppingApp || mp_State.m_bStoppingApp;
+				}
+			;
+
+			if (bContainer && fp_UseOwnColimaSystem(pEnvironment) && !fStopping())
 				co_await (fp_ForgetColimaShares() % Auditor);
 
-			if (bContainer)
+			if (bContainer && !fStopping())
 				co_await (fp_RemoveEnvironmentDataVolume(pEnvironment) % Auditor);
 
-			co_await (fp_DeleteEnvironmentStorage(pEnvironment) % Auditor);
+			bool bStorageDeleted = co_await
+				(
+					fp_RunEnvironmentDataDeletion
+					(
+						pEnvironment
+						, [this, pEnvironment]
+						{
+							return fp_DeleteEnvironmentStorage(pEnvironment);
+						}
+					)
+					% Auditor
+				)
+			;
+
+			// Only shutdown or a destroy refuses or ends the deletion, so outside them a deletion that deleted nothing found no storage, and the
+			// removal goes on without a guard of its own
+			if (!bStorageDeleted && (fStopping() || mp_bLaunchesEndedAtShutdown))
+			{
+				if (pEnvironment->m_bDataRemovalStarted)
+				{
+					co_return Auditor.f_Exception
+						(
+							fg_Format
+							(
+								"The AppManager is stopping, so the application data of environment '{}' can be partly deleted. Remove the environment"
+								" again with --delete-application-data to finish deleting it."
+								, _Name
+							)
+						)
+					;
+				}
+
+				co_return Auditor.f_Exception(fg_Format("The AppManager is stopping, so the application data of environment '{}' is kept", _Name));
+			}
 		}
 		else if (fp_EnvironmentUsesRemoteStorage(*pEnvironment))
 			_fOnInfo("Kept the application data of environment '{}'. To delete it, remove the environment with --delete-application-data."_f << _Name);
+
+		// The guard against starts goes with the environment, and an environment added again under the name uses the same data directory, so a
+		// cleanup container that a removal ended at shutdown left deleting the data is removed first
+		if (bContainer && pEnvironment->m_bDataRemovalStarted)
+			co_await (fp_RemoveContainerNamed(pEnvironment, fp_GetDataDeleteContainerName(pEnvironment)) % "Failed to remove the container deleting the data" % Auditor);
 
 		pEnvironment->m_bDeleted = true;
 		mp_Environments.f_Remove(_Name);
@@ -4507,33 +4565,125 @@ namespace NMib::NCloud::NAppManager
 		return fp_GetEnvironmentStorageDirectory(_Environment) / "Data";
 	}
 
-	// Deletes host storage after the environment stops. Other environments can keep the Colima VM running and its data share writable, so delete
-	// that share beneath the storage directory without following links. The remaining paths are host-written and recursively deleted without
-	// following links.
-	TCFuture<void> CAppManagerActor::fp_DeleteEnvironmentStorage(TCSharedPointer<CEnvironment> _pEnvironment)
+	// Runs a step of a removal that deletes the data of the environment. m_bDataRemovalStarted, which refuses the starts of the environment until
+	// a removal finishes, is saved right before the step begins, so a removal that fails before then keeps the environment startable with its
+	// data. _fDelete starts the step and returns whether it began deleting. It is called in the actor turn of the last shutdown check, as
+	// shutdown refuses the launches and deletions that start after it began, so the guard is never left saved for a step that shutdown refused.
+	// Returns false when shutdown keeps the step from beginning or the step began no deletion, and the guard that this call set is then cleared.
+	// A guard from an earlier step or removal stays, as does the guard of a step that fails, which can have deleted part of the data.
+	TCFuture<bool> CAppManagerActor::fp_RunEnvironmentDataDeletion(TCSharedPointer<CEnvironment> _pEnvironment, TCFunctionMovable<TCFuture<bool> ()> _fDelete)
 	{
+		auto fDeletionRefused = [this]
+			{
+				return mp_State.m_bStoppingApp || mp_bStoppingApp || mp_bLaunchesEndedAtShutdown;
+			}
+		;
+
+		if (fDeletionRefused())
+			co_return false;
+
+		bool bSetGuard = !_pEnvironment->m_bDataRemovalStarted;
+		if (bSetGuard)
+		{
+			_pEnvironment->m_bDataRemovalStarted = true;
+
+			// Nothing was deleted, so a failed save leaves the environment startable
+			auto SaveResult = co_await fp_UpdateEnvironmentJson(_pEnvironment).f_Wrap();
+			if (!SaveResult)
+			{
+				_pEnvironment->m_bDataRemovalStarted = false;
+				co_return DMibErrorInstance("Failed to save environment state: {}"_f << SaveResult.f_GetExceptionStr());
+			}
+		}
+
+		bool bDeleted = false;
+		if (!fDeletionRefused())
+			bDeleted = co_await _fDelete();
+
+		if (bDeleted || !bSetGuard)
+			co_return bDeleted;
+
+		_pEnvironment->m_bDataRemovalStarted = false;
+		co_await (fp_UpdateEnvironmentJson(_pEnvironment) % "Failed to save environment state");
+
+		co_return false;
+	}
+
+	// Deletes host storage after the environment stops. Other environments can keep the Colima VM running and its data share writable, so delete
+	// that share beneath the storage directory without following links. The remaining paths are host-written and are deleted the same way.
+	// Shutdown that comes before the first entry is deleted keeps the deletion from beginning, and then this returns false and the data is kept.
+	// It also returns false when there is no storage, as for an environment that never started, since nothing is deleted then.
+	// Shutdown ends a deletion that has begun before its next entry. The removal has recorded m_bDataRemovalStarted by then, so a removal run
+	// again finishes the deletion. Windows has no CFileBeneath, so there the whole storage is deleted in one call that runs to its end.
+	TCFuture<bool> CAppManagerActor::fp_DeleteEnvironmentStorage(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		if (mp_bStoppingApp || mp_State.m_bStoppingApp)
+			co_return false;
+
 		CStr StorageDirectory = fp_GetEnvironmentStorageDirectory(*_pEnvironment);
 
 		auto BlockingActorCheckout = fg_BlockingActor();
 
-		co_await
+		co_return co_await
 			(
 				(
-					g_Dispatch(BlockingActorCheckout) / [StorageDirectory]()
+					g_Dispatch(BlockingActorCheckout) / [StorageDirectory, pAbort = mp_pAbortFileReplacements]() -> bool
 					{
+						if (pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+							return false;
+
+						if (!CFile::fs_FileExists(StorageDirectory, EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link))
+							return false;
+
+						// fCheckAbort runs before each deletion, so nothing is deleted until a check passes
+						bool bCheckPassed = false;
+						bool bAbortedBeforeDeletion = false;
+						auto fCheckAbort = [&]
+							{
+								if (!pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+								{
+									bCheckPassed = true;
+									return;
+								}
+
+								bAbortedBeforeDeletion = !bCheckPassed;
+								DMibError
+									(
+										"The AppManager is stopping, so the application data can be partly deleted. Remove the environment again with "
+										"--delete-application-data to finish deleting it."
+									)
+								;
+							}
+						;
+
+						try
+						{
 #ifndef DPlatformFamily_Windows
-						if (CFile::fs_FileExists(StorageDirectory, EFileAttrib_Directory))
-							CFileBeneath::fs_DeleteRecursive(StorageDirectory, "Data");
+							if (CFile::fs_FileExists(StorageDirectory, EFileAttrib_Directory))
+							{
+								for (auto &Entry : CFileBeneath::fs_ListDirectory(StorageDirectory, ""))
+									CFileBeneath::fs_DeleteRecursive(StorageDirectory, Entry.m_Name, fCheckAbort);
+							}
 #endif
+							fCheckAbort();
+						}
+						catch (NException::CException const &)
+						{
+							if (bAbortedBeforeDeletion)
+								return false;
+
+							throw;
+						}
+
 						if (CFile::fs_FileExists(StorageDirectory, EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link))
 							CFile::fs_DeleteDirectoryRecursive(StorageDirectory);
+
+						return true;
 					}
 				)
-				% "Failed to delete the environment storage, so the application data is kept"
+				% "Failed to delete the environment storage"
 			)
 		;
-
-		co_return {};
 	}
 
 	bool CAppManagerActor::fp_EnvironmentStorageReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity)
@@ -4916,10 +5066,21 @@ namespace NMib::NCloud::NAppManager
 		return HostPlatform;
 	}
 
-	bool CAppManagerActor::fp_EnvironmentAcceptsApplications(CStr const &_Name)
+	// Returns why the environment refuses applications, or an empty string when it accepts them.
+	CStr CAppManagerActor::fp_CheckEnvironmentAcceptsApplications(CStr const &_Name)
 	{
 		auto *pFindEnvironment = mp_Environments.f_FindEqual(_Name);
-		return pFindEnvironment && !(*pFindEnvironment)->m_bRemoving;
+		if (!pFindEnvironment)
+			return "Launch environment '{}' does not exist. Add it with --environment-add."_f << _Name;
+
+		if ((*pFindEnvironment)->m_bRemoving)
+			return "Launch environment '{}' is being removed"_f << _Name;
+
+		// An application that uses the environment, or a download into its storage, refuses the removal that finishes deleting its data.
+		if ((*pFindEnvironment)->m_bDataRemovalStarted)
+			return "A removal of launch environment '{}' deleted part of its data. Remove it again with --delete-application-data."_f << _Name;
+
+		return {};
 	}
 
 	// VM guests reach the agent socket through the host-side virtio forwarder.
@@ -5022,7 +5183,7 @@ namespace NMib::NCloud::NAppManager
 			;
 			SimpleLaunch.m_LogName = "AppleContainer/NetworkInspect";
 
-			auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+			auto Result = co_await fp_LaunchShortCommand(SimpleLaunch).f_Wrap();
 			if (!Result)
 				co_return DMibErrorInstance("Failed to inspect container network '{}': {}"_f << Network << Result.f_GetExceptionStr());
 
@@ -5208,6 +5369,9 @@ namespace NMib::NCloud::NAppManager
 
 			if (_pEnvironment->m_bRemoving)
 				co_return DMibErrorInstance("Environment is being removed");
+
+			if (_pEnvironment->m_bDataRemovalStarted)
+				co_return DMibErrorInstance("A removal of the environment deleted part of its data. Remove it again with --delete-application-data.");
 
 			if (_pEnvironment->m_bReplacingContainerAfterPull)
 				co_return DMibErrorInstance("Environment is being pulled");
@@ -6294,38 +6458,10 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	// Force-stops the container and VM environments that still run when _Timeout expires, unless the shutdown cancels the timer first.
-	TCFuture<void> CAppManagerActor::fp_ForceStopGuestEnvironmentsAfter(TCFuture<void> _Timeout)
-	{
-		if (!co_await fg_Move(_Timeout).f_Wrap())
-			co_return {};
-
-		DMibLogWithCategory
-			(
-				Malterlib/Cloud/AppManager
-				, Warning
-				, "The AppManager shutdown reached its deadline for graceful environment stops, force-stopping the container and VM environments"
-			)
-		;
-
-		TCFutureVector<void> Stops;
-		for (auto &pEnvironment : mp_Environments)
-		{
-			if (pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Local)
-				continue;
-
-			if (pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_bStopping)
-				fp_ForceStopGuestEnvironment(pEnvironment) > Stops;
-		}
-
-		co_await fg_AllDone(Stops).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to force-stop environments");
-
-		co_return {};
-	}
-
-	// Fails pending agent connection, configuration and application startup waits, then disconnects their hosts. Attempts to kill the container
-	// or force-stop a VM that AppManager owns through a machine actor. A VM owned by an --environment-window client keeps running. The agent
-	// interface cannot reattach.
+	// Fails pending agent connection, configuration and application startup waits, then disconnects their hosts. Attempts to kill the container,
+	// force-stop a VM that AppManager owns through a machine actor, or terminate the process tree of a Local agent with its applications. A VM
+	// owned by an --environment-window client keeps running. The agent interface cannot reattach. Only the shutdown and the destroy of the
+	// AppManager force-stop environments.
 	TCFuture<void> CAppManagerActor::fp_ForceStopGuestEnvironment(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
 		if (_pEnvironment->m_bForceStopped)
@@ -6380,26 +6516,24 @@ namespace NMib::NCloud::NAppManager
 
 		_pEnvironment->m_bStarted = false;
 
+		// A kicked host can take seconds to close its connection when the guest doesn't answer, so the runtime stops the guest while the
+		// connections close instead of after it, and the deadline of a shutdown leaves the stop its time.
+		TCFutureVector<void> Disconnects;
+
+		if (_pEnvironment->m_AgentInterface)
 		{
-			TCFutureVector<void> Disconnects;
-
-			if (_pEnvironment->m_AgentInterface)
-			{
-				_pEnvironment->m_AgentInterface.f_Destroy() > Disconnects;
-				_pEnvironment->m_AgentInterface.f_Clear();
-			}
-
-			if (_pEnvironment->m_AgentAppInterface)
-			{
-				_pEnvironment->m_AgentAppInterface.f_Destroy() > Disconnects;
-				_pEnvironment->m_AgentAppInterface.f_Clear();
-			}
-
-			for (auto &HostID : HostIDs)
-				mp_State.m_DistributionManager(&CActorDistributionManager::f_KickHost, HostID) > Disconnects;
-
-			co_await fg_AllDone(Disconnects).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to disconnect the guest of an environment");
+			_pEnvironment->m_AgentInterface.f_Destroy() > Disconnects;
+			_pEnvironment->m_AgentInterface.f_Clear();
 		}
+
+		if (_pEnvironment->m_AgentAppInterface)
+		{
+			_pEnvironment->m_AgentAppInterface.f_Destroy() > Disconnects;
+			_pEnvironment->m_AgentAppInterface.f_Clear();
+		}
+
+		for (auto &HostID : HostIDs)
+			mp_State.m_DistributionManager(&CActorDistributionManager::f_KickHost, HostID) > Disconnects;
 
 		// The later unmount is unforced. If the container survives and still holds storage busy, closing encryption fails and leaves the mount
 		// available for outstanding writes.
@@ -6412,6 +6546,18 @@ namespace NMib::NCloud::NAppManager
 				> fg_LogError("Malterlib/Cloud/AppManager", "Failed to force-stop environment virtual machine")
 			;
 		}
+
+		// The graceful stop of a Local environment waits for its agent to exit, which ends the wait. Its applications run in the process tree of
+		// the agent. A process that left that tree, like a worker that an application left running when it exited, isn't ended, as for the
+		// process trees of host applications: applications end their own workers when they stop.
+		if (_pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Local && _pEnvironment->m_AgentLaunch)
+		{
+			co_await fg_TempCopy(_pEnvironment->m_AgentLaunch)(&CProcessLaunchActor::f_TerminateProcessTree).f_Wrap()
+				> fg_LogError("Malterlib/Cloud/AppManager", "Failed to terminate the agent of environment")
+			;
+		}
+
+		co_await fg_AllDone(Disconnects).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to disconnect the guest of an environment");
 
 		co_return {};
 	}
@@ -6467,10 +6613,7 @@ namespace NMib::NCloud::NAppManager
 		_pApplication->m_bDistributedStartupFinished = false;
 		fp_AppLaunchStateChanged(_pApplication, "Launched (waiting for app to fully start)", CAppManagerInterface::EStatusSeverity_Warning);
 
-		auto StartResult = co_await _pApplication->m_AppInterface.f_CallActor(&CDistributedAppInterfaceClient::f_GetAppStartResult)()
-			.f_Timeout(60.0 * 60.0, "Timed out waiting for application start result (1 hour)")
-			.f_Wrap()
-		;
+		auto StartResult = co_await fp_WaitForApplicationStartResult(_pApplication).f_Wrap();
 
 		// A deletion, another launch or a newer registration supersedes this result.
 		if (_pApplication->m_bDeleted || _pApplication->m_bLaunching || _pApplication->m_AppInterfaceAssignSequence != AppInterfaceAssignSequence)
@@ -6699,6 +6842,10 @@ namespace NMib::NCloud::NAppManager
 		if (_pApplication->m_bStopped)
 			co_return DMibErrorInstance("Application was stopped while its environment was prepared");
 
+		// The waits for the environment can end after shutdown or a destroy began, whose stops don't cover an application launched after they started
+		if (mp_State.m_bStoppingApp || mp_bLaunchesEndedAtShutdown)
+			co_return DMibErrorInstance("The AppManager is shutting down");
+
 		CStr NewLaunchID = fg_RandomID();
 		_pApplication->m_LaunchID = NewLaunchID;
 		umint AppInterfaceAssignSequence = _pApplication->m_AppInterfaceAssignSequence;
@@ -6824,11 +6971,7 @@ namespace NMib::NCloud::NAppManager
 		{
 			fp_AppLaunchStateChanged(_pApplication, "Launched (waiting for distributed app register)", CAppManagerInterface::EStatusSeverity_Warning);
 
-			auto RegisterResult = co_await _pApplication->m_OnRegisterDistributedApp.f_Insert()
-				.f_Future()
-				.f_Timeout(60.0 * 60.0, "Timed out waiting for application to register (1 hour)")
-				.f_Wrap()
-			;
+			auto RegisterResult = co_await fp_WaitForApplicationRegistration(*_pApplication).f_Timeout(60.0 * 60.0, "Timed out waiting for application to register (1 hour)").f_Wrap();
 
 			if (_pApplication->m_bDeleted)
 				co_return {};
@@ -6838,6 +6981,10 @@ namespace NMib::NCloud::NAppManager
 				DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Launched app '{}' failed to register: {}", _pApplication->m_Name, RegisterResult.f_GetExceptionStr());
 
 				fp_AppLaunchStateChanged(_pApplication, "Launched (app register failed: '{}')"_f << RegisterResult.f_GetExceptionStr(), CAppManagerInterface::EStatusSeverity_Error);
+
+				// Shutdown ends the wait and stops the application gracefully through its environment, which runs its pre-stop hook
+				if (mp_bStoppingApp)
+					co_return {RegisterResult.f_GetExceptionStr()};
 
 				co_await fp_AbortEnvironmentLaunch(_pApplication, _pEnvironment);
 
@@ -6850,10 +6997,7 @@ namespace NMib::NCloud::NAppManager
 
 		fp_AppLaunchStateChanged(_pApplication, "Launched (waiting for app to fully start)", CAppManagerInterface::EStatusSeverity_Warning);
 
-		auto StartResult = co_await _pApplication->m_AppInterface.f_CallActor(&CDistributedAppInterfaceClient::f_GetAppStartResult)()
-			.f_Timeout(60.0 * 60.0, "Timed out waiting for application start result (1 hour)")
-			.f_Wrap()
-		;
+		auto StartResult = co_await fp_WaitForApplicationStartResult(_pApplication).f_Wrap();
 
 		if (_pApplication->m_bDeleted)
 			co_return {};
@@ -6866,6 +7010,10 @@ namespace NMib::NCloud::NAppManager
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Launched app '{}' failed to start up: {}", _pApplication->m_Name, StartResult.f_GetExceptionStr());
 
 			fp_AppLaunchStateChanged(_pApplication, "Launched (app startup failed: '{}')"_f << StartResult.f_GetExceptionStr(), CAppManagerInterface::EStatusSeverity_Error);
+
+			// Shutdown ends the wait and stops the application gracefully through its environment, which runs its pre-stop hook
+			if (mp_bStoppingApp)
+				co_return {StartResult.f_GetExceptionStr()};
 
 			co_await fp_AbortEnvironmentLaunch(_pApplication, _pEnvironment);
 

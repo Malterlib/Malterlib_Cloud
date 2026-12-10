@@ -170,7 +170,9 @@ added again with the same name, parent application and container runtime uses. A
 name is refused unless it is added with `--force-install` while its files are there. The data is deleted only when the
 removal is given `--delete-application-data`, which for an environment deletes its storage with the data of its
 container or VM, but not the image bundle of a VM with its system disk, and a removal that can't delete it fails and
-keeps the application or environment, so it can be retried; a forced application removal only warns. Forced or not,
+keeps the application or environment, so it can be retried; a forced application removal only warns. An environment
+whose data a removal began deleting doesn't start until a removal with `--delete-application-data` finishes, since
+part of its data can be gone. Forced or not,
 a removal with `--delete-application-data` also keeps an application in a container or VM that doesn't stop. Only the
 agent can delete the data of an application, so deleting it starts its container or VM, also one that was stopped
 manually, which the last deletion then tries to stop again. Removing a container environment removes its container either way,
@@ -207,17 +209,27 @@ parent application and container runtime and removing it with `--delete-applicat
 - An AppManager shutdown, also the one before a host reboot, doesn't wait for the work in its environments, since
   everything it waits for must end within the 90 seconds after which it ends its host connections, the agent
   connections included. It cancels the running application updates, except a replacement of the files of an
-  application on the host that has begun, ends the version downloads, and refuses updates, installs, starts and OS
-  updates in the guests that start later. After it paused the reporting to CloudManager, for at most 10 seconds, it
+  application on the host that has begun, ends the version downloads, the container image pulls, the starts of the
+  Colima VM, the OS dependency installs and update scripts that run on the host with their processes, the automatic OS
+  updates of its own host monitor, and the waits of launches for their applications to register and start, and refuses
+  updates, installs, starts, update scripts and OS updates in the guests that start later. A post-update script that
+  it ends or refuses fails like a script that fails by itself, which leaves the application free to launch. After it
+  paused the reporting to CloudManager, for at most 10 seconds, it
   stops the environments while it stops the applications: the applications in an environment stop through its agent,
   and a VM shuts down from inside. That ends the updates, installs, update scripts and OS updates that run in an
   environment, but an update that got the reply of the agent that it applied the files before the environment stopped
   still saves the new version of the application. When the stop ends the agent connection before that reply arrives,
   the files can be new while the application keeps its old version and is blocked from launching until an update
-  replaces its files again. Container and VM environments that still run 15 seconds before the host connections end are
-  force-stopped: the connections of their agents and applications are dropped, and the containers and the VMs the
-  AppManager runs are killed; a VM in the window of a command line client isn't killed. The calls to applications on
-  the host that are still running then, like their pre-stops, end with the host connections.
+  replaces its files again. The applications that running updates don't involve stop at once, the others once the updates end. The
+  graceful part of the shutdown ends at five-sixths of the shutdown timeout, 75 of 90 seconds. An update that still
+  replaces the files of an application on the host then stops before its next file, which leaves the application
+  blocked from launching until an update replaces its files again. Environments that still stop then, or whose stop
+  failed, are force-stopped: the connections of their agents and applications are dropped, the containers and the VMs
+  the AppManager runs are killed, and the process tree of a Local agent, with its applications, is terminated; a VM in
+  the window of a command line client isn't killed. The process trees of the applications on the host that still run
+  then, or whose stop failed, are terminated. The force-stops and terminations end at seventeen-eighteenths of the
+  shutdown timeout, 85 of 90 seconds, and the calls to applications that still run, like their pre-stops, end with the
+  host connections.
 - Moving an application into or out of a Local environment stops it, changes its settings and launches it at its
   new place.
 - Updates of applications in environment-managed storage are staged inside the environment and applied by the agent.

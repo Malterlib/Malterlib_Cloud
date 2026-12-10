@@ -58,6 +58,20 @@ namespace NMib::NCloud::NAppManager
 		o_CommandLine.f_RegisterGlobalOptions
 			(
 				{
+					"ShutdownTimeout?"_o=
+					{
+						"Names"_o= _o["--shutdown-timeout"]
+						, "Default"_o= fp64(mp_Settings.m_KillHostsTimeoutOnShutdown)
+						, "Description"_o= "Seconds the shutdown of the AppManager takes at most. Host connections end then, and environments and applications that still run "
+						"a sixth of it before are force-stopped. At least 1."
+					}
+				}
+			)
+		;
+
+		o_CommandLine.f_RegisterGlobalOptions
+			(
+				{
 					"HostMonitorInterval?"_o=
 					{
 						"Names"_o= _o["--host-monitor-interval"]

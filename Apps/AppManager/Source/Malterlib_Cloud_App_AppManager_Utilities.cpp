@@ -49,34 +49,6 @@ namespace NMib::NCloud::NAppManager
 		return CStr::fs_Join(fg_Move(OutLines).f_Reverse(), "\n");
 	}
 
-	CStr CAppManagerActor::fsp_RunTool(CStr const &_Description, CStr const &_Tool, CStr const &_WorkingDir, TCVector<CStr> const &_Arguments)
-	{
-		CProcessLaunchParams Params;
-		Params.m_bAllowExecutableLocate = true;
-		Params.m_WorkingDirectory = _WorkingDir;
-
-		Params.m_bMergeEnvironment = true;
-
-		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "{cc}", _Description);
-
-		CStr StdOut;
-		CStr StdErr;
-		uint32 ExitCode;
-		CStr Tool = _Tool;
-#ifdef DPlatformFamily_Windows
-		Tool += ".exe";
-#endif
-		if (CProcessLaunch::fs_LaunchBlock(Tool, _Arguments, StdOut, StdErr, ExitCode, Params))
-		{
-			if (ExitCode)
-				DMibError(fg_Format("{cc} failed with exit code {} and reported: {}", _Description, ExitCode, fg_ConcatOutput(StdOut, StdErr)));
-		}
-		else
-			DMibError(fg_Format("Failed to launch {} when {}: {}", _Tool, _Description, StdErr));
-		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "{} was successful {}", _Description, fg_ConcatOutput(StdOut, StdErr));
-		return StdOut;
-	}
-
 	auto CAppManagerActor::fp_RunBashScript
 		(
 			CStr const &_Script

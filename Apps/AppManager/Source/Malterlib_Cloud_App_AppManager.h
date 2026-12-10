@@ -36,6 +36,7 @@ namespace NMib::NCloud::NAppManager
 
 		static constexpr double mc_DefaultAutoUpdateDelay = 15.0;
 		static constexpr double mc_DefaultUpdateNotificationTimeout = 60.0;
+		static constexpr fp64 mc_ShortCommandTimeout = 60.0;
 
 	private:
 		using EUpdateStage = CAppManagerInterface::EUpdateStage;
@@ -263,6 +264,7 @@ namespace NMib::NCloud::NAppManager
 			bool m_bDeleted = false;
 			/// While set, only an explicit start or restart, storage removal or the VM window can boot the environment. An explicit start or restart clears it. The flag is persisted.
 			bool m_bStoppedManually = false;
+			bool m_bDataRemovalStarted = false; /// A removal began deleting the data, which can be partly gone, so starts are refused. The flag is persisted.
 
 			CStr m_ContainerFingerprint;                     /// Last recorded creation fingerprint, even on failure. Empty means no fingerprint is recorded. A mismatch requires recreation.
 			CStr m_ContainerLaunchID;                        /// Stays fixed for the lifetime of the container's process environment.
@@ -490,6 +492,7 @@ namespace NMib::NCloud::NAppManager
 			CDistributedAppSensorReporter::ESensorInfoFlag m_PreventRebootSensorFlags = CDistributedAppSensorReporter::ESensorInfoFlag::mc_None;
 			CAppManagerGuestDeferral m_PreventRebootDeferral; /// Bounds reboot prevention requested by sensors in container and VM guests.
 			umint m_nGuestWaits = 0;                          /// Counts only steps waiting for a container or VM guest.
+			uint64 m_StopSequence = 0;                        /// Counts the stops that began, so a restart of the backup can tell that a stop began while it waited.
 
 			CStr m_OperationInProgressDescription;
 			CStopwatch m_OperationInProgressStopwatch;
@@ -824,6 +827,7 @@ namespace NMib::NCloud::NAppManager
 			bool m_bReplacingFiles = false;                            /// Began replacing the application files, so shutdown doesn't cancel the update.
 			bool m_bSetLastTried = false;
 			bool m_bPendingSelfUpdate = false;                         /// Reports a self-update that a previous AppManager process installed.
+			bool m_bReplacedSelfUpdateSource = false;                  /// Migrated the replaced files of a self update source, whose self-update is pending.
 			bool m_bSuperseded = false;                                /// Another update recorded its attempt while startup finishes this self-update.
 			bool m_bBypassCoordination = false;
 			bool m_bFailureRecorded = false;                           /// The failure is visible in application info while the error script still runs.
@@ -950,7 +954,6 @@ namespace NMib::NCloud::NAppManager
 		void fp_BuildCommandLine(CDistributedAppCommandLineSpecification &o_CommandLine) override;
 		void fp_BuildCommandLine_HostMonitor(CDistributedAppCommandLineSpecification &o_CommandLine);
 
-		static CStr fsp_RunTool(CStr const &_Description, CStr const &_Tool, CStr const &_WorkingDir, TCVector<CStr> const &_Arguments);
 		auto fp_RunBashScript
 			(
 				CStr const &_Script
@@ -972,10 +975,21 @@ namespace NMib::NCloud::NAppManager
 		static CStr fsp_GetOSDependenciesFingerprint(TCMap<CStr, TCVector<CStr>> const &_Dependencies);
 		TCFuture<void> fp_InstallOSDependencies(TCMap<CStr, TCVector<CStr>> _Dependencies);
 		TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fp_LaunchSimpleEndedAtShutdown(CProcessLaunchActor::CSimpleLaunch _Launch);
+		TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fp_LaunchShortCommand(CProcessLaunchActor::CSimpleLaunch _Launch, fp64 _Timeout = mc_ShortCommandTimeout);
 		NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> fp_HostMonitorRebootNeededFunctor(NEncoding::CEJsonSorted const &_AutoUpdateConfig);
 
 		TCFuture<void> fp_StartApp(NEncoding::CEJsonSorted const _Params) override;
-		TCFuture<void> fp_StopEnvironmentsAtShutdown(fp64 _ForceStopAfter);
+		TCFuture<void> fp_StopEnvironmentsAtShutdown();
+		TCFuture<void> fp_StopEnvironmentAtShutdown(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_StopApplicationsAtShutdown(TCVector<TCSharedPointer<CApplication>> _Applications);
+		fp64 fp_ShutdownGracefulTimeLeft() const;
+		fp64 fp_ShutdownForceStopTimeLeft() const;
+		void fp_SetInProcessDestroyDeadline(CApplication &_Application);
+		void fp_EndUpdateScripts();
+		void fp_EndLaunchesAtShutdown();
+		void fp_EndShortCommands();
+		TCFuture<void> fp_WaitForShutdownStart(uint64 &o_iWait);
+		void fp_EndShutdownStartWait(uint64 _iWait);
 		TCFuture<void> fp_StopApp() override;
 		TCFuture<void> fp_Destroy() override;
 		TCFuture<void> fp_PauseReporting();
@@ -1008,6 +1022,7 @@ namespace NMib::NCloud::NAppManager
 				, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 				, TCFunction<void (CStr const &_Info)> const &_fLogInfo
 				, EApplicationSetting _ReassignFileOwners
+				, NAtomic::TCAtomic<bool> const *_pAbort = nullptr
 			)
 			-> TCMap<CStr, CStr>
 		;
@@ -1091,7 +1106,8 @@ namespace NMib::NCloud::NAppManager
 		CStr fp_GetEnvironmentStorageDirectory(CEnvironment const &_Environment);
 		CStr fp_GetEnvironmentAgentDirectory(CEnvironment const &_Environment);
 		CStr fp_GetEnvironmentDataDirectory(CEnvironment const &_Environment);
-		TCFuture<void> fp_DeleteEnvironmentStorage(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<bool> fp_RunEnvironmentDataDeletion(TCSharedPointer<CEnvironment> _pEnvironment, TCFunctionMovable<TCFuture<bool> ()> _fDelete);
+		TCFuture<bool> fp_DeleteEnvironmentStorage(TCSharedPointer<CEnvironment> _pEnvironment);
 		CStr fp_CheckLocalEnvironmentAccounts(CEnvironmentSettings const &_Settings);
 		CStr fp_CheckLocalEnvironmentApplicationAccount(CStr const &_Application, CApplicationSettings const &_NewSettings);
 		CStr fp_FindEnvironmentStoringDataInApplication(CStr const &_Application);
@@ -1099,7 +1115,7 @@ namespace NMib::NCloud::NAppManager
 		bool fp_EnvironmentMountsReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity, CApplication const *_pOpeningEncryption = nullptr);
 		CStr fp_CheckEnvironmentStagingStorage(CEnvironment const &_Environment);
 		void fp_AutoStartEnvironments();
-		bool fp_EnvironmentAcceptsApplications(CStr const &_Name);
+		CStr fp_CheckEnvironmentAcceptsApplications(CStr const &_Name);
 		static CStr fsp_GetEnvironmentGuestPlatform(CAppManagerInterface::EEnvironmentType _Type);
 		TCFuture<void> fp_CheckEnvironmentAccess(CStr _Name, CCallingHostInfo _CallingHostInfo);
 		TCFuture<void> fp_CheckEnvironmentRestartAccess(TCVector<CStr> _Names, CStr _Description, CCallingHostInfo _CallingHostInfo);
@@ -1143,7 +1159,6 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_StopEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd);
 		void fp_StopEnvironmentAfterFailedStart(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_Failure);
-		TCFuture<void> fp_ForceStopGuestEnvironmentsAfter(TCFuture<void> _Timeout);
 		TCFuture<void> fp_ForceStopGuestEnvironment(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_SetEnvironmentStoppedManually(TCSharedPointer<CEnvironment> _pEnvironment, bool _bStoppedManually);
 		TCFuture<void> fp_PullEnvironment(CStr _Name, CCallingHostInfo _CallingHostInfo);
@@ -1155,6 +1170,8 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_OnEnvironmentAgentConnected(TCSharedPointer<CEnvironment> _pEnvironment, TCDistributedActorInterface<CAppManagerEnvironmentInterface> _Interface);
 		void fp_OnEnvironmentAgentDisconnected(TCSharedPointer<CEnvironment> _pEnvironment);
 		void fp_AbortPendingDistributedAppWaits(CApplication &_Application, CStr const &_Error);
+		TCFuture<void> fp_WaitForApplicationRegistration(CApplication &_Application);
+		TCFuture<void> fp_WaitForApplicationStartResult(TCSharedPointer<CApplication> const &_pApplication);
 		TCFuture<void> fp_ConfirmEnvironmentAppStart(TCSharedPointer<CApplication> _pApplication);
 		void fp_SendEnvironmentAgentConfig(CEnvironment &_Environment);
 		TCFuture<void> fp_WaitForEnvironmentAgentConfiguration(TCSharedPointer<CEnvironment> _pEnvironment);
@@ -1164,10 +1181,12 @@ namespace NMib::NCloud::NAppManager
 		CStr fp_GetContainerRuntimeExecutable(TCSharedPointer<CEnvironment> const &_pEnvironment);
 		static CStr fsp_GetContainerRuntimeExecutable(CEnvironmentSettings const &_Settings);
 		CStr fp_GetContainerName(TCSharedPointer<CEnvironment> const &_pEnvironment);
+		CStr fp_GetDataDeleteContainerName(TCSharedPointer<CEnvironment> const &_pEnvironment);
 		CStr fp_GetEnvironmentHostName(CEnvironment const &_Environment, CStr &o_Error);
 		CAppManagerContainerLaunch fp_BuildEnvironmentContainerLaunch(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_AgentExecutableName, CStr &o_Error);
 		TCFuture<void> fp_RemoveEnvironmentContainer(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_RemoveEnvironmentContainerByName(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_RemoveContainerNamed(TCSharedPointer<CEnvironment> _pEnvironment, CStr _ContainerName);
 		bool fp_UseOwnAppleContainerSystem();
 		CStr fp_GetAppleContainerAppRoot();
 		void fp_ApplyAppleContainerLaunchEnvironment(CProcessLaunchParams &_LaunchParams);
@@ -1206,6 +1225,9 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fp_RunColima(TCVector<CStr> _Arguments, CStr _LogName, bool _bEndedAtShutdown);
 		TCFuture<void> fp_EnsureEnvironmentDataVolume(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_RemoveEnvironmentDataVolume(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<bool> fp_DeleteEnvironmentDataInCleanupContainer(TCSharedPointer<CEnvironment> _pEnvironment, CStr _ContainerName, CStr _DataDirectory);
+		TCFuture<bool> fp_DeleteEnvironmentNamedDataVolume(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<bool> fp_DeleteEnvironmentDataVolumeImage(CStr _ImagePath);
 		TCFuture<void> fp_StageApplicationInEnvironment(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_RemoveApplicationEnvironmentStorage(TCSharedPointer<CApplication> _pApplication);
 		TCFuture<void> fp_StopEnvironmentAfterStorageRemoval(TCSharedPointer<CEnvironment> _pEnvironment, umint _nExplicitStarts);
@@ -1303,6 +1325,9 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_UpdateApplication_PostUpdate(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState);
 		TCFuture<bool> fp_UpdateApplication_StartNewApp(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState);
 		TCFuture<void> fp_UpdateApplication_DeferToNextRestart(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CCanDestroyTracker> _pCanDestroy);
+		TCFuture<void> fp_UpdateApplication_DeferSelfUpdateToNextStart(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState);
+		static CEJsonSortedYaml fsp_PendingSelfUpdateRecord(CUpdateApplicationState const &_State);
+		static CPendingSelfupdate fsp_PendingSelfUpdateFromRecord(CEJsonSortedYaml const &_Record);
 		TCFuture<void> fp_UpdateApplication_PostLaunch(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState);
 
 		TCFuture<void> fp_CancelAllApplicationUpdatesOnStopAppManager();
@@ -1310,20 +1335,23 @@ namespace NMib::NCloud::NAppManager
 		void fp_StartPendingSelfUpdateReporting(CPendingSelfupdate const &_Pending);
 
 		static void fsp_UpdateAttributes(CStr const &_File);
+		static CStr fsp_FindPackageArchive(CStr const &_Source);
+		static void fsp_GiveOwnerAccessToDirectories(CStr const &_Directory, NAtomic::TCAtomic<bool> const *_pAbort);
+		TCFuture<CStr> fp_PreparePackageSource(CStr _Source, CStr _ArchiveDestination, CStr _ApplicationName, TCFunction<void (CStr const &_Info)> _fOnInfo);
 		static auto fsp_UnpackApplication
 			(
-				CStr const &_ApplicationRootDirectory
-				, CStr const &_Source
+				CStr const &_Source
 				, CStr const &_Destination
-				, CStr const &_ApplicationName
 				, CApplicationSettings const &_Settings
 				, TCVector<CStr> &o_Files
 				, TCSet<CStr> const &_AllowExist
 				, bool _bForceInstall
+				, bool _bMoveSourceFiles
 				, bool _bEnvironmentManagedStorage
 				, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
+				, NAtomic::TCAtomic<bool> const *_pAbort
 			)
-			-> CStr
+			-> void
 		;
 		TCFuture<void> fp_ChangeEncryption(TCSharedPointer<CApplication> _pApplication, EEncryptOperation _Operation, bool _bForceOverwrite);
 
@@ -1340,6 +1368,9 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_VersionManagerAdded(TCDistributedActor<CVersionManager> _VersionManager, CTrustedActorInfo _Info);
 		void fp_VersionManagerRemoved(TCWeakDistributedActor<CActor> const &_VersionManager);
 
+		auto fp_StartVersionDownload(TCDistributedActor<CVersionManager> _Manager, CVersionManager::CStartDownloadVersion _StartDownload)
+			-> TCFuture<CVersionManager::CStartDownloadVersion::CResult>
+		;
 		auto fp_DownloadApplicationFromManager(TCDistributedActor<CVersionManager> _Manager, CStr _ApplicationName, CVersionManager::CVersionIDAndPlatform _VersionID, CStr _DestinationDir)
 			-> TCFuture<CVersionManager::CVersionInformation>
 		;
@@ -1576,8 +1607,11 @@ namespace NMib::NCloud::NAppManager
 
 		fp64 mp_AutoUpdateDelay = mc_DefaultAutoUpdateDelay;
 		fp64 mp_UpdateNotificationTimeout = mc_DefaultUpdateNotificationTimeout; /// How long an update waits for a subscriber that waits for its notifications to handle one
+		TCOptional<fp64> mp_ShutdownTimeoutOverride;                             /// The --shutdown-timeout given in place of the default, which a self-update passes on
 		TCMap<uint64, TCPromise<void>> mp_UpdateNotificationWaitReleases;        /// Ends the waits of updates for their notifications when shutdown starts.
 		uint64 mp_iUpdateNotificationWaitRelease = 0;
+		TCMap<uint64, TCFunctionMovable<void ()>> mp_BashScriptAborts;           /// Ends the update scripts that run when shutdown starts.
+		uint64 mp_iBashScriptAbort = 0;
 		bool mp_bUpdateNotificationWaitsReleased = false;                        /// Shutdown started, so updates no longer wait for their notifications.
 
 		TCActor<CDatabaseActor> mp_DatabaseActor;
@@ -1672,6 +1706,13 @@ namespace NMib::NCloud::NAppManager
 		TCSet<CStr> mp_InstalledOSDependenciesFingerprints;                                           /// The set is scoped to this process.
 		TCMap<uint64, TCActor<CProcessLaunchActor>> mp_LaunchesEndedAtShutdown;                       /// Shutdown terminates the process trees of these launches.
 		uint64 mp_iLaunchEndedAtShutdown = 0;
+		TCMap<uint64, TCActor<CProcessLaunchActor>> mp_ShortCommandLaunches;                          /// Shutdown terminates the process trees of these after its force-stops.
+		uint64 mp_iShortCommandLaunch = 0;
+		bool mp_bLaunchesEndedAtShutdown = false;                                                     /// Launches that shutdown or a destroy ends are refused.
+		TCMap<uint64, TCPromise<void>> mp_AppStartResultWaits;                                        /// Shutdown ends these waits.
+		uint64 mp_iAppStartResultWait = 0;
+		NTime::CStopwatch mp_ShutdownStopwatch;                                                       /// Started by fp_StopApp, or fp_Destroy without it, for the kill-hosts timeout budget
+		TCSharedPointer<NAtomic::TCAtomic<bool>> mp_pAbortFileReplacements = fg_Construct(false);     /// Shutdown sets it at its graceful deadline to end file replacements and deletions.
 		CActorSubscription mp_MainDirectoryMonitorSubscription;
 		CActorSubscription mp_EnvironmentDataRootMonitorSubscription;                                 /// Monitors the environment-managed application storage volume when present.
 		CActorSubscription mp_MainConfigFileMonitorSubscription;

@@ -370,6 +370,20 @@ namespace NMib::NCloud::NAppManager
 		if (Error.f_Find("AppManager stopped") >= 0 && pState->m_pApplication->m_UpdateStage <= EUpdateStage::EUpdateStage_SyncStart)
 			co_return Auditor.f_Exception("Reschedule update after next restart");
 
+		// A self update source whose files were replaced and migrated runs its self-update when AppManager starts again, and the replacement AppManager reports
+		// the result of this attempt then
+		if (pState->m_bReplacedSelfUpdateSource && mp_State.m_bStoppingApp && pApplication->m_bJustUpdated && !pApplication->m_bDeleted)
+		{
+			auto DeferResult = co_await fp_UpdateApplication_DeferSelfUpdateToNextStart(pState).f_Wrap();
+			if (DeferResult)
+			{
+				pState->m_fOnInfo(fg_Format("The self update runs when the AppManager starts again: {}", Error));
+				co_return Auditor.f_Exception("The self update runs when the AppManager starts again");
+			}
+
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to record the deferred self update: {}", DeferResult.f_GetExceptionStr());
+		}
+
 		auto [EventResult, ScriptResult] = co_await
 			(
 				(

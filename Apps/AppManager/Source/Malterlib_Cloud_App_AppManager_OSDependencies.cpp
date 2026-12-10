@@ -604,8 +604,8 @@ namespace NMib::NCloud::NAppManager
 	auto CAppManagerActor::fp_LaunchSimpleEndedAtShutdown(CProcessLaunchActor::CSimpleLaunch _Launch) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
 	{
 		// The distributed app sets its flag before it prepares the distribution manager for shutdown, which can suspend before fp_StopApp sets
-		// mp_bStoppingApp.
-		if (mp_State.m_bStoppingApp || mp_bStoppingApp)
+		// mp_bStoppingApp. A destroy without a shutdown ends the launches too.
+		if (mp_State.m_bStoppingApp || mp_bStoppingApp || mp_bLaunchesEndedAtShutdown)
 			co_return DMibErrorInstance("The AppManager is shutting down");
 
 		// The process group also holds the descendants whose parents have exited.
@@ -622,6 +622,61 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		auto Result = co_await LaunchActor(&CProcessLaunchActor::f_LaunchSimple, fg_Move(_Launch)).f_Wrap();
+
+		co_await fg_Move(LaunchActor).f_Destroy().f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to destroy the process launch");
+
+		if (!Result)
+			co_return Result.f_GetException();
+
+		co_return fg_Move(*Result);
+	}
+
+	// Package installs and image pulls end with their process trees, and later ones are refused. Shutdown ends them as it starts, and a destroy
+	// without a shutdown as it starts.
+	void CAppManagerActor::fp_EndLaunchesAtShutdown()
+	{
+		mp_bLaunchesEndedAtShutdown = true;
+
+		for (auto &LaunchActor : mp_LaunchesEndedAtShutdown)
+			fg_TempCopy(LaunchActor)(&CProcessLaunchActor::f_TerminateProcessTree) > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end a process launch at shutdown");
+	}
+
+	// The short commands that still run end with their process trees. A command keeps its own timeout, which can end after the force-stop
+	// deadline, like a container stop that began before the shutdown, so the shutdown, and a destroy, call this once their force-stops ended.
+	void CAppManagerActor::fp_EndShortCommands()
+	{
+		for (auto &LaunchActor : mp_ShortCommandLaunches)
+			fg_TempCopy(LaunchActor)(&CProcessLaunchActor::f_TerminateProcessTree) > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end a command at shutdown");
+	}
+
+	// Runs a command that ends by itself within seconds, like a container stop or inspection, which stops and shutdown wait for. A command that
+	// runs longer than _Timeout, as a container runtime that doesn't answer, ends with its process tree, as does one that still runs when the
+	// force-stops of the shutdown ended.
+	auto CAppManagerActor::fp_LaunchShortCommand(CProcessLaunchActor::CSimpleLaunch _Launch, fp64 _Timeout) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
+	{
+		_Launch.m_Params.m_bCreateNewProcessGroup = true;
+
+		if (mp_ShutdownStopwatch.f_IsValid())
+			_Timeout = fg_Min(_Timeout, fp_ShutdownForceStopTimeLeft());
+
+		TCActor<CProcessLaunchActor> LaunchActor = fg_ConstructActor<CProcessLaunchActor>();
+
+		uint64 iLaunch = ++mp_iShortCommandLaunch;
+		mp_ShortCommandLaunches[iLaunch] = LaunchActor;
+		auto RemoveLaunch = g_OnScopeExit / [this, iLaunch]
+			{
+				mp_ShortCommandLaunches.f_Remove(iLaunch);
+			}
+		;
+
+		CStr Command = _Launch.m_LogName;
+		auto Result = co_await LaunchActor(&CProcessLaunchActor::f_LaunchSimple, fg_Move(_Launch))
+			.f_Timeout(_Timeout, "Timed out after {} seconds running '{}'"_f << _Timeout << Command)
+			.f_Wrap()
+		;
+
+		if (!Result)
+			co_await fg_TempCopy(LaunchActor)(&CProcessLaunchActor::f_TerminateProcessTree).f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end a command that timed out");
 
 		co_await fg_Move(LaunchActor).f_Destroy().f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to destroy the process launch");
 

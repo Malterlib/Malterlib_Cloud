@@ -149,22 +149,53 @@ namespace NMib::NCloud::NAppManager
 		;
 	}
 
-	TCFuture<void> CAppManagerActor::fp_UpdateApplication_DeferToNextRestart(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CCanDestroyTracker> _pCanDestroy)
+	CEJsonSortedYaml CAppManagerActor::fsp_PendingSelfUpdateRecord(CUpdateApplicationState const &_State)
 	{
-		auto &Application = *_pState->m_pApplication;
-
 		CEJsonSorted PendingSelfUpdate =
 			{
-				"Name"_= Application.m_Name
-				, "VersionID"_= _pState->m_VersionID.f_ToJson()
-				, "VersionTime"_= _pState->m_VersionTime
-				, "VersionRetrySequence"_= _pState->m_VersionRetrySequence
-				, "StartUpdateTime"_= _pState->m_StartUpdateTime
-				, "UniqueUpdateID"_= _pState->m_UniqueUpdateID
+				"Name"_= _State.m_pApplication->m_Name
+				, "VersionID"_= _State.m_VersionID.f_ToJson()
+				, "VersionTime"_= _State.m_VersionTime
+				, "VersionRetrySequence"_= _State.m_VersionRetrySequence
+				, "StartUpdateTime"_= _State.m_StartUpdateTime
+				, "UniqueUpdateID"_= _State.m_UniqueUpdateID
 			}
 		;
 
-		mp_State.m_StateDatabase.m_Data["PendingSelfUpdateProcess"] = CEJsonSortedYaml::fs_FromCompatible(fg_Move(PendingSelfUpdate));
+		return CEJsonSortedYaml::fs_FromCompatible(fg_Move(PendingSelfUpdate));
+	}
+
+	// Throws when the record isn't one that fsp_PendingSelfUpdateRecord made.
+	auto CAppManagerActor::fsp_PendingSelfUpdateFromRecord(CEJsonSortedYaml const &_Record) -> CPendingSelfupdate
+	{
+		CPendingSelfupdate PendingSelfUpdate;
+		PendingSelfUpdate.m_Name = _Record["Name"].f_String();
+		PendingSelfUpdate.m_VersionID = CVersionManager::CVersionIDAndPlatform::fs_FromJson(_Record["VersionID"]);
+		PendingSelfUpdate.m_VersionTime = _Record["VersionTime"].f_Date();
+		PendingSelfUpdate.m_VersionRetrySequence = _Record["VersionRetrySequence"].f_Integer();
+		if (auto *pValue = _Record.f_GetMember("StartUpdateTime"))
+			PendingSelfUpdate.m_StartUpdateTime = pValue->f_Date();
+		if (auto *pValue = _Record.f_GetMember("UniqueUpdateID"))
+			PendingSelfUpdate.m_UniqueUpdateID = pValue->f_String();
+
+		return PendingSelfUpdate;
+	}
+
+	TCFuture<void> CAppManagerActor::fp_UpdateApplication_DeferToNextRestart(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CCanDestroyTracker> _pCanDestroy)
+	{
+		mp_State.m_StateDatabase.m_Data["PendingSelfUpdateProcess"] = fsp_PendingSelfUpdateRecord(*_pState);
+		mp_State.m_StateDatabase.m_Data.f_RemoveMember("DeferredSelfUpdateProcess");
+
+		co_await (fp_SaveStateDatabase() % "Failed save state database");
+		co_return {};
+	}
+
+	// Shutdown can end an update of a self update source after its files were replaced and before its self-update starts the replacement
+	// AppManager. The self-update then runs when AppManager starts again (fp_LaunchApp), which hands this record to the replacement as its pending
+	// self-update, so the replacement reports the result of this attempt.
+	TCFuture<void> CAppManagerActor::fp_UpdateApplication_DeferSelfUpdateToNextStart(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState)
+	{
+		mp_State.m_StateDatabase.m_Data["DeferredSelfUpdateProcess"] = fsp_PendingSelfUpdateRecord(*_pState);
 
 		co_await (fp_SaveStateDatabase() % "Failed save state database");
 		co_return {};
@@ -204,6 +235,14 @@ namespace NMib::NCloud::NAppManager
 		auto &Application = *_pState->m_pApplication;
 		Application.m_LastMigratedVersion = Application.m_LastInstalledVersion;
 		Application.m_LastMigratedVersionInfo = Application.m_LastInstalledVersionInfo;
+
+		// The migrated files of a self update source are pending a self-update from this save, also when the update ends before it launches them,
+		// as when shutdown starts or the update is cancelled: a cancellation doesn't undo installed files, which the next launch runs, as for
+		// any application.
+		Application.m_bJustUpdated = true;
+		if (Application.m_Settings.m_bSelfUpdateSource)
+			_pState->m_bReplacedSelfUpdateSource = true;
+
 		co_await (fp_UpdateApplicationJson(_pState->m_pApplication) % "Failed to save application state");
 
 		// Once shutdown started, the update ends here with its files replaced and its state saved, so the application launches at the next start.
@@ -587,41 +626,25 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
+		auto Settings = State.m_pNewSettings ? *State.m_pNewSettings : State.m_pApplication->m_Settings;
+
+		// For environment-managed storage, unpack without assigning host accounts. The agent resolves the guest users and groups and assigns
+		// ownership.
+		if (bRemoteStorage)
+		{
+			Settings.m_RunAsUser = {};
+			Settings.m_RunAsGroup = {};
+		}
+
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
 
-			State.m_Files = co_await
+			co_await
 				(
-					g_Dispatch(BlockingActorCheckout) /
-					[
-						=
-						, Settings = State.m_pNewSettings ? *State.m_pNewSettings : State.m_pApplication->m_Settings
-						, OutputDirectory = State.m_pApplication->f_GetDirectory()
-						, ApplicationName = State.m_pApplication->m_Name
-						, fOnInfo = State.m_fOnInfo
-						, AllowSourceExist = State.m_AllowSourceExist
-						, SourcePath = State.m_SourcePath
-						, pUniqueUserGroup = mp_pUniqueUserGroup
-						, RootDirectory = mp_State.m_RootDirectory
-					]
-					() mutable
+					g_Dispatch(BlockingActorCheckout) / [=, OutputDirectory = State.m_pApplication->f_GetDirectory(), fOnInfo = State.m_fOnInfo, pUniqueUserGroup = mp_pUniqueUserGroup]()
 					{
-						// For environment-managed storage, unpack without assigning host accounts. The agent resolves the guest users and groups
-						// and assigns ownership.
-						if (bRemoteStorage)
-						{
-							Settings.m_RunAsUser = {};
-							Settings.m_RunAsGroup = {};
-						}
-						else
+						if (!bRemoteStorage)
 							fsp_CreateApplicationUserGroup(Settings, fOnInfo, OutputDirectory / ".home", pUniqueUserGroup);
-
-						if (CFile::fs_FileExists(SourcePath, EFileAttrib_Directory))
-						{
-							auto Files = CFile::fs_FindFiles(SourcePath + "/*");
-							if (Files.f_GetLen() == 1 && (Files[0].f_EndsWith(".tar.gz") || Files[0].f_EndsWith(".tar.zst") || Files[0].f_EndsWith(".tar")))
-								SourcePath = Files[0];
-						}
 
 						try
 						{
@@ -635,24 +658,28 @@ namespace NMib::NCloud::NAppManager
 							[[maybe_unused]] auto &Exception = _Exception;
 							DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up old temp unpack: {}", Exception);
 						}
+					}
+				)
+			;
+		}
 
+		if (auto pException = State.f_CheckAbort())
+			co_return pException;
+
+		CStr UnpackSource = co_await fp_PreparePackageSource(State.m_SourcePath, TemporaryDirectory, State.m_pApplication->m_Name, State.m_fOnInfo);
+
+		if (auto pException = State.f_CheckAbort())
+			co_return pException;
+
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			State.m_Files = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [=, AllowSourceExist = State.m_AllowSourceExist, pUniqueUserGroup = mp_pUniqueUserGroup, pAbort = mp_pAbortFileReplacements]()
+					{
 						TCVector<CStr> Files;
-						CStr Output = fsp_UnpackApplication
-							(
-								RootDirectory
-								, SourcePath
-								, TemporaryDirectory
-								, ApplicationName
-								, Settings
-								, Files
-								, AllowSourceExist
-								, false
-								, bRemoteStorage
-								, pUniqueUserGroup
-							)
-						;
-						if (!Output.f_IsEmpty())
-							fOnInfo(Output);
+						fsp_UnpackApplication(UnpackSource, TemporaryDirectory, Settings, Files, AllowSourceExist, false, false, bRemoteStorage, pUniqueUserGroup, pAbort.f_Get());
 						return Files;
 					}
 				)
@@ -981,6 +1008,17 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
+		// A replacement that shutdown ends leaves files of two builds, which the pending self-update of a self update source must not install. The
+		// replaced files are pending a self-update again only once their post-update script migrated them.
+		if (State.m_pApplication->m_bJustUpdated)
+		{
+			State.m_pApplication->m_bJustUpdated = false;
+			co_await (fp_UpdateApplicationJson(State.m_pApplication) % "Failed to save application state");
+
+			if (auto pException = State.f_CheckAbort())
+				co_return pException;
+		}
+
 		if (State.m_pRemoteStorageEnvironment)
 		{
 			auto pEnvironment = State.m_pRemoteStorageEnvironment;
@@ -1062,10 +1100,16 @@ namespace NMib::NCloud::NAppManager
 			// into a file.
 			State.m_Files = co_await
 				(
-					g_Dispatch(BlockingActorCheckout)
-					/ [OutputDirectory = State.m_pApplication->f_GetDirectory(), TemporaryDirectory = State.m_TempraryPath, OldFiles = State.m_pApplication->m_Files, Files = State.m_Files]
+					g_Dispatch(BlockingActorCheckout) /
+					[
+						OutputDirectory = State.m_pApplication->f_GetDirectory()
+						, TemporaryDirectory = State.m_TempraryPath
+						, OldFiles = State.m_pApplication->m_Files
+						, Files = State.m_Files
+						, pAbort = mp_pAbortFileReplacements
+					]
 					{
-						return fg_AppManager_ReplaceApplicationFiles(OutputDirectory, TemporaryDirectory, OldFiles, Files);
+						return fg_AppManager_ReplaceApplicationFiles(OutputDirectory, TemporaryDirectory, OldFiles, Files, pAbort.f_Get());
 					}
 				)
 			;
@@ -1085,6 +1129,7 @@ namespace NMib::NCloud::NAppManager
 						, VersionInfo = State.m_pApplication->m_LastTriedInstalledVersionInfo
 						, pUniqueUserGroup = mp_pUniqueUserGroup
 						, fOnInfo = State.m_fOnInfo
+						, pAbort = mp_pAbortFileReplacements
 					]
 					{
 						return fsp_UpdateApplicationFilePermissions
@@ -1097,6 +1142,7 @@ namespace NMib::NCloud::NAppManager
 								, pUniqueUserGroup
 								, fOnInfo
 								, EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup
+								, pAbort.f_Get()
 							)
 						;
 					}
@@ -1194,7 +1240,9 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
-		co_await fp_RunUpdateScript
+		// A post-update script that shutdown ends or refuses fails like one that fails by itself, and leaves launch allowed: the application
+		// keeps its last migrated version, which the next update passes to the script as the previous version.
+		auto ScriptResult = co_await fp_RunUpdateScript
 			(
 				State.m_pApplication
 				, EUpdateScript_PostUpdate
@@ -1206,7 +1254,14 @@ namespace NMib::NCloud::NAppManager
 				, State.m_pStopwatch->f_GetTime()
 				, true
 			)
+			.f_Wrap()
 		;
+
+		// A self update source whose migration failed isn't installed into the AppManager by a self-update, also not one that shutdown defers; the
+		// next update migrates and installs it
+		if (!ScriptResult)
+			co_return ScriptResult.f_GetException();
+
 		co_return {};
 	}
 
@@ -1218,7 +1273,6 @@ namespace NMib::NCloud::NAppManager
 			co_return pException;
 
 		State.m_fOnInfo("Launching updated application");
-		State.m_pApplication->m_bJustUpdated = true;
 		co_await fp_OnUpdateEvent(_pState, EUpdateStage::EUpdateStage_StartNewApp, {});
 
 		if (auto pException = State.f_CheckAbort())

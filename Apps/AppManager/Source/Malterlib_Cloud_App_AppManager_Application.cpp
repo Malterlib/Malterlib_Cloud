@@ -308,6 +308,7 @@ namespace NMib::NCloud::NAppManager
 							co_await pApplication->m_OnStops.f_Insert().f_Future();
 
 						pApplication->m_bPendingStop = true;
+						++pApplication->m_StopSequence;
 
 						bool bSuccessfulStop = false;
 						auto Cleanup = g_OnScopeExit / [&, pApplication]
@@ -466,8 +467,7 @@ namespace NMib::NCloud::NAppManager
 								;
 
 								// Pre-stop goes through the host's distributed app interface. The environment agent supervises the process. During
-								// shutdown, the force-stop of a container or VM environment ends these guest calls, and the host connections end at
-								// the kill-hosts timeout of the shutdown.
+								// shutdown, the force-stop of the environment at the graceful deadline ends these calls.
 								if (pApplication->m_AppInterface && pApplication->m_AppInterface->f_InterfaceVersion() >= CDistributedAppInterfaceClient::EProtocolVersion_SupportPreStop)
 								{
 									DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Pre-stopping application '{}'", pApplication->m_Name);
@@ -555,9 +555,20 @@ namespace NMib::NCloud::NAppManager
 								StopResult = co_await pApplication->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInterfaceLaunchActor>>()(&CProcessLaunchActor::f_StopProcess).f_Wrap();
 							else if (pApplication->m_ProcessLaunch.f_IsOfType<TCActor<CDistributedAppInProcessActor>>())
 							{
-								auto Result = co_await fg_TempCopy(pApplication->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>()).f_Destroy().f_Wrap();
+								// A teardown that ran past its time fails the stop, so an update doesn't replace an application that can still hold
+								// what it uses. The launcher is destroyed either way and the teardown goes on without it, so the next stop finds
+								// nothing left to stop and a retried update goes ahead: an in-process application whose destroy runs past its
+								// kill-hosts timeout has a bug of its own, which the failed stop reports.
+								auto InProcessLaunch = pApplication->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>();
+								auto StopAppResult = co_await InProcessLaunch(&CDistributedAppInProcessActor::f_StopApp).f_Wrap();
+								auto Result = co_await fg_Move(InProcessLaunch).f_Destroy().f_Wrap();
 								if (!Result)
 									StopResult.f_SetException(fg_Move(Result));
+								else if (!StopAppResult)
+								{
+									StopResult.f_SetException(fg_Move(StopAppResult));
+									pApplication->f_Clear();
+								}
 								else
 									StopResult.f_SetResult(0);
 							}

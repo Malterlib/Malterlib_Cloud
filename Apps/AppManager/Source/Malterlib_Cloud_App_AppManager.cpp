@@ -85,8 +85,9 @@ namespace NMib::NCloud::NAppManager
 		if (m_bCancel)
 			return DMibErrorInstance("Update was cancelled").f_ExceptionPointer();
 
-		// Shutdown doesn't stop an update that began replacing the application files: it saves its state and runs its post-update script, so the
-		// application launches with the new files at the next start.
+		// Shutdown doesn't stop an update that began replacing the application files: it saves its state, so the next start has the new files.
+		// Shutdown ends or refuses its post-update script, which fails as a script that fails by itself does: the application can launch on the
+		// next start, and the next update migrates from the last version whose migration completed.
 		if (m_bCancelOnAppManagerStop && !m_bReplacingFiles)
 			return DMibErrorInstance("AppManager stopped").f_ExceptionPointer();
 
@@ -349,6 +350,28 @@ namespace NMib::NCloud::NAppManager
 	{
 		CLogError LogError("Malterlib/Cloud/AppManager");
 
+		// The deadlines of a destroy without a shutdown count from its start, so the waits below take their time from the force-stops after them
+		if (!mp_ShutdownStopwatch.f_IsValid())
+			mp_ShutdownStopwatch.f_Start();
+
+		// A destroy can come before the shutdown reached its graceful deadline, as when an in-process launcher stops waiting for the stop, and
+		// the blocking file replacements of updates would go on after this actor is gone.
+		mp_pAbortFileReplacements->f_Store(true);
+
+		// The update scripts, package installs and image pulls that run, also those of a destroy without a shutdown, end with their process
+		// trees here, while this actor still handles their callbacks
+		fp_EndUpdateScripts();
+		fp_EndLaunchesAtShutdown();
+
+		// A destroy without a shutdown leaves mp_bStoppingApp clear, and a VM start that waits before its boot has no VM actor yet for the
+		// force-stops below to find, so the starts that run are aborted before the first wait here, which keeps them from booting a VM after
+		// the force-stops.
+		for (auto &pEnvironment : mp_Environments)
+		{
+			if (pEnvironment->m_bStarting)
+				pEnvironment->m_bStartAbortRequested = true;
+		}
+
 		if (mp_RebootScheduleTimerSubscrption)
 			co_await fg_Exchange(mp_RebootScheduleTimerSubscrption, nullptr)->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy reboot timer subscription");
 
@@ -401,7 +424,126 @@ namespace NMib::NCloud::NAppManager
 			}
 			mp_ApplicationStageReceives.f_Clear();
 
-			co_await fg_AllDone(Destroys).f_Wrap() > LogError.f_Warning("Failed to destroy pending application stage transfers");
+			co_await fg_AllDone(Destroys).f_Timeout(fp_ShutdownGracefulTimeLeft(), "Timed out destroying pending application stage transfers").f_Wrap()
+				> LogError.f_Warning("Failed to destroy pending application stage transfers")
+			;
+		}
+
+		// A destroy can come before the stop of an environment has ended, as the shutdown stops waiting for a graceful stop at its deadline, and
+		// the launcher of an in-process AppManager stops waiting for its stop. An environment whose agent or VM still runs is force-stopped, as a
+		// stop of only the agent would leave the applications in a Local environment running. The callbacks of an agent launch hold its
+		// environment and this actor, and the environment holds the launch until a stop of the environment destroys it, so the launches that
+		// remain are destroyed here, or both would stay alive. The force-stops, also those this destroy joins, the terminations of host
+		// applications and the destroys of the launches end by the force-stop deadline of the shutdown, or of a destroy without one.
+		{
+			TCFutureVector<void> ForceStops;
+
+			for (auto &pEnvironment : mp_Environments)
+			{
+				// The agent of a container that outlived an earlier AppManager reconnects without a launch of its own, and the container
+				// runtime ends that container. A graceful stop clears the agent and the started flag before it waits for the runtime to stop
+				// the container.
+				bool bContainerRuns
+					= pEnvironment->m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container
+					&& (pEnvironment->m_AgentInterface || pEnvironment->m_bStarted || pEnvironment->m_bStarting || pEnvironment->m_bStopping)
+				;
+
+				if (pEnvironment->m_bForceStopping)
+					pEnvironment->m_OnForceStopFinished.f_Insert().f_Future() > ForceStops;
+				else if (pEnvironment->m_AgentLaunch || pEnvironment->m_VMActor || bContainerRuns)
+					fp_ForceStopGuestEnvironment(pEnvironment) > ForceStops;
+			}
+
+			// The destroy of a launch stops only its process and waits for it to exit, and the attached client of a container runtime that doesn't
+			// answer can stay alive, so the process trees of the launches are terminated before they are destroyed, also by the force-stop
+			// deadline.
+			auto fDestroyLaunch = [](TCActor<CProcessLaunchActor> _Launch) -> TCFuture<void>
+				{
+					co_await _Launch(&CProcessLaunchActor::f_TerminateProcessTree).f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to terminate the process tree of a launch");
+
+					co_await fg_Move(_Launch).f_Destroy();
+
+					co_return {};
+				}
+			;
+
+			// The callbacks of the launcher of a host application hold the application, which holds the launcher until a stop clears it, also
+			// when the process exits during the stop. The destroy can come before a stop clears it or abort the stop, so the launchers that remain
+			// are detached from their applications, and their process trees are terminated like those of applications whose stops failed, before
+			// they are destroyed.
+			TCFutureVector<void> HostLaunchDestroys;
+			for (auto &pApplication : mp_Applications)
+			{
+				if (!pApplication->m_ProcessLaunch.f_IsOfType<TCActor<CDistributedAppInterfaceLaunchActor>>())
+					continue;
+
+				auto Launch = fg_Move(pApplication->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInterfaceLaunchActor>>());
+				pApplication->f_AbortPendingLaunches();
+				pApplication->f_Clear();
+
+				fDestroyLaunch(fg_Move(Launch)) > HostLaunchDestroys;
+			}
+
+			for (auto &Launch : mp_LaunchActors)
+				fDestroyLaunch(fg_Move(Launch)) > HostLaunchDestroys;
+			mp_LaunchActors.f_Clear();
+
+			// The ticket callbacks of an in-process launcher hold its application, which holds the launcher, so the launchers that remain are
+			// destroyed here, by the force-stop deadline, which ends the stop and destroy of their applications.
+			TCFutureVector<void> InProcessDestroys;
+			for (auto &pApplication : mp_Applications)
+			{
+				if (!pApplication->m_ProcessLaunch.f_IsOfType<TCActor<CDistributedAppInProcessActor>>())
+					continue;
+
+				fp_SetInProcessDestroyDeadline(*pApplication);
+				fg_TempCopy(pApplication->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>()).f_Destroy() > InProcessDestroys;
+
+				pApplication->f_AbortPendingLaunches();
+				pApplication->f_Clear();
+			}
+
+			// The callback of a backup client holds its application, which holds the backup client until a stop ends the backup, so the backup
+			// clients of applications whose stops the shutdown stopped waiting for are destroyed here, by the force-stop deadline.
+			TCFutureVector<void> BackupDestroys;
+			for (auto &pApplication : mp_Applications)
+			{
+				if (pApplication->m_BackupClient)
+					fg_Move(pApplication->m_BackupClient).f_Destroy() > BackupDestroys;
+			}
+
+			co_await fg_AllDone(ForceStops).f_Timeout(fp_ShutdownForceStopTimeLeft(), "Timed out force-stopping environments").f_Wrap()
+				> LogError.f_Warning("Failed to force-stop environments")
+			;
+
+			fp_EndShortCommands();
+
+			co_await fg_AllDone(HostLaunchDestroys).f_Timeout(fp_ShutdownForceStopTimeLeft(), "Timed out destroying the launches of host applications").f_Wrap()
+				> LogError.f_Warning("Failed to destroy the launches of host applications")
+			;
+
+			co_await fg_AllDone(InProcessDestroys).f_Timeout(fp_ShutdownForceStopTimeLeft(), "Timed out destroying in-process applications").f_Wrap()
+				> LogError.f_Warning("Failed to destroy in-process applications")
+			;
+
+			co_await fg_AllDone(BackupDestroys).f_Timeout(fp_ShutdownForceStopTimeLeft(), "Timed out destroying application backup clients").f_Wrap()
+				> LogError.f_Warning("Failed to destroy application backup clients")
+			;
+
+			TCFutureVector<void> Destroys;
+
+			for (auto &pEnvironment : mp_Environments)
+			{
+				pEnvironment->m_AgentLaunchSubscription.f_Clear();
+				pEnvironment->m_AgentTicketSubscription.f_Clear();
+
+				if (pEnvironment->m_AgentLaunch)
+					fDestroyLaunch(fg_Move(pEnvironment->m_AgentLaunch)) > Destroys;
+			}
+
+			co_await fg_AllDone(Destroys).f_Timeout(fp_ShutdownForceStopTimeLeft(), "Timed out destroying environment agent launches").f_Wrap()
+				> LogError.f_Warning("Failed to destroy environment agent launches")
+			;
 		}
 
 		co_await CDistributedAppActor::fp_Destroy();
@@ -421,17 +563,7 @@ namespace NMib::NCloud::NAppManager
 		fp_SendAppChange_AddedOrChanged(*_pApplication);
 
 		if (_pApplication->f_IsChildApp())
-		{
-			// Exclude environment storage and VM images under child applications from the root application's backup.
-			if (auto *pParent = mp_Applications.f_FindEqual(_pApplication->m_Settings.m_ParentApplication); pParent && (*pParent)->m_BackupClient)
-			{
-				fp_RestartApplicationBackup(*pParent)
-					> fg_LogError("Malterlib/Cloud/AppManager", "Failed to restart the backup of application '{}'"_f << _pApplication->m_Settings.m_ParentApplication)
-				;
-			}
-
 			return; // Parent cannot have parents
-		}
 		auto &NewApplication = *_pApplication;
 		for (auto &pApplication : mp_Applications)
 		{
@@ -484,16 +616,7 @@ namespace NMib::NCloud::NAppManager
 
 		if (auto *pPendingSelfUpdateProcess = mp_State.m_StateDatabase.m_Data.f_GetMember("PendingSelfUpdateProcess"))
 		{
-			auto &Pending = *pPendingSelfUpdateProcess;
-
-			PendingSelfUpdate.m_Name = Pending["Name"].f_String();
-			PendingSelfUpdate.m_VersionID = CVersionManager::CVersionIDAndPlatform::fs_FromJson(Pending["VersionID"]);
-			PendingSelfUpdate.m_VersionTime = Pending["VersionTime"].f_Date();
-			PendingSelfUpdate.m_VersionRetrySequence = Pending["VersionRetrySequence"].f_Integer();
-			if (auto *pValue = Pending.f_GetMember("StartUpdateTime"))
-				PendingSelfUpdate.m_StartUpdateTime = pValue->f_Date();
-			if (auto *pValue = Pending.f_GetMember("UniqueUpdateID"))
-				PendingSelfUpdate.m_UniqueUpdateID = pValue->f_String();
+			PendingSelfUpdate = fsp_PendingSelfUpdateFromRecord(*pPendingSelfUpdateProcess);
 
 			// Startup consumes the record. A restart before startup records the result leaves the installed version unfinished, so automatic
 			// updates can install it again.
@@ -779,6 +902,8 @@ namespace NMib::NCloud::NAppManager
 					Application.m_bPreventLaunch_User = pValue->f_Boolean();
 				if (auto pValue = ApplicationJson.f_GetMember("PreventLaunchUpdate", EJsonType_Boolean))
 					Application.m_bPreventLaunch_Update = pValue->f_Boolean();
+				if (auto pValue = ApplicationJson.f_GetMember("SelfUpdatePending", EJsonType_Boolean))
+					Application.m_bJustUpdated = pValue->f_Boolean();
 				if (auto pValue = ApplicationJson.f_GetMember("AppManagerVersion", EJsonType_Integer))
 					Settings.m_AppManagerVersion = pValue->f_Integer();
 				else
@@ -1150,6 +1275,22 @@ namespace NMib::NCloud::NAppManager
 			co_return pException;
 		}
 
+		if (auto pValue = _Params.f_GetMember("ShutdownTimeout"))
+		{
+			fp64 ShutdownTimeout = pValue->f_Float();
+			if (ShutdownTimeout.f_IsInvalid() || ShutdownTimeout < 1.0)
+			{
+				CExceptionPointer pException = DMibErrorInstance("--shutdown-timeout must be at least 1 second");
+				fp_InitialStartupFailed(pException);
+				co_return pException;
+			}
+
+			if (ShutdownTimeout != mp_Settings.m_KillHostsTimeoutOnShutdown)
+				mp_ShutdownTimeoutOverride = ShutdownTimeout;
+
+			mp_Settings.m_KillHostsTimeoutOnShutdown = ShutdownTimeout;
+		}
+
 		mp_KnownPlatforms[DMalterlibCloudPlatform];
 
 		auto InitResult = co_await fp_InitApp().f_Wrap();
@@ -1182,58 +1323,237 @@ namespace NMib::NCloud::NAppManager
 
 	namespace
 	{
-		// The graceful stops of container and VM environments need the agent connections, which the distribution manager ends when the
-		// kill-hosts timeout of the shutdown expires, so environments still running this long before that are force-stopped.
-		constexpr fp64 gc_ShutdownGuestForceStopMarginSeconds = 15.0;
 		constexpr fp64 gc_ShutdownPauseReportingSeconds = 10.0;
 	}
 
-	// Stops the environments, and force-stops the container and VM environments that still run after _ForceStopAfter seconds. The force-stop
-	// detaches their agents, which ends the guest calls the stops wait for.
-	TCFuture<void> CAppManagerActor::fp_StopEnvironmentsAtShutdown(fp64 _ForceStopAfter)
+	// The graceful part of the shutdown ends a sixth of the kill-hosts timeout before it, 75 of 90 seconds, so that the force-stops have time
+	// before the distribution manager ends the host connections, which the graceful stops of environments need. The stopwatch starts right
+	// after the distribution manager started the kill-hosts timeout. Timers need at least a millisecond.
+	fp64 CAppManagerActor::fp_ShutdownGracefulTimeLeft() const
 	{
-		CLogError LogError("Malterlib/Cloud/AppManager");
+		fp64 Budget = mp_Settings.m_KillHostsTimeoutOnShutdown;
+		return fg_Max(Budget - Budget / 6.0 - mp_ShutdownStopwatch.f_GetTime(), fp64(0.001));
+	}
 
-		CActorSubscription ForceStopTimer;
-		TCFuture<void> ForceStop;
+	// Each update script that runs fails, and its process tree is terminated before its launch is destroyed.
+	void CAppManagerActor::fp_EndUpdateScripts()
+	{
+		auto BashScriptAborts = fg_Move(mp_BashScriptAborts);
+		for (auto &fAbort : BashScriptAborts)
+			fAbort();
+	}
+
+	// The force-stops after the graceful part end an eighteenth of the kill-hosts timeout before it, 85 of 90 seconds, which leaves the rest for
+	// the teardown.
+	fp64 CAppManagerActor::fp_ShutdownForceStopTimeLeft() const
+	{
+		fp64 Budget = mp_Settings.m_KillHostsTimeoutOnShutdown;
+		return fg_Max(Budget - Budget / 18.0 - mp_ShutdownStopwatch.f_GetTime(), fp64(0.001));
+	}
+
+	// An in-process application runs on the actors of the AppManager, which exits only after its launcher was destroyed, so at shutdown the stop
+	// and destroy of the application end by the force-stop deadline instead of its own kill-hosts timeout, counted from the destroy. The call
+	// is queued on the launcher before its destroy, which reads the deadline when it begins.
+	void CAppManagerActor::fp_SetInProcessDestroyDeadline(CApplication &_Application)
+	{
+		if (!_Application.m_ProcessLaunch.f_IsOfType<TCActor<CDistributedAppInProcessActor>>())
+			return;
+
+		fp64 Budget = mp_Settings.m_KillHostsTimeoutOnShutdown;
+		_Application.m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>()(&CDistributedAppInProcessActor::f_SetDestroyDeadline, mp_ShutdownStopwatch, Budget - Budget / 18.0)
+			> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to set the destroy deadline of an in-process application")
+		;
+	}
+
+	// Returns a future that fails when shutdown starts, or at once when it has started, for waits that shutdown doesn't wait for. The caller
+	// passes o_iWait to fp_EndShutdownStartWait when the wait ends.
+	TCFuture<void> CAppManagerActor::fp_WaitForShutdownStart(uint64 &o_iWait)
+	{
+		TCPromiseFuturePair<void> Wait;
+		o_iWait = 0;
+		if (mp_State.m_bStoppingApp || mp_bStoppingApp)
 		{
-			// Timers need at least a millisecond
-			auto TimeoutAbortable = co_await fg_TimeoutAbortable(fg_Max(_ForceStopAfter, 0.001));
-			ForceStopTimer = fg_Move(TimeoutAbortable.m_Subscription);
-			ForceStop = fp_ForceStopGuestEnvironmentsAfter(fg_Move(TimeoutAbortable.m_Future));
+			Wait.m_Promise.f_SetException(DMibErrorInstance("The AppManager is shutting down"));
+			return fg_Move(Wait.m_Future);
 		}
 
-		{
-			TCFutureVector<void> EnvironmentStops;
-			for (auto &pEnvironment : mp_Environments)
-				fp_StopEnvironmentInternal(pEnvironment) > EnvironmentStops;
+		o_iWait = ++mp_iAppStartResultWait;
+		mp_AppStartResultWaits[o_iWait] = fg_Move(Wait.m_Promise);
 
-			co_await fg_AllDone(EnvironmentStops).f_Wrap() > LogError.f_Warning("Failed to stop environments");
+		return fg_Move(Wait.m_Future);
+	}
+
+	void CAppManagerActor::fp_EndShutdownStartWait(uint64 _iWait)
+	{
+		if (auto *pPromise = mp_AppStartResultWaits.f_FindEqual(_iWait))
+		{
+			pPromise->f_SetResult();
+			mp_AppStartResultWaits.f_Remove(pPromise);
+		}
+	}
+
+	// Stops the environment gracefully until the graceful part of the shutdown ends, and then force-stops it, also when the graceful stop failed
+	// and left it running. The force-stop detaches the agent, which ends the guest calls that the graceful stop waits for, and the shutdown
+	// doesn't wait for what the graceful stop does after that.
+	TCFuture<void> CAppManagerActor::fp_StopEnvironmentAtShutdown(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		auto StopResult = co_await fp_StopEnvironmentInternal(_pEnvironment).f_Timeout(fp_ShutdownGracefulTimeLeft(), "Timed out stopping the environment gracefully at shutdown").f_Wrap();
+
+		if (!StopResult)
+		{
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Force-stopping environment '{}' at shutdown: {}", _pEnvironment->m_Name, StopResult.f_GetExceptionStr());
+
+			co_await fp_ForceStopGuestEnvironment(_pEnvironment).f_Timeout(fp_ShutdownForceStopTimeLeft(), "Timed out force-stopping the environment at shutdown").f_Wrap()
+				> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to force-stop environment at shutdown")
+			;
 		}
 
-		co_await ForceStopTimer->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy the environment force-stop timer");
-		co_await fg_Move(ForceStop).f_Wrap() > LogError.f_Warning("Failed to force-stop environments");
+		// The destroy of an in-process AppManager can begin a force-stop while the graceful stop runs, and fp_ForceStopGuestEnvironment then
+		// returns at once. The runtime commands end after these stops, which would end the runtime client of that force-stop before it delivered
+		// the stop.
+		if (_pEnvironment->m_bForceStopping)
+		{
+			co_await _pEnvironment->m_OnForceStopFinished.f_Insert().f_Future().f_Timeout(fp_ShutdownForceStopTimeLeft(), "Timed out waiting for the force-stop of the environment").f_Wrap()
+				> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to wait for the force-stop of an environment at shutdown")
+			;
+		}
 
 		co_return {};
 	}
 
-	// Shutdown ends within the kill-hosts timeout of the distributed app, 90 seconds, so that the service manager doesn't kill the AppManager,
-	// and with it the VMs it hosts. It aborts work in progress instead of waiting for it: guest deferrals bound host reboots and environment
-	// restarts, not the shutdown.
+	TCFuture<void> CAppManagerActor::fp_StopEnvironmentsAtShutdown()
+	{
+		TCFutureVector<void> EnvironmentStops;
+		for (auto &pEnvironment : mp_Environments)
+			fp_StopEnvironmentAtShutdown(pEnvironment) > EnvironmentStops;
+
+		co_await fg_AllDoneWrapped(EnvironmentStops);
+
+		co_return {};
+	}
+
+	// Stops the applications until the graceful part of the shutdown ends, and then terminates the process trees of the host applications that
+	// still run, also when their stops failed before that. The applications in environments end with the force-stops of their environments, and
+	// an in-process application with the AppManager. An in-process application is code compiled into the AppManager executable that runs on
+	// its actors, so nothing terminates it apart from the process: shutdown stops waiting for it at the graceful deadline, and the destroy of
+	// its launcher drops a stop that runs past the force-stop deadline, so a stop that hangs doesn't hold the process exit.
+	TCFuture<void> CAppManagerActor::fp_StopApplicationsAtShutdown(TCVector<TCSharedPointer<CApplication>> _Applications)
+	{
+		// The timeout ends only the wait for the stops. The close of encrypted storage that a stop runs isn't ended: ending a zpool export or the
+		// close of an encrypted device midway can leave the pool imported or the device open, and on a standard host the close ends within seconds.
+		TCFutureVector<uint32> ApplicationStops;
+		for (auto &pApplication : _Applications)
+			pApplication->f_Stop(EStopFlag_CloseEncryption) > ApplicationStops;
+
+		auto StopResults = co_await fg_AllDoneWrapped(ApplicationStops).f_Timeout(fp_ShutdownGracefulTimeLeft(), "Timed out stopping the applications gracefully at shutdown").f_Wrap();
+
+		bool bTerminate = !StopResults;
+		if (StopResults)
+		{
+			for (auto &StopResult : *StopResults)
+			{
+				if (StopResult)
+					continue;
+
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to stop application at shutdown: {}", StopResult.f_GetExceptionStr());
+				bTerminate = true;
+			}
+		}
+		else
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Terminating the applications that still run at shutdown: {}", StopResults.f_GetExceptionStr());
+
+		if (!bTerminate)
+			co_return {};
+
+		TCFutureVector<uint32> Terminations;
+		for (auto &pApplication : _Applications)
+		{
+			if (pApplication->m_ProcessLaunch.f_IsOfType<TCActor<CDistributedAppInterfaceLaunchActor>>())
+				fg_TempCopy(pApplication->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInterfaceLaunchActor>>())(&CProcessLaunchActor::f_TerminateProcessTree) > Terminations;
+		}
+
+		co_await fg_AllDone(Terminations).f_Timeout(fp_ShutdownForceStopTimeLeft(), "Timed out terminating the applications at shutdown").f_Wrap()
+			> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to terminate the applications at shutdown")
+		;
+
+		co_return {};
+	}
+
+	// Shutdown doesn't wait for launched applications to register, so it ends these waits when it starts, like the one of the launch of an update
+	// that it waits for, and later ones end at once.
+	TCFuture<void> CAppManagerActor::fp_WaitForApplicationRegistration(CApplication &_Application)
+	{
+		if (mp_bStoppingApp)
+		{
+			TCPromise<void> Promise;
+			return Promise <<= DMibErrorInstance("The AppManager is shutting down");
+		}
+
+		return _Application.m_OnRegisterDistributedApp.f_Insert().f_Future();
+	}
+
+	// Shutdown doesn't wait for launched applications to finish starting either, so it ends these waits when it starts, and later ones end at once.
+	TCFuture<void> CAppManagerActor::fp_WaitForApplicationStartResult(TCSharedPointer<CApplication> const &_pApplication)
+	{
+		TCPromiseFuturePair<void> Wait;
+		if (mp_bStoppingApp)
+		{
+			Wait.m_Promise.f_SetException(DMibErrorInstance("The AppManager is shutting down"));
+			return fg_Move(Wait.m_Future);
+		}
+
+		uint64 iWait = ++mp_iAppStartResultWait;
+		mp_AppStartResultWaits[iWait] = Wait.m_Promise;
+
+		_pApplication->m_AppInterface.f_CallActor(&CDistributedAppInterfaceClient::f_GetAppStartResult)().f_Timeout(60.0 * 60.0, "Timed out waiting for application start result (1 hour)")
+			> [this, iWait](TCAsyncResult<void> &&_Result)
+			{
+				auto *pPromise = mp_AppStartResultWaits.f_FindEqual(iWait);
+				if (!pPromise)
+					return;
+
+				auto Promise = fg_Move(*pPromise);
+				mp_AppStartResultWaits.f_Remove(pPromise);
+				Promise.f_SetResult(fg_Move(_Result));
+			}
+		;
+
+		return fg_Move(Wait.m_Future);
+	}
+
+	// Shutdown ends within the kill-hosts timeout of the distributed app, T = 90 seconds (--shutdown-timeout), so that the service manager
+	// doesn't kill the AppManager, and with it the VMs it hosts. It aborts work in progress instead of waiting for it: guest deferrals bound host
+	// reboots and environment restarts, not the shutdown. Each wait below is either ended as the shutdown starts or bounded by a deadline:
+	//
+	// * At 0 s: the updates are cancelled, and the waits they can hold the shutdown with end: update scripts, package installs and image pulls
+	//   with their processes, the host patching that holds the package manager, version downloads and their start requests, registration and
+	//   startup waits of launched applications, also the startup of an in-process application, and the Colima VM waits.
+	// * Pausing the reporting: at most 10 seconds, and not past the graceful deadline.
+	// * The environments stop in parallel with the rest, gracefully until the graceful deadline at 5T/6 (75 s), and an environment that still
+	//   stops then, or whose stop failed, is force-stopped until the force-stop deadline at 17T/18 (85 s): its container is killed, its VM
+	//   force-stopped and the process tree of a Local agent terminated, each command bounded by that deadline.
+	// * The updates that still run, and their cancellation: until the graceful deadline, when a replacement of files that still runs is
+	//   aborted before its next file.
+	// * The application stops: those of the applications that running updates don't involve from the start, the others once the updates
+	//   ended, all until the graceful deadline, and then the process trees of the host applications that still run or failed to stop are
+	//   terminated until the force-stop deadline.
+	// * The teardown of launchers, subscriptions and interfaces: local work, and remote calls, which end with the host connections at T.
 	TCFuture<void> CAppManagerActor::fp_StopApp()
 	{
 		CLogError LogError("Malterlib/Cloud/AppManager");
 
-		NTime::CStopwatch ShutdownStopwatch(true);
+		mp_ShutdownStopwatch.f_Start();
 
 		mp_bStoppingApp = true;
 
 		// Running updates end before the subscriptions do, so they don't wait for subscribers to handle their notifications. They are cancelled
 		// first, so that an update the release lets go on stops at its next check instead of starting to replace files. An update that already
-		// began replacing them ignores the cancellation: it saves its state and runs its post-update script, and one that launches its new build
-		// holds mp_pCanDestroy, which shutdown waits for below, so it finishes its launch and post-launch stage. A cancelled update that hasn't
-		// begun replacing files fails at its stage, as master's cancellation at shutdown does: automatic updates don't retry that build, and an
-		// application that the update stopped stays blocked from launching until an update or a start command.
+		// began replacing them ignores the cancellation and saves its state, unless it still replaces them at the graceful deadline, while the
+		// update scripts end below. One that launches its new build
+		// holds mp_pCanDestroy, which shutdown waits for below: its waits for the registration and start of the build end below, and its post-launch script
+		// ends with the update scripts. A cancelled update that hasn't begun replacing files fails at its stage, as master's cancellation at
+		// shutdown does: automatic updates don't retry that build, and an application that the update stopped stays blocked from launching until
+		// an update or a start command.
 		for (auto &pUpdateWeak : mp_RunningUpdates)
 		{
 			if (auto pUpdate = pUpdateWeak.f_Lock())
@@ -1242,9 +1562,11 @@ namespace NMib::NCloud::NAppManager
 
 		fp_ReleaseUpdateNotificationWaits();
 
-		// Package installs and image pulls end with their process trees, and later ones are refused.
-		for (auto &LaunchActor : mp_LaunchesEndedAtShutdown)
-			fg_TempCopy(LaunchActor)(&CProcessLaunchActor::f_TerminateProcessTree) > LogError.f_Warning("Failed to end a process launch at shutdown");
+		fp_EndLaunchesAtShutdown();
+
+		// The host patching ends with its package manager runs, which releases the package manager that an update can wait for.
+		if (mp_HostMonitor)
+			mp_HostMonitor(&CHostMonitor::f_EndPatching) > LogError.f_Warning("Failed to end the host patching at shutdown");
 
 		// Starts of the Colima VM stop waiting for it and for the image pulls that use it, which end above.
 		{
@@ -1254,6 +1576,22 @@ namespace NMib::NCloud::NAppManager
 
 			auto ReadyWaits = fg_Move(mp_OnColimaSystemReady);
 			for (auto &Promise : ReadyWaits)
+				Promise.f_SetException(DMibErrorInstance("The AppManager is shutting down"));
+		}
+
+		// Update scripts end with their processes, and later ones are refused.
+		fp_EndUpdateScripts();
+
+		for (auto &pApplication : mp_Applications)
+		{
+			fp_AbortPendingDistributedAppWaits(*pApplication, "The AppManager is shutting down");
+			fp_SetInProcessDestroyDeadline(*pApplication);
+		}
+
+		// The startup waits of launched applications, version download requests and in-process application launches end.
+		{
+			auto StartResultWaits = fg_Move(mp_AppStartResultWaits);
+			for (auto &Promise : StartResultWaits)
 				Promise.f_SetException(DMibErrorInstance("The AppManager is shutting down"));
 		}
 
@@ -1279,36 +1617,80 @@ namespace NMib::NCloud::NAppManager
 		if (mp_RebootScheduleTimerSubscrption)
 			co_await fg_Exchange(mp_RebootScheduleTimerSubscrption, nullptr)->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy reboot timer subscription");
 
-		co_await fp_PauseReporting().f_Timeout(gc_ShutdownPauseReportingSeconds, "Timed out pausing reporting at shutdown").f_Wrap()
+		co_await fp_PauseReporting().f_Timeout(fg_Min(gc_ShutdownPauseReportingSeconds, fp_ShutdownGracefulTimeLeft()), "Timed out pausing reporting at shutdown").f_Wrap()
 			> LogError.f_Warning("Failed to pause reporting at shutdown")
 		;
 
-		// The environments stop while the waits for updates and the application stops below run, which can last until the host connections end.
-		// Their graceful stops need the agent connections, so they have to finish before that.
-		TCFuture<void> EnvironmentStops = fp_StopEnvironmentsAtShutdown(mp_Settings.m_KillHostsTimeoutOnShutdown - gc_ShutdownGuestForceStopMarginSeconds - ShutdownStopwatch.f_GetTime());
+		// The environments stop while the waits for updates and the application stops below run. Their graceful stops need the agent
+		// connections, so they end before the host connections do.
+		TCFuture<void> EnvironmentStops = fp_StopEnvironmentsAtShutdown();
 
-		auto CanDestroyFuture = mp_pCanDestroy->f_Future();
-		mp_pCanDestroy.f_Clear();
-		co_await fg_Move(CanDestroyFuture);
-
-		co_await fp_CancelAllApplicationUpdatesOnStopAppManager();
-
+		// The applications that running updates don't involve stop while the updates end, so a slow update doesn't take their graceful stop
+		// time. An application with a running update, and the parents whose stops close the encryption of its storage, stop once the updates
+		// ended.
+		TCSet<CStr> UpdatingApplications;
+		for (auto &pUpdateWeak : mp_RunningUpdates)
 		{
-			TCFutureVector<uint32> ApplicationStops;
-			for (auto &pApplication : mp_Applications)
-				pApplication->f_Stop(EStopFlag_CloseEncryption) > ApplicationStops;
+			auto pUpdate = pUpdateWeak.f_Lock();
+			if (!pUpdate)
+				continue;
 
-			co_await fg_AllDone(ApplicationStops).f_Wrap() > LogError.f_Warning("Failed to stop applications");
+			for (CStr Name = pUpdate->m_pApplication->m_Name; !Name.f_IsEmpty() && !UpdatingApplications.f_FindEqual(Name);)
+			{
+				UpdatingApplications[Name];
+				auto *pApplication = mp_Applications.f_FindEqual(Name);
+				Name = pApplication ? (*pApplication)->m_Settings.m_ParentApplication : CStr();
+			}
 		}
 
-		co_await fg_Move(EnvironmentStops).f_Wrap() > LogError.f_Warning("Failed to stop environments");
+		TCVector<TCSharedPointer<CApplication>> UpdatingStops;
+		TCVector<TCSharedPointer<CApplication>> OtherStops;
+		for (auto &pApplication : mp_Applications)
+			(UpdatingApplications.f_FindEqual(pApplication->m_Name) ? UpdatingStops : OtherStops).f_Insert(pApplication);
 
+		TCFuture<void> OtherApplicationStops = fp_StopApplicationsAtShutdown(fg_Move(OtherStops));
+
+		// The waits that an update can hold the shutdown with ended above. A replacement of files that still runs at the graceful deadline, as
+		// for a large application, is aborted before its next file, which leaves the files incomplete and the launch blocked, as a host crash
+		// during a replacement does.
+		auto CanDestroyFuture = mp_pCanDestroy->f_Future();
+		mp_pCanDestroy.f_Clear();
+		co_await fg_Move(CanDestroyFuture).f_Timeout(fp_ShutdownGracefulTimeLeft(), "Timed out waiting for the application updates to end").f_Wrap()
+			> LogError.f_Warning("Application updates still run at the shutdown deadline")
+		;
+
+		co_await fp_CancelAllApplicationUpdatesOnStopAppManager().f_Timeout(fp_ShutdownGracefulTimeLeft(), "Timed out cancelling the application updates").f_Wrap()
+			> LogError.f_Warning("Application updates still run at the shutdown deadline")
+		;
+
+		// A replacement or permissions pass on the host stops before its next file operation. One operation that already runs when the abort is
+		// set ends long before the stops below have stopped the application and its environments and reach the close of the encrypted storage of
+		// a parent, and the unmount of that storage fails while a file in it is open.
+		mp_pAbortFileReplacements->f_Store(true);
+
+		co_await fp_StopApplicationsAtShutdown(fg_Move(UpdatingStops));
+		co_await fg_Move(OtherApplicationStops).f_Wrap() > LogError.f_Warning("Failed to stop applications at shutdown");
+
+		co_await fg_Move(EnvironmentStops).f_Wrap() > LogError.f_Warning("Failed to stop environments");
+		fp_EndShortCommands();
+
+		// A stop that began before the shutdown, as one of --application-stop, keeps the in-process launcher it awaits, so clearing the application
+		// doesn't destroy it. The launcher is destroyed here, which ends that stop by the deadline that fp_SetInProcessDestroyDeadline set.
+		TCFutureVector<void> InProcessDestroys;
 		for (auto &pApplication : mp_Applications)
 		{
+			if (pApplication->m_ProcessLaunch.f_IsOfType<TCActor<CDistributedAppInProcessActor>>())
+				fg_TempCopy(pApplication->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>()).f_Destroy() > InProcessDestroys;
+
 			pApplication->f_AbortPendingLaunches();
 			pApplication->f_Clear();
 		}
 
+		co_await fg_AllDone(InProcessDestroys).f_Timeout(fp_ShutdownForceStopTimeLeft(), "Timed out destroying in-process applications").f_Wrap()
+			> LogError.f_Warning("Failed to destroy in-process applications")
+		;
+
+		// A launcher whose process the application stops didn't end waits for its exit.
 		{
 			TCFutureVector<void> Destroys;
 
@@ -1316,7 +1698,7 @@ namespace NMib::NCloud::NAppManager
 				fg_Move(Launch).f_Destroy() > Destroys;
 			mp_LaunchActors.f_Clear();
 
-			co_await fg_AllDone(Destroys).f_Wrap() > LogError.f_Warning("Failed to destroy app launchers");
+			co_await fg_AllDone(Destroys).f_Timeout(fp_ShutdownForceStopTimeLeft(), "Timed out destroying app launchers").f_Wrap() > LogError.f_Warning("Failed to destroy app launchers");
 		}
 
 		{

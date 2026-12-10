@@ -230,6 +230,50 @@ namespace NMib::NCloud
 		;
 	}
 
+#ifndef DPlatformFamily_Windows
+	// Kills the process whose ID a test command wrote to _CommandIDPath, and returns whether it still ran. A command that hasn't written its ID
+	// yet, or that is gone or a zombie, didn't run. The ID file is deleted once the command is gone or killed, so a later call, as the cleanup of
+	// the test, doesn't signal a process that reused the ID. The ID can only be reused between the check and the kill of one call, which take
+	// milliseconds, while a test runs a few seconds.
+	TCFuture<bool> CAppManagerTestHelper::fs_KillCommandIfRunning(CStr _CommandIDPath)
+	{
+		co_return co_await
+			(
+				g_Dispatch / [_CommandIDPath]() -> TCFuture<bool>
+				{
+					co_await ECoroutineFlag_CaptureExceptions;
+
+					if (!CFile::fs_FileExists(_CommandIDPath))
+						co_return false;
+
+					CStr CommandID = CFile::fs_ReadStringFromFile(_CommandIDPath).f_Trim();
+					if (CommandID.f_IsEmpty())
+						co_return false;
+
+					CStr StdOut;
+					CStr StdErr;
+					uint32 ExitCode = 0;
+					if (!CProcessLaunch::fs_LaunchBlock("/bin/ps", fg_CreateVector<CStr>("-o", "stat=", "-p", CommandID), StdOut, StdErr, ExitCode))
+						co_return DMibErrorInstance("Failed to launch ps: {}"_f << StdErr);
+
+					CStr ProcessState = StdOut.f_Trim();
+					if (ProcessState.f_IsEmpty() || ProcessState.f_StartsWith("Z"))
+					{
+						CFile::fs_DeleteFile(_CommandIDPath);
+						co_return false;
+					}
+
+					if (!CProcessLaunch::fs_LaunchBlock("/bin/kill", fg_CreateVector<CStr>("-9", CommandID), StdOut, StdErr, ExitCode))
+						co_return DMibErrorInstance("Failed to launch kill: {}"_f << StdErr);
+
+					CFile::fs_DeleteFile(_CommandIDPath);
+					co_return true;
+				}
+			)
+		;
+	}
+#endif
+
 	CStr const &CAppManagerTestHelper::CAppManagerInfo::f_GetHostID() const
 	{
 		return TCMap<CStr, CAppManagerInfo>::fs_GetKey(*this);

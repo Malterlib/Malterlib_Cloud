@@ -99,6 +99,7 @@ namespace NMib::NCloud
 			, NContainer::TCSet<NStr::CStr> const &_RelativeDirectories
 			, NStr::CStr const &_User
 			, NStr::CStr const &_Group
+			, NAtomic::TCAtomic<bool> const *_pAbort
 		)
 	{
 		using namespace NMib::NStr;
@@ -139,10 +140,19 @@ namespace NMib::NCloud
 		}
 #endif
 
+		auto fCheckAbort = [&]
+			{
+				if (_pAbort && _pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+					DMibError("The update of the application file owners was aborted");
+			}
+		;
+
 		NContainer::TCSet<CStr> Directories;
 		Directories[Prefix];
 		for (auto &RelativeDirectory : _RelativeDirectories)
 		{
+			fCheckAbort();
+
 			CStr Relative = Prefix;
 			if (!RelativeDirectory.f_IsEmpty())
 				Relative = Prefix.f_IsEmpty() ? RelativeDirectory : CStr(Prefix / RelativeDirectory);
@@ -160,7 +170,11 @@ namespace NMib::NCloud
 		}
 
 		for (auto &Path : Directories)
+		{
+			fCheckAbort();
+
 			CFileBeneath::fs_SetOwnerAndGroup(Directory, Path, _User, _Group);
+		}
 	}
 
 #ifndef DPlatformFamily_Windows
@@ -215,18 +229,27 @@ namespace NMib::NCloud
 
 	// Replaces _OldFiles in _Directory with staged entries from _SourceDirectory and returns the entries of _Files actually installed. The lists
 	// are relative to their respective roots. Check linked parents at lookup time below _Directory and, for staging outside the application,
-	// below _SourceDirectory. These checks do not cover links at or above the roots.
+	// below _SourceDirectory. These checks do not cover links at or above the roots. Setting *_pAbort ends the replacement with an error before
+	// the next entry, which leaves the files incomplete, as a crash during the replacement does.
 	auto fg_AppManager_ReplaceApplicationFiles
 		(
 			NStr::CStr const &_Directory
 			, NStr::CStr const &_SourceDirectory
 			, NContainer::TCVector<NStr::CStr> const &_OldFiles
 			, NContainer::TCVector<NStr::CStr> const &_Files
+			, NAtomic::TCAtomic<bool> const *_pAbort
 		)
 		-> NContainer::TCVector<NStr::CStr>
 	{
 		using namespace NMib::NStr;
 		using namespace NMib::NFile;
+
+		auto fCheckAbort = [&]
+			{
+				if (_pAbort && _pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+					DMibError("The replacement of the application files was aborted");
+			}
+		;
 
 		// An update script can replace staged parent directories with links to files owned by another account. Do not move those targets into
 		// the application directory.
@@ -247,6 +270,8 @@ namespace NMib::NCloud
 		NContainer::TCVector<CStr> Files;
 		for (auto &File : _Files)
 		{
+			fCheckAbort();
+
 			if (!fg_AppManager_HasLinkedParent(LinkCheckRoot, SourcePrefix + File))
 			{
 				Files.f_Insert(File);
@@ -287,6 +312,8 @@ namespace NMib::NCloud
 				// hard link also matches and can leave the destination occupied after cleanup.
 				for (auto &OldFile : _OldFiles)
 				{
+					fCheckAbort();
+
 					CStr OldPath = _Directory / OldFile;
 					if (!CFile::fs_FileExists(OldPath, EFileAttrib_File) || CFile::fs_FileExists(OldPath, EFileAttrib_Link) || fg_AppManager_HasLinkedParent(_Directory, OldFile))
 						continue;
@@ -308,6 +335,8 @@ namespace NMib::NCloud
 
 		for (auto &File : Files)
 		{
+			fCheckAbort();
+
 			CStr SourcePath = _SourceDirectory / File;
 			bool bDirectory = !CFile::fs_FileExists(SourcePath, EFileAttrib_File | EFileAttrib_Link) && CFile::fs_FileExists(SourcePath, EFileAttrib_Directory);
 			if (!bDirectory && !CFile::fs_FileExists(SourcePath, EFileAttrib_File | EFileAttrib_Link))
@@ -319,8 +348,16 @@ namespace NMib::NCloud
 			if (!bDirectory && fIsRealDirectory(File))
 			{
 				bool bDeleted = OldFiles.f_FindEqual(File) != nullptr;
-				for (auto &Found : CFile::fs_FindFiles(_Directory / File / "*", EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link, true, false))
-					bDeleted = bDeleted && OldFiles.f_FindEqual(CFile::fs_MakePathRelative(Found, _Directory));
+
+				CFile::CFindFilesOptions FindOptions(_Directory / File / "*", true);
+				FindOptions.m_AttribMask = EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link;
+				FindOptions.m_fCheckAbort = fCheckAbort;
+
+				for (auto &Found : CFile::fs_FindFiles(FindOptions))
+				{
+					fCheckAbort();
+					bDeleted = bDeleted && OldFiles.f_FindEqual(CFile::fs_MakePathRelative(Found.m_Path, _Directory));
+				}
 
 				if (!bDeleted)
 					DMibError(fg_Format("The application directory '{}' is where the update has a file", File));
@@ -340,6 +377,8 @@ namespace NMib::NCloud
 		NContainer::TCSet<CStr> NewDirectories;
 		for (auto &File : Files)
 		{
+			fCheckAbort();
+
 			CStr SourcePath = _SourceDirectory / File;
 			if (!CFile::fs_FileExists(SourcePath, EFileAttrib_File | EFileAttrib_Link) && CFile::fs_FileExists(SourcePath, EFileAttrib_Directory))
 				NewDirectories[File];
@@ -348,6 +387,8 @@ namespace NMib::NCloud
 		// Keep an old directory that the new version also has, so that permissions the application gave it remain.
 		for (auto &File : _OldFiles)
 		{
+			fCheckAbort();
+
 			if (NewDirectories.f_FindEqual(File) && fIsRealDirectory(File))
 				continue;
 
@@ -360,6 +401,8 @@ namespace NMib::NCloud
 		NContainer::TCSet<CStr> KeptDirectories;
 		for (auto &File : Files)
 		{
+			fCheckAbort();
+
 			if (fIsRealDirectory(File))
 				KeptDirectories[File];
 		}
@@ -373,6 +416,8 @@ namespace NMib::NCloud
 		NContainer::TCVector<CStr> Installed;
 		for (auto &File : Files)
 		{
+			fCheckAbort();
+
 			CStr SourcePath = _SourceDirectory / File;
 			if (!CFile::fs_FileExists(SourcePath, EFileAttrib_File | EFileAttrib_Link))
 			{

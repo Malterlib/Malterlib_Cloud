@@ -128,6 +128,22 @@ namespace NMib::NCloud
 		return _RuntimeExecutable == "container" && _ErrorOutput.f_Find("not found") >= 0;
 	}
 
+	NStr::CStr fg_AppManager_EnvironmentContainerName(NStr::CStr const &_TransformedEnvironmentName)
+	{
+		using namespace NMib::NStr;
+
+		return "mib-env-{}"_f << _TransformedEnvironmentName;
+	}
+
+	// A removal force-removes the container with this name, so no name of an environment container can be it: their prefix is mib-env- and this
+	// prefix differs from it before the environment name.
+	NStr::CStr fg_AppManager_DataDeleteContainerName(NStr::CStr const &_TransformedEnvironmentName)
+	{
+		using namespace NMib::NStr;
+
+		return "mib-envdel-{}"_f << _TransformedEnvironmentName;
+	}
+
 	// Docker varies the case of its missing-volume error. Apple's volume inspect reports it as not found.
 	bool fg_AppManager_ContainerVolumeErrorReportsMissing(NStr::CStr const &_RuntimeExecutable, NStr::CStr const &_ErrorOutput)
 	{
@@ -175,7 +191,13 @@ namespace NMib::NCloud::NAppManager
 	{
 		// Container runtimes are shared across AppManager installations, so use the same installation-specific name transform as for user and
 		// group names.
-		return "mib-env-{}"_f << mp_pUniqueUserGroup->f_TransformUserGroup(_pEnvironment->m_Name);
+		return fg_AppManager_EnvironmentContainerName(mp_pUniqueUserGroup->f_TransformUserGroup(_pEnvironment->m_Name));
+	}
+
+	// The container that deletes the data of a removed environment has a name, so a removal can remove one that an ended command left running
+	CStr CAppManagerActor::fp_GetDataDeleteContainerName(TCSharedPointer<CEnvironment> const &_pEnvironment)
+	{
+		return fg_AppManager_DataDeleteContainerName(mp_pUniqueUserGroup->f_TransformUserGroup(_pEnvironment->m_Name));
 	}
 
 	bool CAppManagerActor::fp_UseOwnAppleContainerSystem()
@@ -469,27 +491,45 @@ namespace NMib::NCloud::NAppManager
 				CProcessLaunchActor::CSimpleLaunch SimpleLaunch(LaunchParams, CProcessLaunchActor::ESimpleLaunchFlag_None);
 				SimpleLaunch.m_LogName = "AppleContainer/Launchctl";
 
-				return CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch);
+				return fp_LaunchShortCommand(SimpleLaunch);
 			}
 		;
 
 		// The API service can outlive AppManager, and the system domain allows one service with this label per host. Check the service's health
 		// even if launchctl bootstrap fails because it may already be loaded. A loaded service is this AppManager's: one AppManager per host runs
 		// its own Apple container system.
+		// Shutdown, and a destroy without a shutdown, end the start instead of reloading the service, which the stops of the containers at
+		// shutdown and the force-stops of a destroy use.
+		auto fShutdownStarted = [this]
+			{
+				return mp_State.m_bStoppingApp || mp_bStoppingApp || mp_bLaunchesEndedAtShutdown;
+			}
+		;
+
+		if (fShutdownStarted())
+			co_return DMibErrorInstance("The AppManager is shutting down");
+
 		auto BootstrapResult = co_await fLaunchctl(fg_CreateVector<CStr>("bootstrap", "system", Prepared.m_PlistFile)).f_Wrap();
 
 		CStr LastError;
 		bool bHealthy = false;
 		for (aint Attempt = 0; !bHealthy && Attempt < 6; ++Attempt)
 		{
+			if (Attempt != 0 && Attempt != 3)
+				co_await fg_Timeout(2.0);
+
+			if (fShutdownStarted())
+				co_return DMibErrorInstance("The AppManager is shutting down");
+
 			if (Attempt == 3)
 			{
 				// A loaded service can retain stale configuration.
 				auto BootOutResult = co_await fLaunchctl(fg_CreateVector<CStr>("bootout", "system/com.apple.container.apiserver")).f_Wrap();
+				if (fShutdownStarted())
+					co_return DMibErrorInstance("The AppManager is shutting down");
+
 				BootstrapResult = co_await fLaunchctl(fg_CreateVector<CStr>("bootstrap", "system", Prepared.m_PlistFile)).f_Wrap();
 			}
-			else if (Attempt != 0)
-				co_await fg_Timeout(2.0);
 
 			CProcessLaunchActor::CSimpleLaunch SimpleLaunch
 				(
@@ -499,7 +539,9 @@ namespace NMib::NCloud::NAppManager
 			;
 			SimpleLaunch.m_LogName = "AppleContainer/HealthCheck";
 
-			auto Health = co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(SimpleLaunch)).f_Wrap();
+			// A service that accepts the connection without answering would hold every start that waits for the system, so a check that doesn't
+			// end within mc_ShortCommandTimeout ends with its process tree and the next attempt runs.
+			auto Health = co_await fp_LaunchShortCommand(fg_Move(SimpleLaunch)).f_Wrap();
 
 			if (Health)
 				bHealthy = true;
@@ -1092,7 +1134,9 @@ namespace NMib::NCloud::NAppManager
 			CProcessLaunchActor::CSimpleLaunch SimpleLaunch(fg_Move(HealthParams), CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode);
 			SimpleLaunch.m_LogName = "Colima/HealthCheck";
 
-			auto Health = co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(SimpleLaunch)).f_Wrap();
+			// A daemon that accepts the connection without answering would hold every start that waits for the VM, so a check that doesn't end
+			// within mc_ShortCommandTimeout ends with its process tree and the next attempt runs.
+			auto Health = co_await fp_LaunchShortCommand(fg_Move(SimpleLaunch)).f_Wrap();
 
 			if (Health)
 				bHealthy = true;
@@ -1429,7 +1473,7 @@ namespace NMib::NCloud::NAppManager
 		if (_bEndedAtShutdown)
 			co_return co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(SimpleLaunch));
 
-		co_return co_await CProcessLaunchActor::fs_LaunchSimple(fg_Move(SimpleLaunch));
+		co_return co_await fp_LaunchShortCommand(fg_Move(SimpleLaunch));
 	}
 
 	TCFuture<void> CAppManagerActor::fp_EnsureEnvironmentDataVolume(TCSharedPointer<CEnvironment> _pEnvironment)
@@ -1498,7 +1542,7 @@ namespace NMib::NCloud::NAppManager
 			;
 			SimpleLaunch.m_LogName = "Environment/{}/DataVolumeInspect"_f << _pEnvironment->m_Name;
 
-			auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+			auto Result = co_await fp_LaunchShortCommand(SimpleLaunch).f_Wrap();
 			if (Result && Result->m_ExitCode == 0)
 				co_return {};
 		}
@@ -1573,7 +1617,7 @@ namespace NMib::NCloud::NAppManager
 		;
 		SimpleLaunch.m_LogName = "Environment/{}/DataVolumeCreate"_f << _pEnvironment->m_Name;
 
-		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+		auto Result = co_await fp_LaunchShortCommand(SimpleLaunch).f_Wrap();
 
 		if (!Result)
 			co_return DMibErrorInstance("Failed to create the environment data volume '{}': {}"_f << VolumeName << Result.f_GetExceptionStr());
@@ -1614,7 +1658,7 @@ namespace NMib::NCloud::NAppManager
 		;
 		SimpleLaunch.m_LogName = "Environment/{}/DataVolumeInspect"_f << _pEnvironment->m_Name;
 
-		auto Result = co_await (CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch) % CStr("Failed to inspect the data volume '{}'"_f << VolumeName));
+		auto Result = co_await (fp_LaunchShortCommand(SimpleLaunch) % CStr("Failed to inspect the data volume '{}'"_f << VolumeName));
 		if (Result.m_ExitCode == 0)
 			co_return true;
 
@@ -1625,9 +1669,198 @@ namespace NMib::NCloud::NAppManager
 		co_return DMibErrorInstance("Failed to inspect the data volume '{}': {}"_f << VolumeName << ErrorOutput);
 	}
 
-	// Removes storage held by the runtime or removable only through it. The caller removes the remaining environment storage afterward.
+	// Deletes the data that a container runtime holds, as root, in a cleanup container. Called by fp_RunEnvironmentDataDeletion, which saves the
+	// guard against starts right before, so the launch starts in the same actor turn. Returns true once the command was run.
+	TCFuture<bool> CAppManagerActor::fp_DeleteEnvironmentDataInCleanupContainer(TCSharedPointer<CEnvironment> _pEnvironment, CStr _ContainerName, CStr _DataDirectory)
+	{
+		// The cleanup runs the configured image. When the runtime can't get it, the removal fails and keeps the data for a retry.
+		CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+			(
+				fp_BuildContainerCommandParams
+				(
+					_pEnvironment
+					, fg_CreateVector<CStr>
+					(
+						"run"
+						, "--rm"
+						, "--name"
+						, _ContainerName
+						, "--user"
+						, "0:0"
+						, "--network"
+						, "none"
+						, "--volume"
+						, "{}:/Data"_f << _DataDirectory
+						, "--entrypoint"
+						, "rm"
+						, _pEnvironment->m_Settings.m_ContainerImage
+						, "-rf"
+						, "/Data/Root"
+					)
+				)
+				, CProcessLaunchActor::ESimpleLaunchFlag_None
+			)
+		;
+		SimpleLaunch.m_LogName = "Environment/{}/DataDelete"_f << _pEnvironment->m_Name;
+
+		// Deleting a large data tree can take long, so the deletion isn't bounded like the short runtime commands. Shutdown ends it, and the
+		// cleanup container can then go on deleting, so a failure can leave the data partly deleted.
+		auto Result = co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(SimpleLaunch)).f_Wrap();
+		if (!Result)
+		{
+			co_return DMibErrorInstance
+				(
+					"Failed to delete the data of environment '{}', which can be partly deleted. Remove the environment again with --delete-application-data to finish: {}"_f
+					<< _pEnvironment->m_Name
+					<< Result.f_GetExceptionStr()
+				)
+			;
+		}
+
+		if (Result->m_ExitCode != 0)
+		{
+			co_return DMibErrorInstance
+				(
+					"Deleting the data of environment '{}' failed with status {}, and the data can be partly deleted. Remove the environment again with"
+					" --delete-application-data to finish: {}"_f
+					<< _pEnvironment->m_Name
+					<< Result->m_ExitCode
+					<< CStr(Result->f_GetCombinedOut().f_Trim())
+				)
+			;
+		}
+
+		co_return true;
+	}
+
+	// Removes the named data volume of the environment. Called by fp_RunEnvironmentDataDeletion, which saves the guard against starts right
+	// before, so the launch starts in the same actor turn. Returns true once the command was run, and false when the volume was confirmed
+	// missing, as for an environment that never started, since nothing was deleted then. A volume found missing once shutdown began can have
+	// been deleted by the runtime after shutdown ended the command, so it counts as deleted.
+	TCFuture<bool> CAppManagerActor::fp_DeleteEnvironmentNamedDataVolume(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		CStr VolumeName = fp_GetEnvironmentDataVolumeName(*_pEnvironment);
+
+		CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+			(
+				fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("volume", "rm", VolumeName))
+				, CProcessLaunchActor::ESimpleLaunchFlag_None
+			)
+		;
+		SimpleLaunch.m_LogName = "Environment/{}/DataVolumeRemove"_f << _pEnvironment->m_Name;
+
+		// The runtime deletes the contents of the volume, which can take long for a large data tree, so the removal isn't bounded like the
+		// short runtime commands. Shutdown ends it, and the runtime can then go on deleting, so the environment is kept for a removal that
+		// finishes the job.
+		auto Result = co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(SimpleLaunch)).f_Wrap();
+
+		// Treat only a confirmed missing volume as successful removal after an error.
+		if (!Result)
+		{
+			co_return DMibErrorInstance
+				(
+					"Failed to remove the data volume '{}', which can be partly removed. Remove the environment again with --delete-application-data to finish: {}"_f
+					<< VolumeName
+					<< Result.f_GetExceptionStr()
+				)
+			;
+		}
+
+		if (Result->m_ExitCode != 0)
+		{
+			CStr RuntimeExecutable = fp_GetContainerRuntimeExecutable(_pEnvironment);
+			CStr ErrorOutput = CStr(Result->f_GetCombinedOut().f_Trim());
+			bool bMissing = fg_AppManager_ContainerVolumeErrorReportsMissing(RuntimeExecutable, ErrorOutput);
+
+			// Apple's volume rm reports a missing volume as a generic failure. Use volume inspect to distinguish it.
+			if (!bMissing && RuntimeExecutable == "container")
+			{
+				CProcessLaunchActor::CSimpleLaunch InspectLaunch
+					(
+						fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("volume", "inspect", VolumeName))
+						, CProcessLaunchActor::ESimpleLaunchFlag_None
+					)
+				;
+				InspectLaunch.m_LogName = "Environment/{}/DataVolumeInspect"_f << _pEnvironment->m_Name;
+
+				auto InspectResult = co_await fp_LaunchShortCommand(InspectLaunch).f_Wrap();
+				if (!InspectResult)
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to inspect the data volume '{}': {}", VolumeName, InspectResult.f_GetExceptionStr());
+				else if (InspectResult->m_ExitCode != 0)
+				{
+					CStr InspectOutput = CStr(InspectResult->f_GetCombinedOut().f_Trim());
+					bMissing = fg_AppManager_ContainerVolumeErrorReportsMissing(RuntimeExecutable, InspectOutput);
+					if (bMissing)
+						ErrorOutput = InspectOutput;
+				}
+			}
+
+			// A runtime command that shutdown ends exits with an error status while the runtime can go on deleting the volume
+			if (!bMissing)
+			{
+				co_return DMibErrorInstance
+					(
+						"Failed to remove the data volume '{}', which can be partly removed. Remove the environment again with --delete-application-data to finish: {}"_f
+						<< VolumeName
+						<< ErrorOutput
+					)
+				;
+			}
+
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "The data volume '{}' was already removed: {}", VolumeName, ErrorOutput);
+
+			co_return mp_State.m_bStoppingApp || mp_bStoppingApp || mp_bLaunchesEndedAtShutdown;
+		}
+
+		co_return true;
+	}
+
+	// Deletes the Colima data volume image, which holds all the application data. Called by fp_RunEnvironmentDataDeletion, which saves the guard
+	// against starts right before. Shutdown keeps the deletion from beginning until the blocking job deletes the image, and then this returns false,
+	// as it does when neither image file exists, since nothing was deleted then.
+	TCFuture<bool> CAppManagerActor::fp_DeleteEnvironmentDataVolumeImage(CStr _ImagePath)
+	{
+		auto BlockingActorCheckout = fg_BlockingActor();
+
+		co_return co_await
+			(
+				(
+					g_Dispatch(BlockingActorCheckout) / [ImagePath = _ImagePath, pAbort = mp_pAbortFileReplacements]() -> bool
+					{
+						if (pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+							return false;
+
+						bool bDeleted = false;
+						if (CFile::fs_FileExists(ImagePath))
+						{
+							CFile::fs_DeleteFile(ImagePath);
+							bDeleted = true;
+						}
+						if (CFile::fs_FileExists(ImagePath + ".tmp"))
+						{
+							CFile::fs_DeleteFile(ImagePath + ".tmp");
+							bDeleted = true;
+						}
+
+						return bDeleted;
+					}
+				)
+				% "Failed to remove the data volume image, so the application data is kept"
+			)
+		;
+	}
+
+	// Removes storage held by the runtime or removable only through it. The caller removes the remaining environment storage afterward. Each
+	// deleting step runs through fp_RunEnvironmentDataDeletion, which records the guard against starts when the step begins and leaves it unset
+	// when shutdown keeps the step from beginning or the step finds nothing to delete, and then the data is whole.
 	TCFuture<void> CAppManagerActor::fp_RemoveEnvironmentDataVolume(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
+		auto fDeletionRefused = [this]
+			{
+				return mp_State.m_bStoppingApp || mp_bStoppingApp || mp_bLaunchesEndedAtShutdown;
+			}
+		;
+
 		// A short-lived cleanup container can delete files belonging to guest accounts that the host AppManager may not be able to remove. Links
 		// resolve inside the cleanup container's own namespace, and rm does not follow them. The caller removes the environment's container
 		// first and deletes the emptied data directory afterward.
@@ -1652,49 +1885,41 @@ namespace NMib::NCloud::NAppManager
 			if (!bHasRoot)
 				co_return {};
 
-			// The cleanup runs the configured image. When the runtime can't get it, the removal fails and keeps the data for a retry.
-			CProcessLaunchActor::CSimpleLaunch SimpleLaunch
-				(
-					fp_BuildContainerCommandParams
-					(
-						_pEnvironment
-						, fg_CreateVector<CStr>
+			// Ending the command at shutdown leaves the container that the runtime runs for it deleting the data, so a cleanup container that an
+			// earlier removal left is removed first, and the environment removal removes it before it drops the guard against starts. Removing
+			// that container deletes no data, so shutdown during its removal keeps the deletion from beginning.
+			CStr CleanupContainerName = fp_GetDataDeleteContainerName(_pEnvironment);
+			auto RemoveCleanupResult = co_await fp_RemoveContainerNamed(_pEnvironment, CleanupContainerName).f_Wrap();
+			if (fDeletionRefused())
+			{
+				if (!RemoveCleanupResult)
+				{
+					DMibLogWithCategory
 						(
-							"run"
-							, "--rm"
-							, "--user"
-							, "0:0"
-							, "--network"
-							, "none"
-							, "--volume"
-							, "{}:/Data"_f << DataDirectory
-							, "--entrypoint"
-							, "rm"
-							, _pEnvironment->m_Settings.m_ContainerImage
-							, "-rf"
-							, "/Data/Root"
+							Malterlib/Cloud/AppManager
+							, Info
+							, "Failed to remove the container deleting the data of environment '{}' at shutdown: {}"
+							, _pEnvironment->m_Name
+							, RemoveCleanupResult.f_GetExceptionStr()
 						)
-					)
-					, CProcessLaunchActor::ESimpleLaunchFlag_None
+					;
+				}
+
+				co_return {};
+			}
+
+			if (!RemoveCleanupResult)
+				co_return RemoveCleanupResult.f_GetException();
+
+			co_await fp_RunEnvironmentDataDeletion
+				(
+					_pEnvironment
+					, [this, _pEnvironment, CleanupContainerName, DataDirectory]
+					{
+						return fp_DeleteEnvironmentDataInCleanupContainer(_pEnvironment, CleanupContainerName, DataDirectory);
+					}
 				)
 			;
-			SimpleLaunch.m_LogName = "Environment/{}/DataDelete"_f << _pEnvironment->m_Name;
-
-			auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
-			if (!Result)
-				co_return DMibErrorInstance("Failed to delete the data of environment '{}', so it is kept: {}"_f << _pEnvironment->m_Name << Result.f_GetExceptionStr());
-
-			if (Result->m_ExitCode != 0)
-			{
-				co_return DMibErrorInstance
-					(
-						"Deleting the data of environment '{}' failed with status {}, so it is kept: {}"_f
-						<< _pEnvironment->m_Name
-						<< Result->m_ExitCode
-						<< CStr(Result->f_GetCombinedOut().f_Trim())
-					)
-				;
-			}
 
 			co_return {};
 		}
@@ -1702,138 +1927,96 @@ namespace NMib::NCloud::NAppManager
 		// Colima uses a backing image instead of a named volume.
 		if (!fp_UseOwnColimaSystem(_pEnvironment))
 		{
-			CStr VolumeName = fp_GetEnvironmentDataVolumeName(*_pEnvironment);
-
-			CProcessLaunchActor::CSimpleLaunch SimpleLaunch
+			co_await fp_RunEnvironmentDataDeletion
 				(
-					fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("volume", "rm", VolumeName))
-					, CProcessLaunchActor::ESimpleLaunchFlag_None
+					_pEnvironment
+					, [this, _pEnvironment]
+					{
+						return fp_DeleteEnvironmentNamedDataVolume(_pEnvironment);
+					}
 				)
 			;
-			SimpleLaunch.m_LogName = "Environment/{}/DataVolumeRemove"_f << _pEnvironment->m_Name;
 
-			auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
-
-			// Treat only a confirmed missing volume as successful removal after an error.
-			if (!Result)
-				co_return DMibErrorInstance("Failed to remove the data volume '{}', so the application data is kept: {}"_f << VolumeName << Result.f_GetExceptionStr());
-
-			if (Result->m_ExitCode != 0)
-			{
-				CStr RuntimeExecutable = fp_GetContainerRuntimeExecutable(_pEnvironment);
-				CStr ErrorOutput = CStr(Result->f_GetCombinedOut().f_Trim());
-				bool bMissing = fg_AppManager_ContainerVolumeErrorReportsMissing(RuntimeExecutable, ErrorOutput);
-
-				// Apple's volume rm reports a missing volume as a generic failure. Use volume inspect to distinguish it.
-				if (!bMissing && RuntimeExecutable == "container")
-				{
-					CProcessLaunchActor::CSimpleLaunch InspectLaunch
-						(
-							fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("volume", "inspect", VolumeName))
-							, CProcessLaunchActor::ESimpleLaunchFlag_None
-						)
-					;
-					InspectLaunch.m_LogName = "Environment/{}/DataVolumeInspect"_f << _pEnvironment->m_Name;
-
-					auto InspectResult = co_await CProcessLaunchActor::fs_LaunchSimple(InspectLaunch).f_Wrap();
-					if (!InspectResult)
-						DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to inspect the data volume '{}': {}", VolumeName, InspectResult.f_GetExceptionStr());
-					else if (InspectResult->m_ExitCode != 0)
-					{
-						CStr InspectOutput = CStr(InspectResult->f_GetCombinedOut().f_Trim());
-						bMissing = fg_AppManager_ContainerVolumeErrorReportsMissing(RuntimeExecutable, InspectOutput);
-						if (bMissing)
-							ErrorOutput = InspectOutput;
-					}
-				}
-
-				if (!bMissing)
-					co_return DMibErrorInstance("Failed to remove the data volume '{}', so the application data is kept: {}"_f << VolumeName << ErrorOutput);
-
-				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "The data volume '{}' was already removed: {}", VolumeName, ErrorOutput);
-			}
+			co_return {};
 		}
 
 		// Keep the backing image if a running Colima VM cannot unmount it. An active mount can survive deleting the host path and be reused by
 		// an environment re-added with the same name. A stopped VM has no mount to release.
-		if (fp_UseOwnColimaSystem(_pEnvironment))
-		{
-			CStr ImagePath = fp_GetEnvironmentDataVolumeImagePath(*_pEnvironment);
-			CStr MountPath = fp_GetEnvironmentDataVolumeMountPath(*_pEnvironment);
+		CStr ImagePath = fp_GetEnvironmentDataVolumeImagePath(*_pEnvironment);
+		CStr MountPath = fp_GetEnvironmentDataVolumeMountPath(*_pEnvironment);
 
-			auto UnmountResult = co_await fp_RunColimaVMScript
+		auto UnmountResult = co_await fp_RunColimaVMScript
+			(
+				fg_Format
 				(
-					fg_Format
-					(
-						"Mount={}\n"
-						"if mountpoint -q \"$Mount\" && ! umount \"$Mount\"; then\n"
-						"	echo MalterlibDataVolumeStillMounted\n"
-						"	exit 1\n"
-						"fi\n"
-						"rmdir \"$Mount\" 2>/dev/null || true\n"
-						, NStr::fg_StrEscapeBashSingleQuotes(MountPath)
-					)
-					, fp_GetEnvironmentDataVolumeName(*_pEnvironment)
-					, "Environment/{}/DataVolumeUnmount"_f << _pEnvironment->m_Name
+					"Mount={}\n"
+					"if mountpoint -q \"$Mount\" && ! umount \"$Mount\"; then\n"
+					"	echo MalterlibDataVolumeStillMounted\n"
+					"	exit 1\n"
+					"fi\n"
+					"rmdir \"$Mount\" 2>/dev/null || true\n"
+					, NStr::fg_StrEscapeBashSingleQuotes(MountPath)
 				)
-				.f_Wrap()
-			;
+				, fp_GetEnvironmentDataVolumeName(*_pEnvironment)
+				, "Environment/{}/DataVolumeUnmount"_f << _pEnvironment->m_Name
+			)
+			.f_Wrap()
+		;
 
-			if (UnmountResult && UnmountResult->m_ExitCode != 0 && UnmountResult->f_GetStdOut().f_Find("MalterlibDataVolumeStillMounted") >= 0)
-			{
-				co_return DMibErrorInstance
-					(
-						"The data volume image of environment '{}' is still mounted in the colima virtual machine, so it is kept: {}"_f
-						<< _pEnvironment->m_Name
-						<< CStr(UnmountResult->f_GetCombinedOut().f_Trim())
-					)
-				;
-			}
+		// Shutdown ends the unmount, which then fails, and keeps the deletion from beginning
+		if (fDeletionRefused())
+			co_return {};
 
-			// A failing script may never reach the VM. Keep the image if colima status succeeds because the VM may still hold the mount.
-			// Deletion proceeds on a failed status check, which can leave the VM's state uncertain.
-			if (!UnmountResult || UnmountResult->m_ExitCode != 0)
-			{
-				CStr UnmountError = UnmountResult ? CStr(UnmountResult->f_GetCombinedOut().f_Trim()) : UnmountResult.f_GetExceptionStr();
-
-				auto StatusResult = co_await fp_RunColima(fg_CreateVector<CStr>("status"), "Environment/{}/DataVolumeUnmountStatus"_f << _pEnvironment->m_Name, false).f_Wrap();
-				if (StatusResult && StatusResult->m_ExitCode == 0)
-				{
-					co_return DMibErrorInstance
-						(
-							"Failed to unmount the data volume image of environment '{}' in the running colima virtual machine, so it is kept: {}"_f << _pEnvironment->m_Name << UnmountError
-						)
-					;
-				}
-
-				DMibLogWithCategory
-					(
-						Malterlib/Cloud/AppManager
-						, Info
-						, "Failed to unmount the data volume image of environment '{}', whose colima virtual machine is not running: {}"
-						, _pEnvironment->m_Name
-						, UnmountError
-					)
-				;
-			}
-
-			auto BlockingActorCheckout = fg_BlockingActor();
-
-			co_await
+		if (UnmountResult && UnmountResult->m_ExitCode != 0 && UnmountResult->f_GetStdOut().f_Find("MalterlibDataVolumeStillMounted") >= 0)
+		{
+			co_return DMibErrorInstance
 				(
-					(
-						g_Dispatch(BlockingActorCheckout) / [ImagePath]()
-						{
-							if (CFile::fs_FileExists(ImagePath))
-								CFile::fs_DeleteFile(ImagePath);
-							if (CFile::fs_FileExists(ImagePath + ".tmp"))
-								CFile::fs_DeleteFile(ImagePath + ".tmp");
-						}
-					)
-					% "Failed to remove the data volume image, so the application data is kept"
+					"The data volume image of environment '{}' is still mounted in the colima virtual machine, so it is kept: {}"_f
+					<< _pEnvironment->m_Name
+					<< CStr(UnmountResult->f_GetCombinedOut().f_Trim())
 				)
 			;
 		}
+
+		// A failing script may never reach the VM. Keep the image if colima status succeeds because the VM may still hold the mount.
+		// Deletion proceeds on a failed status check, which can leave the VM's state uncertain.
+		if (!UnmountResult || UnmountResult->m_ExitCode != 0)
+		{
+			CStr UnmountError = UnmountResult ? CStr(UnmountResult->f_GetCombinedOut().f_Trim()) : UnmountResult.f_GetExceptionStr();
+
+			auto StatusResult = co_await fp_RunColima(fg_CreateVector<CStr>("status"), "Environment/{}/DataVolumeUnmountStatus"_f << _pEnvironment->m_Name, false).f_Wrap();
+			if (fDeletionRefused())
+				co_return {};
+
+			if (StatusResult && StatusResult->m_ExitCode == 0)
+			{
+				co_return DMibErrorInstance
+					(
+						"Failed to unmount the data volume image of environment '{}' in the running colima virtual machine, so it is kept: {}"_f << _pEnvironment->m_Name << UnmountError
+					)
+				;
+			}
+
+			DMibLogWithCategory
+				(
+					Malterlib/Cloud/AppManager
+					, Info
+					, "Failed to unmount the data volume image of environment '{}', whose colima virtual machine is not running: {}"
+					, _pEnvironment->m_Name
+					, UnmountError
+				)
+			;
+		}
+
+		co_await fp_RunEnvironmentDataDeletion
+			(
+				_pEnvironment
+				, [this, ImagePath]
+				{
+					return fp_DeleteEnvironmentDataVolumeImage(ImagePath);
+				}
+			)
+		;
 
 		co_return {};
 	}
@@ -1848,17 +2031,22 @@ namespace NMib::NCloud::NAppManager
 
 	TCFuture<void> CAppManagerActor::fp_RemoveEnvironmentContainerByName(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
-		CStr ContainerName = fp_GetContainerName(_pEnvironment);
+		co_return co_await fp_RemoveContainerNamed(_pEnvironment, fp_GetContainerName(_pEnvironment));
+	}
 
+	TCFuture<void> CAppManagerActor::fp_RemoveContainerNamed(TCSharedPointer<CEnvironment> _pEnvironment, CStr _ContainerName)
+	{
 		CProcessLaunchActor::CSimpleLaunch SimpleLaunch
 			(
-				fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("rm", "--force", ContainerName))
+				fp_BuildContainerCommandParams(_pEnvironment, fg_CreateVector<CStr>("rm", "--force", _ContainerName))
 				, CProcessLaunchActor::ESimpleLaunchFlag_None
 			)
 		;
 		SimpleLaunch.m_LogName = "Environment/{}/ContainerRemove"_f << _pEnvironment->m_Name;
 
-		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+		// The runtime deletes the writable layer of the container before the removal returns, which can take long for a large layer, so the
+		// removal isn't bounded like the short runtime commands. Shutdown ends it.
+		auto Result = co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(SimpleLaunch)).f_Wrap();
 		if (Result && Result->m_ExitCode == 0)
 			co_return {};
 
@@ -1866,7 +2054,7 @@ namespace NMib::NCloud::NAppManager
 		if (Result && fg_AppManager_ContainerErrorReportsMissing(fp_GetContainerRuntimeExecutable(_pEnvironment), Result->f_GetErrorOut()))
 			co_return {};
 
-		co_return DMibErrorInstance("Failed to remove container '{}': {}"_f << ContainerName << (Result ? CStr(Result->f_GetErrorOut().f_Trim()) : Result.f_GetExceptionStr()));
+		co_return DMibErrorInstance("Failed to remove container '{}': {}"_f << _ContainerName << (Result ? CStr(Result->f_GetErrorOut().f_Trim()) : Result.f_GetExceptionStr()));
 	}
 
 	TCFuture<void> CAppManagerActor::fp_StopEnvironmentContainer(TCSharedPointer<CEnvironment> _pEnvironment)
@@ -1889,7 +2077,10 @@ namespace NMib::NCloud::NAppManager
 		;
 		SimpleLaunch.m_LogName = "Environment/{}/ContainerStop"_f << _pEnvironment->m_Name;
 
-		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+		// The runtime waits for the stop grace period that the container is configured with, which can be longer than a minute. Shutdown bounds
+		// the graceful stop of the environment itself and force-stops it at its deadline, so there only a runtime that doesn't answer is cut.
+		fp64 StopTimeout = (mp_bStoppingApp || mp_State.m_bStoppingApp) ? mc_ShortCommandTimeout : 60.0 * 60.0;
+		auto Result = co_await fp_LaunchShortCommand(SimpleLaunch, StopTimeout).f_Wrap();
 		if (Result && Result->m_ExitCode == 0)
 			co_return {};
 
@@ -1911,7 +2102,8 @@ namespace NMib::NCloud::NAppManager
 		co_return DMibErrorInstance("Failed to stop container '{}': {}"_f << ContainerName << (Result ? CStr(Result->f_GetErrorOut().f_Trim()) : Result.f_GetExceptionStr()));
 	}
 
-	// Skip the grace period so guest processes cannot extend shutdown by using it.
+	// Skip the grace period so guest processes cannot extend shutdown by using it. The kill runs at shutdown, so the command ends at its force-stop
+	// deadline.
 	TCFuture<void> CAppManagerActor::fp_KillEnvironmentContainer(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
 		if (_pEnvironment->m_ContainerFingerprint.f_IsEmpty())
@@ -1927,7 +2119,7 @@ namespace NMib::NCloud::NAppManager
 		;
 		SimpleLaunch.m_LogName = "Environment/{}/ContainerKill"_f << _pEnvironment->m_Name;
 
-		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch);
+		auto Result = co_await fp_LaunchShortCommand(SimpleLaunch, fg_Min(mc_ShortCommandTimeout, fp_ShutdownForceStopTimeLeft()));
 		if (Result.m_ExitCode != 0)
 			co_return DMibErrorInstance("Failed to kill container '{}': {}"_f << ContainerName << Result.f_GetErrorOut().f_Trim());
 
@@ -1964,7 +2156,7 @@ namespace NMib::NCloud::NAppManager
 		CProcessLaunchActor::CSimpleLaunch SimpleLaunch(LaunchParams, CProcessLaunchActor::ESimpleLaunchFlag_None);
 		SimpleLaunch.m_LogName = "Environment/{}/ContainerSystemStatus"_f << _pEnvironment->m_Name;
 
-		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+		auto Result = co_await fp_LaunchShortCommand(SimpleLaunch).f_Wrap();
 
 		co_return Result && Result->m_ExitCode == c_LaunchctlServiceNotFound;
 	}
@@ -1984,7 +2176,7 @@ namespace NMib::NCloud::NAppManager
 		CProcessLaunchActor::CSimpleLaunch SimpleLaunch(fp_BuildContainerCommandParams(_pEnvironment, fg_Move(Arguments)), CProcessLaunchActor::ESimpleLaunchFlag_None);
 		SimpleLaunch.m_LogName = "Environment/{}/ContainerInspect"_f << _pEnvironment->m_Name;
 
-		auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(SimpleLaunch).f_Wrap();
+		auto Result = co_await fp_LaunchShortCommand(SimpleLaunch).f_Wrap();
 
 		// A failed inspection counts as a missing container. The removal that follows fails as well unless the runtime recovers in between, and
 		// recreating the container discards only its file system outside the storage.

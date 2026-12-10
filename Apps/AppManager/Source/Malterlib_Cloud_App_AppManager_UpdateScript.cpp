@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include <Mib/Encoding/JsonShortcuts>
+#include <Mib/Concurrency/LogError>
 #include <Mib/Cryptography/RandomID>
 #include "Malterlib_Cloud_App_AppManager.h"
 
@@ -41,11 +42,13 @@ namespace NMib::NCloud::NAppManager
 			{
 				m_bReplied = true;
 				fg_Move(m_LaunchActor).f_Destroy().f_DiscardResult();
+				m_AbortRegistration.f_Clear();
 			}
 
 			TCPromise<void> m_Promise;
 			TCActor<CProcessLaunchActor> m_LaunchActor;
 			CActorSubscription m_LaunchSubscription;
+			CActorSubscription m_AbortRegistration;
 			CStr m_ErrorOutput;
 			CStr m_StdOutput;
 			CStr m_AllOutput;
@@ -57,6 +60,11 @@ namespace NMib::NCloud::NAppManager
 
 		if (_Script.m_Script.f_IsEmpty())
 			return pState->m_Promise <<= g_Void;
+
+		// Shutdown refuses scripts from when it begins, before it ends the running ones, so that it doesn't end a migration that started meanwhile.
+		// A destroy without a shutdown ends the running scripts once, as it begins, so the scripts after that are refused too.
+		if (mp_State.m_bStoppingApp || mp_bLaunchesEndedAtShutdown)
+			return pState->m_Promise <<= DMibErrorInstance("The AppManager is shutting down");
 
 		CStr Description = _Script.m_Description;
 
@@ -70,6 +78,27 @@ namespace NMib::NCloud::NAppManager
 					return;
 				pState->m_Promise.f_SetException(DMibErrorInstance(_Error));
 				pState->f_Replied();
+			}
+		;
+
+		// Shutdown aborts the script with its process tree. Stopping only bash leaves a command that it waits for, which keeps the output of the
+		// launch open, and with it the launch actor that the AppManager waits for before it exits.
+		uint64 iAbort = ++mp_iBashScriptAbort;
+		mp_BashScriptAborts[iAbort] = [pState, fReportError]
+			{
+				if (pState->m_LaunchActor)
+				{
+					fg_TempCopy(pState->m_LaunchActor)(&CProcessLaunchActor::f_TerminateProcessTree)
+						> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end the update script at shutdown")
+					;
+				}
+
+				fReportError("The AppManager is shutting down");
+			}
+		;
+		pState->m_AbortRegistration = g_ActorSubscription / [this, iAbort]
+			{
+				mp_BashScriptAborts.f_Remove(iAbort);
 			}
 		;
 
@@ -160,6 +189,8 @@ namespace NMib::NCloud::NAppManager
 
 		LaunchParams.m_bMergeEnvironment = true;
 		LaunchParams.m_bAllowExecutableLocate = true;
+		// The process group also holds the descendants whose parents have exited, which the termination at shutdown ends with the script.
+		LaunchParams.m_bCreateNewProcessGroup = true;
 
 		pState->m_LaunchActor(&CProcessLaunchActor::f_Launch, LaunchParams, fg_ThisActor(this)) > [pState, Description, fReportError](TCAsyncResult<CActorSubscription> &&_Subscription)
 			{
@@ -336,6 +367,11 @@ namespace NMib::NCloud::NAppManager
 			// application keeps its last migrated version, which the next update passes to the script as the previous version.
 			if (pEnvironment->m_bStopping || pEnvironment->m_bStartAbortRequested || pEnvironment->f_GuestWorkClosed())
 				co_return DMibErrorInstance("Cannot run update script: environment '{}' is stopping"_f << pEnvironment->m_Name);
+
+			// Shutdown refuses the scripts that start after it began, as on the host, and so does a destroy without a shutdown. The environment
+			// stops only later in the shutdown, and would interrupt the script.
+			if (mp_State.m_bStoppingApp || mp_bLaunchesEndedAtShutdown)
+				co_return DMibErrorInstance("Cannot run update script: the AppManager is shutting down");
 
 			++pEnvironment->m_nRunningScripts;
 			auto RunningScript = g_OnScopeExit / [pEnvironment]

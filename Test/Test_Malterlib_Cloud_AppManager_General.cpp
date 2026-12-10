@@ -492,6 +492,153 @@ namespace
 
 		co_return fg_Tuple(HeldVersionID, fg_Move(Application));
 	}
+
+#ifndef DPlatformFamily_Windows
+	// Holds an update in its pre-update or post-update script, far longer than the test waits for the shutdown, which ends the script instead
+	// of waiting for it. The script waits for a command it runs, which keeps the output of the script open until the command ends, and which the
+	// shutdown ends with the script.
+	TCFuture<TCTuple<CVersionManager::CVersionID, CEJsonSorted>> fg_ShutdownDuringUpdateScript(CStr _HelperName, bool _bPostUpdate)
+	{
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper(_HelperName, Options, gs_Timeout);
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		co_await AppManagerTestHelper.f_Setup(1);
+
+		auto &State = *AppManagerTestHelper.m_pState;
+		auto &AppManagerInfo = *State.m_AppManagerInfos.f_FindAny();
+
+		CStr TestDirectory = AppManagerTestHelper.f_RootDirectory() / "HeldScript";
+		CStr ScriptPath = TestDirectory / "UpdateScript.sh";
+		CStr ScriptStartedPath = TestDirectory / "UpdateScript.Started";
+		CStr CommandIDPath = TestDirectory / "UpdateScript.CommandID";
+
+		TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+		co_await AppManagerTestHelper.f_SignalFileChanges(pChanges, "UpdateScript.Started");
+
+		co_await
+			(
+				g_Dispatch / [TestDirectory, ScriptPath, ScriptStartedPath, CommandIDPath]() -> TCFuture<void>
+				{
+					co_await ECoroutineFlag_CaptureExceptions;
+
+					CFile::fs_CreateDirectory(TestDirectory);
+
+					CFile::fs_WriteStringToFile
+						(
+							ScriptPath
+							, "#!/bin/bash\n"
+							"sleep 600 &\n"
+							"echo $! > '{}'\n"
+							"touch '{}'\n"
+							"wait\n"_f
+							<< CommandIDPath
+							<< ScriptStartedPath
+							, false
+						)
+					;
+					co_return {};
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out creating the script")
+		;
+
+		{
+			CAppManagerInterface::CApplicationChangeSettings ChangeSettings;
+			CAppManagerInterface::CApplicationSettings Settings;
+			if (_bPostUpdate)
+				Settings.m_UpdateScriptPostUpdate = ScriptPath;
+			else
+				Settings.m_UpdateScriptPreUpdate = ScriptPath;
+
+			co_await AppManagerInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_ChangeSettings)
+				("TestApp", ChangeSettings, Settings)
+				.f_Timeout(gs_Timeout, "Timed out setting the update script")
+			;
+		}
+
+		// A command that still runs would keep the output of the test open, so it is killed also when the test fails before the shutdown or the
+		// shutdown fails. A command that didn't start has no command ID file.
+		auto KillCommand = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					CStr Path = CommandIDPath;
+					co_await CAppManagerTestHelper::fs_KillCommandIfRunning(Path).f_Timeout(gs_Timeout, "Timed out killing the command of the script");
+					co_return {};
+				}
+			)
+		;
+
+		auto &PackageInfo = State.m_PackageInfo;
+		++PackageInfo.m_VersionID.m_VersionID.m_Revision;
+		co_await
+			(
+				g_Dispatch / [=, VersionManagerHelper = State.m_VersionManagerHelper, VersionManager = State.m_VersionManager, TestAppArchive = State.m_TestAppArchive]() -> TCFuture<void>
+				{
+					co_await VersionManagerHelper.f_Upload(VersionManager, "TestApp", PackageInfo.m_VersionID, PackageInfo.m_VersionInfo, TestAppArchive);
+					co_return {};
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out uploading test app")
+		;
+		auto HeldVersionID = PackageInfo.m_VersionID.m_VersionID;
+
+		// The script creates its marker without a notification from the AppManager. The file notifications of the marker in pChanges wake the wait.
+		NTime::CStopwatch Stopwatch(true);
+		bool bScriptStarted = false;
+		while (true)
+		{
+			umint Generation = pChanges->m_Generation;
+			bScriptStarted = co_await
+				(
+					g_Dispatch / [ScriptStartedPath]()
+					{
+						return CFile::fs_FileExists(ScriptStartedPath);
+					}
+				)
+			;
+			if (bScriptStarted || !co_await pChanges->f_WaitForChange(Generation, gs_Timeout - Stopwatch.f_GetTime()))
+				break;
+		}
+		DMibAssertTrue(bScriptStarted);
+
+		Stopwatch.f_Start();
+		co_await AppManagerInfo.m_Launch->f_Destroy().f_Timeout(gs_Timeout, "Timed out stopping the AppManager");
+		AppManagerInfo.m_Launch.f_Clear();
+		DMibExpect(Stopwatch.f_GetTime(), <, 30.0);
+
+		// The shutdown killed the command along with the script, so it is gone or a zombie
+		bool bCommandRunning = co_await CAppManagerTestHelper::fs_KillCommandIfRunning(CommandIDPath).f_Timeout(gs_Timeout, "Timed out checking the command of the script");
+		DMibExpectFalse(bCommandRunning);
+
+		CStr StateFile = AppManagerInfo.m_RootDirectory / "AppManagerState.json";
+		CEJsonSorted Application = co_await
+			(
+				g_Dispatch / [StateFile]() -> TCFuture<CEJsonSorted>
+				{
+					co_await ECoroutineFlag_CaptureExceptions;
+
+					CEJsonSorted StateJson = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(StateFile));
+					co_return fg_Move(StateJson["Applications"]["TestApp"]);
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out reading state")
+		;
+
+		co_return fg_Tuple(HeldVersionID, fg_Move(Application));
+	}
+#endif
 }
 
 // The cases that follow the group change while disconnected need the membership it leaves, so each suite of them runs it first
@@ -3681,6 +3828,45 @@ void CAppManager_General_Tests::f_DoTests()
 
 		co_return {};
 	};
+
+#ifndef DPlatformFamily_Windows
+	DMibTestSuite("Shutdown During Pre-Update Script") -> TCFuture<void>
+	{
+		// The update ends before it replaces the files of the application, which stays blocked from launching, as when its pre-update script fails
+		auto [HeldVersionID, Application] = co_await fg_ShutdownDuringUpdateScript("AppManagerPreUpdateScriptShutdownTests", false);
+
+		auto *pInstalled = Application.f_GetMember("LastInstalledVersion", EJsonType_Object);
+		DMibAssertTrue(pInstalled != nullptr);
+		DMibExpect(CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pInstalled).m_VersionID, !=, HeldVersionID);
+
+		auto *pPreventLaunch = Application.f_GetMember("PreventLaunchUpdate", EJsonType_Boolean);
+		DMibAssertTrue(pPreventLaunch != nullptr);
+		DMibExpectTrue(pPreventLaunch->f_Boolean());
+
+		co_return {};
+	};
+
+	DMibTestSuite("Shutdown During Post-Update Script") -> TCFuture<void>
+	{
+		// The update saved the new files, but not the migration of the post-update script that shutdown ends. The script fails as one that fails
+		// by itself, which leaves launch allowed, and the next update migrates from the last migrated version.
+		auto [HeldVersionID, Application] = co_await fg_ShutdownDuringUpdateScript("AppManagerPostUpdateScriptShutdownTests", true);
+
+		auto *pInstalled = Application.f_GetMember("LastInstalledVersion", EJsonType_Object);
+		DMibAssertTrue(pInstalled != nullptr);
+		DMibExpect(CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pInstalled).m_VersionID, ==, HeldVersionID);
+
+		auto *pMigrated = Application.f_GetMember("LastMigratedVersion", EJsonType_Object);
+		DMibAssertTrue(pMigrated != nullptr);
+		DMibExpect(CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pMigrated).m_VersionID, !=, HeldVersionID);
+
+		auto *pPreventLaunch = Application.f_GetMember("PreventLaunchUpdate", EJsonType_Boolean);
+		DMibAssertTrue(pPreventLaunch != nullptr);
+		DMibExpectFalse(pPreventLaunch->f_Boolean());
+
+		co_return {};
+	};
+#endif
 }
 
 DMibTestRegister(CAppManager_General_Tests, Malterlib::Cloud);
