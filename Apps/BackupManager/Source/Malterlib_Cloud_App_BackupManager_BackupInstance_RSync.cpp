@@ -97,7 +97,10 @@ namespace NMib::NCloud::NBackupManager
 
 						if (!_ServerPacket)
 						{
-							DMibLogWithCategory(Mib/Cloud/BackupManager, Error, "Failed run RSync protocol: {}", _ServerPacket.f_GetExceptionStr());
+							if (_ServerPacket.f_HasExceptionType<CExceptionBackupManagerRSyncCancelled>())
+								DMibLogWithCategory(Mib/Cloud/BackupManager, Info, "RSync protocol cancelled: {}", _ServerPacket.f_GetExceptionStr());
+							else
+								DMibLogWithCategory(Mib/Cloud/BackupManager, Error, "Failed run RSync protocol: {}", _ServerPacket.f_GetExceptionStr());
 
 							f_DiscardRSyncContext(SyncID);
 							return;

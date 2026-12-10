@@ -37,6 +37,7 @@ namespace NMib::NCloud::NPrivate
 				, TCWeakActor<CBackupManagerClient> const &_BackupManagerClient
 				, CBackupManager::CBackupKey const &_BackupKey
 				, bool _bFinishedStarting
+				, TCSharedPointer<NAtomic::TCAtomic<bool>> const &_pClientDestroyed
 			)
 		;
 		~CBackupManagerClient_Instance();
@@ -59,7 +60,10 @@ namespace NMib::NCloud::NPrivate
 			COnScopeExitShared m_OnScopeExit;
 			TCSharedPointer<CCanDestroyTracker> m_pCanDestroyTracker;
 			CDirectoryManifestFile m_ManifestFile;
+			TCOptional<TCPromise<bool>> m_AppendPromise; ///< Ends an append sync, which destroy does without waiting for the replies to the data in flight
 			uint32 m_PendingQueue = 0;
+			uint32 m_nPendingAppends = 0;                ///< The append requests that wait for their replies, which can carry no data
+			bool m_bEndedByDestroy = false;
 		};
 
 		struct CManifestSyncState
@@ -178,6 +182,7 @@ namespace NMib::NCloud::NPrivate
 		TCMap<CStr, CSequencedSync> mp_SequencedSyncs;
 
 		CBackupManager::CBackupKey mp_BackupKey;
+		TCSharedPointer<NAtomic::TCAtomic<bool>> mp_pClientDestroyed; ///< Set when the backup client begins its destroy, before it destroys this instance
 		TCDistributedActorInterface<CBackupManagerBackup> mp_Backup;
 		TCSet<CStr> mp_InitialBackupPendingAdded;
 		TCSet<CStr> mp_InitialBackupPending;

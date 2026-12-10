@@ -29,6 +29,7 @@ namespace NMib::NCloud::NPrivate
 			, TCWeakActor<CBackupManagerClient> const &_BackupManagerClient
 			, CBackupManager::CBackupKey const &_BackupKey
 			, bool _bFinishedStarting
+			, TCSharedPointer<NAtomic::TCAtomic<bool>> const &_pClientDestroyed
 		)
 		: mp_BackupManager(_BackupManager)
 		, mp_Manifest(_Manifest)
@@ -36,6 +37,7 @@ namespace NMib::NCloud::NPrivate
 		, mp_ActorInfo(_ActorInfo)
 		, mp_BackupManagerClient(_BackupManagerClient)
 		, mp_BackupKey(_BackupKey)
+		, mp_pClientDestroyed(_pClientDestroyed)
 		, mp_bFinishedStarting(_bFinishedStarting)
 	{
 		for (auto &ChecksumState : _InitialChecksumState)
@@ -67,6 +69,68 @@ namespace NMib::NCloud::NPrivate
 	TCFuture<void> CBackupManagerClient_Instance::fp_Destroy()
 	{
 		CLogError LogError(mp_Config.m_LogCategory);
+
+		// Destroy doesn't wait for the replies to the appended data in flight, which a slow connection can take long to send. The file stays
+		// unfinished, also when its last reply was on the way, and the backup manager reports it as not up to date to the next backup, which
+		// syncs it with an rsync. An append in flight can still extend the copy of the backup manager after the next backup started; that backup
+		// accepts the longer copy only when the application truncated the file to exactly the length the copy had before the append, which
+		// applications don't do with the files they back up by appending.
+		TCVector<TCSharedPointerSupportWeak<CRunningSyncState>> AppendSyncs;
+		for (auto &PendingFile : mp_PendingFiles)
+		{
+			auto pRunningState = PendingFile.m_pRunningState.f_Lock();
+			if (pRunningState && pRunningState->m_AppendPromise && !pRunningState->m_AppendPromise->f_IsSet())
+				AppendSyncs.f_Insert(fg_Move(pRunningState));
+		}
+
+		for (auto &pRunningState : AppendSyncs)
+		{
+			pRunningState->m_bEndedByDestroy = true;
+			pRunningState->m_pCanDestroyTracker.f_Clear();
+			pRunningState->m_AppendPromise->f_SetException(DMibErrorInstance("Backup client destroyed"));
+		}
+
+		// Rsyncs, like the one that recovers a file whose append a previous destroy ended, end too: the backup manager sends no packets while it
+		// verifies the file it received, so the check for the destroy between packets doesn't run then. Their files are closed, and their
+		// subscriptions are destroyed without waiting for the backup manager, which discards a transfer that hasn't completed. The file stays not
+		// up to date, and the next backup syncs it again. A backup manager before EBackupManagerProtocolVersion_RSyncCompleted commits the file
+		// when the subscription ends, so there the rsync runs on until a packet sees the destroy or the backup manager finishes it.
+		// A client destroyed before the backup manager accepted its backup has no backup interface and no rsyncs.
+		bool bCanEndRSyncs = mp_Backup && mp_Backup->f_InterfaceVersion() >= EBackupManagerProtocolVersion_RSyncCompleted;
+		for (auto &PendingFile : mp_PendingFiles)
+		{
+			auto pRunningState = PendingFile.m_pRunningState.f_Lock();
+			if (!bCanEndRSyncs || !pRunningState || !pRunningState->m_pRSyncServer || pRunningState->m_bEndedByDestroy)
+				continue;
+
+			// The last packet marks the file finished before the backup manager checked its digest, which an ended transfer doesn't reach,
+			// so the cleanup of the rsync, which can run while the destroy waits for other syncs, doesn't report it as finished.
+			pRunningState->m_bEndedByDestroy = true;
+			pRunningState->m_pCanDestroyTracker.f_Clear();
+			pRunningState->m_File.m_File.f_Close(false);
+			PendingFile.m_bFinished = false;
+
+			if (!PendingFile.m_RSyncSubscription)
+				continue;
+
+			// The backup manager reports the transfer that it discards as a failure.
+			fg_Exchange(PendingFile.m_RSyncSubscription, nullptr)->f_Destroy() > [LogCategory = mp_Config.m_LogCategory](TCAsyncResult<void> &&_Result)
+				{
+					if (_Result)
+						return;
+
+					DMibLogCategoryStr(LogCategory);
+					DMibLog(Info, "Ended an rsync of the destroyed backup client: {}", _Result.f_GetExceptionStr());
+				}
+			;
+		}
+
+		// The replies in flight keep the cached append files, which they no longer read since their promises are set, so the files are closed
+		// here: an open file keeps the storage of an application busy, which the stop of the application unmounts.
+		for (auto &pFile : mp_AppendFileCache)
+			pFile->m_File.f_Close(false);
+		mp_AppendFileCache.f_Clear();
+
 		{
 			auto pCanDestroyTracker = fg_Move(mp_pCanDestroyTracker);
 			DMibCheck(pCanDestroyTracker);
@@ -174,7 +238,8 @@ namespace NMib::NCloud::NPrivate
 						else
 							DestroyResult.f_SetResult();
 
-						if (auto *pPendingFile = mp_PendingFiles.f_FindEqual(FileName))
+						// The destroy of the backup client closed the file of an rsync that it ended.
+						if (auto *pPendingFile = mp_PendingFiles.f_FindEqual(FileName); pPendingFile && !pRunningState->m_bEndedByDestroy)
 						{
 							if (!DestroyResult)
 							{
@@ -204,15 +269,38 @@ namespace NMib::NCloud::NPrivate
 
 								CFileIoTempBuffer Buffer;
 
-								for (auto Position = 0; Position < AppendState.m_Position;)
+								// The file can be truncated since the rsync read it, which is a mismatch like a changed digest, so the file is synced
+								// again from a fresh manifest.
+								bool bReadFailed = false;
+								// The digest of a large file takes long, and the destroy of the backup client waits for this actor, so the read stops
+								// when the destroy begins. The file stays dirty and the next backup syncs it again.
+								bool bClientDestroyed = false;
+								try
 								{
-									auto BufferResult = Buffer.f_UseBuffer(AppendState.m_Position - Position);
-									RunningState.m_LimitedFile.f_ConsumeBytes(BufferResult.m_pBuffer, BufferResult.m_nBytes);
-									AppendState.m_DigestState.f_AddData(BufferResult.m_pBuffer, BufferResult.m_nBytes);
-									Position += BufferResult.m_nBytes;
+									for (uint64 Position = 0; Position < AppendState.m_Position;)
+									{
+										if (mp_pClientDestroyed->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+										{
+											bClientDestroyed = true;
+											break;
+										}
+
+										auto BufferResult = Buffer.f_UseBuffer(AppendState.m_Position - Position);
+										RunningState.m_LimitedFile.f_ConsumeBytes(BufferResult.m_pBuffer, BufferResult.m_nBytes);
+										AppendState.m_DigestState.f_AddData(BufferResult.m_pBuffer, BufferResult.m_nBytes);
+										Position += BufferResult.m_nBytes;
+									}
+									RunningState.m_LimitedFile.f_SetPosition(0);
 								}
-								RunningState.m_LimitedFile.f_SetPosition(0);
-								if (RunningState.m_ManifestFile.m_Digest && AppendState.m_DigestState.f_GetDigest() != *RunningState.m_ManifestFile.m_Digest)
+								catch (NException::CException const &_Exception)
+								{
+									DMibLog(Info, "Reschedule (Append read failed): {}: {}", FileName, _Exception);
+									bReadFailed = true;
+								}
+
+								if (bClientDestroyed)
+									AppendState.m_bDirty = true;
+								else if (bReadFailed || (RunningState.m_ManifestFile.m_Digest && AppendState.m_DigestState.f_GetDigest() != *RunningState.m_ManifestFile.m_Digest))
 								{
 									DMibLog(Info, "Reschedule (Append mismatch): {}", FileName);
 									AppendState.m_bDirty = true;
@@ -235,24 +323,24 @@ namespace NMib::NCloud::NPrivate
 				{
 					auto CaptureScope = co_await g_CaptureExceptions;
 
+					// The destroy of the backup client begins on another actor, so it is seen while a packet that hashes a large file runs. A packet
+					// queued before the destroy closed the file fails before it reads the file. A backup manager of
+					// EBackupManagerProtocolVersion_RSyncCompleted deletes the staging file of an rsync whose packet fails.
+					auto fCheckCancelled = [this]
+						{
+							if (f_IsDestroyed() || mp_pClientDestroyed->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+								DMibErrorBackupManagerRSyncCancelled("The backup client stopped");
+						}
+					;
+
+					fCheckCancelled();
+
 					NContainer::CIOByteVector ToSendToClient;
 					auto *pPendingFile = mp_PendingFiles.f_FindEqual(FileName);
 
-					if
-					(
-						pRunningState->m_pRSyncServer->f_ProcessPacket
-						(
-							_Packet
-							, ToSendToClient
-							, [this]
-							{
-								if (f_IsDestroyed())
-									DMibError("Aborted");
-							}
-						)
-					)
+					if (pRunningState->m_pRSyncServer->f_ProcessPacket(_Packet, ToSendToClient, fCheckCancelled))
 					{
-						if (pPendingFile)
+						if (pPendingFile && !pRunningState->m_bEndedByDestroy)
 							pPendingFile->m_bFinished = true;
 					}
 
@@ -371,6 +459,7 @@ namespace NMib::NCloud::NPrivate
 				{
 					auto &RunningState = *pRunningState;
 					RunningState.m_PendingQueue -= ThisTime;
+					--RunningState.m_nPendingAppends;
 
 					auto *pPendingFile = mp_PendingFiles.f_FindEqual(RunningState.m_FileName);
 
@@ -407,9 +496,11 @@ namespace NMib::NCloud::NPrivate
 			;
 			Position += ThisTime;
 			RunningState.m_PendingQueue += ThisTime;
+			++RunningState.m_nPendingAppends;
 		}
 
-		if (RunningState.m_PendingQueue == 0 && Position >= _Length)
+		// An append without data, which updates the metadata of the file, also ends only with its reply.
+		if (RunningState.m_nPendingAppends == 0 && Position >= _Length)
 		{
 			if (!_Promise.f_IsSet())
 				_Promise.f_SetResult(true);
@@ -425,6 +516,7 @@ namespace NMib::NCloud::NPrivate
 		auto pRunningState = _pRunningState;
 
 		TCPromiseFuturePair<bool> Promise;
+		RunningState.m_AppendPromise = Promise.m_Promise;
 		try
 		{
 			auto pFileCache = fp_GetAppendFileCache(RunningState.m_ManifestFile.m_OriginalPath);
@@ -442,6 +534,13 @@ namespace NMib::NCloud::NPrivate
 
 		fg_Move(Promise.m_Future) > [=, this](TCAsyncResult<bool> &&_Result)
 			{
+				if (!_Result && pRunningState->m_bEndedByDestroy)
+				{
+					DMibCloudBackupManagerDebugOut("Append sync ended by destroy: {}\n", FileName);
+					pRunningState->m_OnScopeExit.f_Clear();
+					return;
+				}
+
 				if (!_Result)
 				{
 					fp_ReportBackupError(fg_Format("Failed to append sync for '{}': {}", pRunningState->m_FileName, _Result.f_GetExceptionStr()), false);
@@ -787,6 +886,11 @@ namespace NMib::NCloud::NPrivate
 										DMibLog(Error, "Non-file sent as not up to date: {}", FileName);
 										continue;
 									}
+
+									// The append state starts at the local end of the file, while the copy of the backup manager can lack data
+									// that a previous backup sent or never sent before it ended, so the file is synced with an rsync.
+									if (pManifestFile->m_Flags & EDirectoryManifestSyncFlag_Append)
+										mp_AppendFileState[FileName].m_bDirty = true;
 
 									TCVector<CStr> FilesToSequenceWrite = {FileName};
 									TCVector<CStr> FilesToSequenceRead = {};
