@@ -83,6 +83,7 @@ namespace NMib::NCloud
 			CFileTransferContextDeprecated::CInternal m_Params;
 			CWorkQueueDeprecated m_Queue;
 			uint64 m_OutstandingBytes = 0;
+			umint m_nOutstandingParts = 0; ///< Parts sent and not yet acknowledged, also those of empty files, which add no bytes
 			TCSharedPointer<CFileState> m_pFileState = fg_Construct();
 
 			CSequencer m_ReadSequencer{"File transfer send"};
@@ -268,7 +269,7 @@ namespace NMib::NCloud
 	{
 		if (m_Queue.m_Queue.f_IsEmpty())
 		{
-			if (m_OutstandingBytes != 0)
+			if (m_nOutstandingParts != 0)
 				co_return {};
 
 			f_ReportFinished();
@@ -296,6 +297,7 @@ namespace NMib::NCloud
 				m_Queue.m_Queue.f_Remove(Entry);
 
 			m_OutstandingBytes += nBytes;
+			++m_nOutstandingParts;
 
 			auto Result = co_await
 				(
@@ -346,6 +348,7 @@ namespace NMib::NCloud
 						return;
 					}
 					m_OutstandingBytes -= nBytes;
+					--m_nOutstandingParts;
 					m_pInternal->m_TransferStats.m_nTransferredBytes += nBytes;
 					f_PerformFileSend() > fg_LogError("FileTransferSend", "Error sending files");
 				}
@@ -656,12 +659,13 @@ namespace NMib::NCloud
 
 							auto SendFile = co_await Internal.f_SendFile(File).f_Wrap();
 
+							// The receiver fails with the error, as an end of the files would let it complete with part of them
 							if (!SendFile)
 							{
 								if (!Internal.m_Promise.f_IsSet())
 									Internal.m_Promise.f_SetException(SendFile.f_GetException());
 
-								co_return {};
+								co_return SendFile.f_GetException();
 							}
 
 							co_yield fg_Move(*SendFile);

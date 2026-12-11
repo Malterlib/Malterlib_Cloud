@@ -21,6 +21,114 @@ namespace NMib::NCloud
 	using namespace NStr;
 	using namespace NTime;
 
+	namespace
+	{
+		// The blocking jobs of a receive that write into its destination. They run on other actors, so the destroy of the receive waits for
+		// them: once it is destroyed, its owner can release the destination, like encrypted storage that closes when the download ended.
+		struct CBlockingJobs
+		{
+			umint m_nRunning = 0;
+			TCVector<TCPromise<void>> m_OnDone;
+			NAtomic::TCAtomic<bool> m_bCancelled = false; ///< Set when the receive is aborted or destroyed: queued writes are skipped
+		};
+
+		void fg_CheckCancelled(CBlockingJobs const &_Jobs)
+		{
+			if (_Jobs.m_bCancelled.f_Load())
+				DMibError("The file transfer was aborted");
+		}
+
+		// Deletes _Path with what it holds. The destroy of the receive waits for its blocking jobs, so the deletion of a large destination stops
+		// between entries, also while it lists a directory, once the receive is cancelled, also before it began; only the file operation that
+		// runs then finishes.
+		void fg_DeleteExisting(CStr const &_Path, CBlockingJobs const &_Jobs)
+		{
+			fg_CheckCancelled(_Jobs);
+
+			auto Attributes = CFile::fs_GetAttributes(_Path);
+			if (!(Attributes & EFileAttrib_Directory) || (Attributes & EFileAttrib_Link))
+			{
+				CFile::fs_DeleteFile(_Path);
+				return;
+			}
+
+			CFile::CFindFilesOptions FindOptions(CFile::fs_AppendPath(_Path, "*"), false);
+			FindOptions.m_AttribMask = EFileAttrib_File | EFileAttrib_Directory;
+			FindOptions.m_fCheckAbort = [&_Jobs]
+				{
+					fg_CheckCancelled(_Jobs);
+				}
+			;
+
+			for (auto &File : CFile::fs_FindFiles(FindOptions))
+			{
+				if ((File.m_Attribs & EFileAttrib_File) || (File.m_Attribs & EFileAttrib_Link))
+				{
+					fg_CheckCancelled(_Jobs);
+					CFile::fs_DeleteFile(File.m_Path);
+				}
+				else if (File.m_Attribs & EFileAttrib_Directory)
+					fg_DeleteExisting(File.m_Path, _Jobs);
+			}
+
+			fg_CheckCancelled(_Jobs);
+			CFile::fs_DeleteDirectory(_Path);
+		}
+
+		struct CResumeFileInfo
+		{
+			~CResumeFileInfo();
+
+			uint64 m_StartPosition = 0;
+			NCryptography::CHashDigest_SHA256 m_StartDigest;
+			CFile m_File;
+		};
+
+		CResumeFileInfo::~CResumeFileInfo()
+		{
+			if (!m_File.f_IsValid())
+				return;
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+			auto BlockingActor = BlockingActorCheckout.f_Actor();
+
+			fg_Dispatch
+				(
+					BlockingActor
+					, [File = fg_Move(m_File)]() mutable
+					{
+						File.f_Close();
+					}
+				)
+				.f_OnResultSet(BlockingActorCheckout.f_MoveResultHandler("FileTransferReceive", "Error closing file"))
+			;
+		}
+
+		template <typename tf_CReturn>
+		TCFuture<tf_CReturn> fg_TrackBlockingJob(TCSharedPointer<CBlockingJobs> _pJobs, TCFuture<tf_CReturn> _Job)
+		{
+			auto Result = co_await fg_Move(_Job).f_Wrap();
+
+			if (--_pJobs->m_nRunning == 0)
+			{
+				auto OnDone = fg_Move(_pJobs->m_OnDone);
+				for (auto &Promise : OnDone)
+					Promise.f_SetResult();
+			}
+
+			co_return fg_Move(Result);
+		}
+
+		// Counts the job from its dispatch on. The actor destroys its suspended coroutines only after fp_Destroy, so the tracking coroutine
+		// finishes before the destroy that waits for it.
+		template <typename tf_CReturn>
+		TCFuture<tf_CReturn> fg_BlockingJob(TCSharedPointer<CBlockingJobs> const &_pJobs, TCFuture<tf_CReturn> &&_Job)
+		{
+			++_pJobs->m_nRunning;
+			return fg_TrackBlockingJob(_pJobs, fg_Move(_Job));
+		}
+	}
+
 	struct CFileTransferReceive::CInternal : public CActorInternal
 	{
 		struct CFileCache
@@ -42,6 +150,8 @@ namespace NMib::NCloud
 		bool m_bDoneCalled = false;
 		bool m_bAbortByDestroy = false;
 		bool m_bTransferDone = false;
+		TCSharedPointer<CBlockingJobs> m_pBlockingJobs = fg_Construct();
+		TCSharedPointer<CResumeFileInfo> m_pActiveFile; ///< The file that f_ReceiveFiles opens and writes, closed by the end of the blocking jobs
 	};
 
 	CFileTransferReceive::CInternal::CFileCache::~CFileCache()
@@ -79,7 +189,59 @@ namespace NMib::NCloud
 	{
 		auto &Internal = *mp_pInternal;
 
+		// A write of the deprecated transfer that holds its turn in the sequencer is skipped from here on, also once its blocking job runs
+		Internal.m_pBlockingJobs->m_bCancelled.f_Store(true);
+
 		co_await fg_Move(Internal.m_WriteSequencer).f_Destroy().f_Wrap() > fg_LogError("FileTransferReceive", "Failed to destroy sequencer");
+
+		co_await fp_EndBlockingJobs();
+
+		co_return {};
+	}
+
+	// Skips the writes that haven't started, waits for the blocking jobs that run and closes the active file and the file of the deprecated
+	// transfer, so the owner can release the destination afterwards. Concurrent calls all return once the last job ended, and neither
+	// f_ReceiveFiles nor the writes of the deprecated transfer start a job after this began.
+	TCFuture<void> CFileTransferReceive::fp_EndBlockingJobs()
+	{
+		auto &Internal = *mp_pInternal;
+		auto pBlockingJobs = Internal.m_pBlockingJobs;
+
+		pBlockingJobs->m_bCancelled.f_Store(true);
+
+		while (true)
+		{
+			while (pBlockingJobs->m_nRunning)
+				co_await pBlockingJobs->m_OnDone.f_Insert().f_Future();
+
+			auto pActiveFile = fg_Move(Internal.m_pActiveFile);
+			if (pActiveFile && !pActiveFile->m_File.f_IsValid())
+				pActiveFile.f_Clear();
+
+			CFile CacheFile = fg_Move(Internal.m_pFileCache->m_File);
+			Internal.m_pFileCache->m_FileName.f_Clear();
+
+			if (!pActiveFile && !CacheFile.f_IsValid())
+				break;
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+			co_await fg_BlockingJob<void>
+				(
+					pBlockingJobs
+					, g_Dispatch(BlockingActorCheckout) / [pActiveFile, CacheFile = fg_Move(CacheFile)]() mutable
+					{
+						CFile File = fg_Move(CacheFile);
+						if (File.f_IsValid())
+							File.f_Close();
+
+						if (pActiveFile)
+							pActiveFile->m_File.f_Close();
+					}
+				)
+				.f_Wrap()
+				> fg_LogError("FileTransferReceive", "Failed to close file")
+			;
+		}
 
 		co_return {};
 	}
@@ -100,58 +262,70 @@ namespace NMib::NCloud
 			auto BlockingActorCheckout = fg_BlockingActor();
 			Manifest = co_await
 				(
-					g_Dispatch(BlockingActorCheckout) / [RootDirectory = Internal.m_RootDirectory, _Flags]() -> CFileTransferContextDeprecated::CInternal::CManifest
-					{
-						CFileTransferContextDeprecated::CInternal::CManifest Manifest;
-
-						if (CFile::fs_FileExists(RootDirectory, EFileAttrib_File))
+					fg_BlockingJob<CFileTransferContextDeprecated::CInternal::CManifest>
+					(
+						Internal.m_pBlockingJobs
+						, g_Dispatch(BlockingActorCheckout) / [RootDirectory = Internal.m_RootDirectory, _Flags, pBlockingJobs = Internal.m_pBlockingJobs]
+						() -> CFileTransferContextDeprecated::CInternal::CManifest
 						{
+							CFileTransferContextDeprecated::CInternal::CManifest Manifest;
+
+							if (CFile::fs_FileExists(RootDirectory, EFileAttrib_File))
+							{
+								if (_Flags & EReceiveFlag_DeleteExisting)
+								{
+									fg_DeleteExisting(RootDirectory, *pBlockingJobs);
+									return Manifest;
+								}
+								DMibError("Destination already exists but is a file");
+							}
+
+							if (!CFile::fs_FileExists(RootDirectory, EFileAttrib_Directory))
+								return Manifest;
+
 							if (_Flags & EReceiveFlag_DeleteExisting)
 							{
-								CFile::fs_DeleteDirectoryRecursive(RootDirectory);
+								try
+								{
+									fg_DeleteExisting(RootDirectory, *pBlockingJobs);
+								}
+								catch (CExceptionFile const &)
+								{
+									if (!CFile::fs_FileExists(RootDirectory))
+										return Manifest;
+									throw;
+								}
+
 								return Manifest;
 							}
-							DMibError("Destination already exists but is a file");
-						}
 
-						if (!CFile::fs_FileExists(RootDirectory, EFileAttrib_Directory))
-							return Manifest;
+							if (_Flags & EReceiveFlag_FailOnExisting)
+								DMibError("Directory already exists");
 
-						if (_Flags & EReceiveFlag_DeleteExisting)
-						{
-							try
+							if (_Flags & EReceiveFlag_IgnoreExisting)
+								return Manifest;
+
 							{
-								CFile::fs_DeleteDirectoryRecursive(RootDirectory);
+								// The destroy of the receive waits for this scan, so it stops between files once the receive is cancelled
+								CFile::CFindFilesOptions FindOptions(RootDirectory + "/*", true);
+								FindOptions.m_AttribMask = EFileAttrib_File;
+								FindOptions.m_fCheckAbort = [pBlockingJobs]
+									{
+										fg_CheckCancelled(*pBlockingJobs);
+									}
+								;
+								auto FoundFiles = CFile::fs_FindFiles(FindOptions);
+								for (auto &File : FoundFiles)
+								{
+									fg_CheckCancelled(*pBlockingJobs);
+									CStr RelativePath = File.m_Path.f_Extract(RootDirectory.f_GetLen() + 1);
+									auto &OutFile = Manifest.m_Files[RelativePath];
+									OutFile.m_FileSize = CFile::fs_GetFileSize(File.m_Path);
+								}
 							}
-							catch (CExceptionFile const &)
-							{
-								if (!CFile::fs_FileExists(RootDirectory))
-									return Manifest;
-								throw;
-							}
-
 							return Manifest;
 						}
-
-						if (_Flags & EReceiveFlag_FailOnExisting)
-							DMibError("Directory already exists");
-
-						if (_Flags & EReceiveFlag_IgnoreExisting)
-							return Manifest;
-
-						{
-							CFile::CFindFilesOptions FindOptions(RootDirectory + "/*", true);
-							FindOptions.m_AttribMask = EFileAttrib_File;
-							auto FoundFiles = CFile::fs_FindFiles(FindOptions);
-							for (auto &File : FoundFiles)
-							{
-								CStr RelativePath = File.m_Path.f_Extract(RootDirectory.f_GetLen() + 1);
-								auto &OutFile = Manifest.m_Files[RelativePath];
-								OutFile.m_FileSize = CFile::fs_GetFileSize(File.m_Path);
-							}
-						}
-						return Manifest;
-					}
+					)
 					% "Failed to generate current manifest"
 				)
 			;
@@ -174,7 +348,19 @@ namespace NMib::NCloud
 				if (_StateChange.m_State == CFileTransferContextDeprecated::CInternal::EState_Error)
 					Internal.m_DonePromise->f_SetException(DMibErrorInstance(_StateChange.m_Error));
 				else if (_StateChange.m_State == CFileTransferContextDeprecated::CInternal::EState_Finished)
-					Internal.m_DonePromise->f_SetResult(_StateChange.m_Finished);
+				{
+					// The owner destroys the receive once it finished, which skips the writes that haven't run, so the writes of the parts that
+					// arrived before the end of the transfer, like an empty file whose part the sender doesn't wait for, finish first. The sequencer
+					// runs the turns in the order they were asked for.
+					auto WritesDone = co_await Internal.m_WriteSequencer.f_Sequence().f_Wrap();
+					if (Internal.m_DonePromise->f_IsSet())
+						co_return fg_Move(Result);
+
+					if (!WritesDone)
+						Internal.m_DonePromise->f_SetException(WritesDone.f_GetException());
+					else
+						Internal.m_DonePromise->f_SetResult(_StateChange.m_Finished);
+				}
 
 				co_return fg_Move(Result);
 			}
@@ -185,12 +371,17 @@ namespace NMib::NCloud
 			{
 				auto &Internal = *mp_pInternal;
 				auto SequenceSubscription = co_await Internal.m_WriteSequencer.f_Sequence();
+				if (Internal.m_pBlockingJobs->m_bCancelled.f_Load())
+					co_return DMibErrorInstance("The file transfer was aborted");
+
 				auto BlockingActorCheckout = fg_BlockingActor();
-				auto Result = co_await
+				auto Result = co_await fg_BlockingJob<CFileTransferContextDeprecated::CInternal::CSendPart::CResult>
 					(
-						g_Dispatch(BlockingActorCheckout) /
+						Internal.m_pBlockingJobs
+						, g_Dispatch(BlockingActorCheckout) /
 						[
 							pCache = Internal.m_pFileCache
+							, pBlockingJobs = Internal.m_pBlockingJobs
 							, RootDirectory = Internal.m_RootDirectory
 							, DownloadPart = fg_Move(_Part)
 							, AttributeMask = Internal.m_AttributeMask
@@ -198,6 +389,8 @@ namespace NMib::NCloud
 						]
 						() mutable -> CFileTransferContextDeprecated::CInternal::CSendPart::CResult
 						{
+							fg_CheckCancelled(*pBlockingJobs);
+
 							CStr Error;
 							if (!NFile::CFile::fs_IsSafeRelativePath(DownloadPart.m_FilePath, Error))
 								DMibError(fg_Format("File path cannot {}", Error));
@@ -248,54 +441,6 @@ namespace NMib::NCloud
 		co_return fg_Move(StartDownloadResult);
 	}
 
-	namespace
-	{
-		struct CResumeFileInfoParams
-		{
-			uint64 m_StartPosition = 0;
-			NCryptography::CHashDigest_SHA256 m_StartDigest;
-			CFile m_File;
-		};
-
-		struct CResumeFileInfo : public CResumeFileInfoParams
-		{
-			using CResumeFileInfoParams::CResumeFileInfoParams;
-
-			CResumeFileInfo() = default;
-			CResumeFileInfo(CResumeFileInfo &&_Other) = default;
-			CResumeFileInfo(CResumeFileInfoParams &&_Other);
-
-			~CResumeFileInfo();
-
-			CResumeFileInfo &operator = (CResumeFileInfo &&_Other) = default;
-		};
-
-		CResumeFileInfo::CResumeFileInfo(CResumeFileInfoParams &&_Other)
-			: CResumeFileInfoParams(fg_Move(_Other))
-		{
-		}
-
-		CResumeFileInfo::~CResumeFileInfo()
-		{
-			if (!m_File.f_IsValid())
-				return;
-
-			auto BlockingActorCheckout = fg_BlockingActor();
-			auto BlockingActor = BlockingActorCheckout.f_Actor();
-
-			fg_Dispatch
-				(
-					BlockingActor
-					, [File = fg_Move(m_File)]() mutable
-					{
-						File.f_Close();
-					}
-				)
-				.f_OnResultSet(BlockingActorCheckout.f_MoveResultHandler("FileTransferReceive", "Error closing file"))
-			;
-		}
-	}
-
 	auto CFileTransferReceive::f_ReceiveFiles(NConcurrency::TCAsyncGenerator<CFileTransferSendDownloadFile> _FilesGenerator, uint64 _QueueSize, EReceiveFlag _Flags)
 		-> NConcurrency::TCFuture<CFileTransferResult>
 	{
@@ -310,49 +455,65 @@ namespace NMib::NCloud
 		Internal.m_bCalled = true;
 		Internal.m_bAbortByDestroy = true;
 
+		auto CheckAborted = co_await fg_OnResume
+			(
+				[pBlockingJobs = Internal.m_pBlockingJobs]() -> NException::CExceptionPointer
+				{
+					if (pBlockingJobs->m_bCancelled.f_Load())
+						return DMibErrorInstance("The file transfer was aborted");
+
+					return {};
+				}
+			)
+		;
+
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
 			co_await
 				(
-					g_Dispatch(BlockingActorCheckout) / [RootDirectory = Internal.m_RootDirectory, _Flags]() -> TCFuture<void>
-					{
-						auto CaptureScope = co_await g_CaptureExceptions;
-
-						if (CFile::fs_FileExists(RootDirectory, EFileAttrib_File))
+					fg_BlockingJob<void>
+					(
+						Internal.m_pBlockingJobs
+						, g_Dispatch(BlockingActorCheckout) / [RootDirectory = Internal.m_RootDirectory, _Flags, pBlockingJobs = Internal.m_pBlockingJobs]() -> TCFuture<void>
 						{
+							auto CaptureScope = co_await g_CaptureExceptions;
+
+							if (CFile::fs_FileExists(RootDirectory, EFileAttrib_File))
+							{
+								if (_Flags & EReceiveFlag_DeleteExisting)
+								{
+									fg_DeleteExisting(RootDirectory, *pBlockingJobs);
+									co_return {};
+								}
+								co_return DMibErrorInstance("Destination already exists but is a file");
+							}
+
+							if (!CFile::fs_FileExists(RootDirectory, EFileAttrib_Directory))
+								co_return {};
+
 							if (_Flags & EReceiveFlag_DeleteExisting)
 							{
-								CFile::fs_DeleteDirectoryRecursive(RootDirectory);
+								try
+								{
+									fg_DeleteExisting(RootDirectory, *pBlockingJobs);
+								}
+								catch (CExceptionFile const &)
+								{
+									if (!CFile::fs_FileExists(RootDirectory))
+										co_return {};
+
+									co_return NException::fg_CurrentException();
+								}
+
 								co_return {};
 							}
-							co_return DMibErrorInstance("Destination already exists but is a file");
-						}
 
-						if (!CFile::fs_FileExists(RootDirectory, EFileAttrib_Directory))
-							co_return {};
-
-						if (_Flags & EReceiveFlag_DeleteExisting)
-						{
-							try
-							{
-								CFile::fs_DeleteDirectoryRecursive(RootDirectory);
-							}
-							catch (CExceptionFile const &)
-							{
-								if (!CFile::fs_FileExists(RootDirectory))
-									co_return {};
-
-								co_return NException::fg_CurrentException();
-							}
+							if (_Flags & EReceiveFlag_FailOnExisting)
+								co_return DMibErrorInstance("Directory already exists");
 
 							co_return {};
 						}
-
-						if (_Flags & EReceiveFlag_FailOnExisting)
-							co_return DMibErrorInstance("Directory already exists");
-
-						co_return {};
-					}
+					)
 					% ("Failed to generate current manifest: {}"_f << Internal.m_RootDirectory)
 				)
 			;
@@ -386,96 +547,102 @@ namespace NMib::NCloud
 			Attributes = ((Attributes & Internal.m_AttributeMask) | Internal.m_AttributeAdd);
 
 			TCSharedPointer<CResumeFileInfo> pResumeFileInfo = fg_Construct();
+			Internal.m_pActiveFile = pResumeFileInfo;
 			{
 				auto BlockingActorCheckout = fg_BlockingActor();
-				*pResumeFileInfo = co_await
+				co_await
 					(
-						g_Dispatch(BlockingActorCheckout) /
-						[
-							FilePath
-							, _Flags
-							, ExpectedLen = RemoteFile.m_FileSize
-							, Attributes
-							, SymlinkContents = RemoteFile.m_SymlinkContents
-							, WriteTime = RemoteFile.m_WriteTime
-							, FileAttributes = RemoteFile.m_FileAttributes
-						]
-						() -> TCFuture<CResumeFileInfo>
-						{
-							auto CaptureScope = co_await g_CaptureExceptions;
-
-							CFile::fs_CreateDirectory(CFile::fs_GetPath(FilePath));
-
-							if (FileAttributes & EFileAttrib_Link)
+						fg_BlockingJob<void>
+						(
+							Internal.m_pBlockingJobs
+							, g_Dispatch(BlockingActorCheckout) /
+							[
+								pResumeFileInfo
+								, pBlockingJobs = Internal.m_pBlockingJobs
+								, FilePath
+								, _Flags
+								, ExpectedLen = RemoteFile.m_FileSize
+								, Attributes
+								, SymlinkContents = RemoteFile.m_SymlinkContents
+								, WriteTime = RemoteFile.m_WriteTime
+								, FileAttributes = RemoteFile.m_FileAttributes
+							]
+							() -> TCFuture<void>
 							{
-								if (CFile::fs_FileExists(FilePath, EFileAttrib_Link))
-								{
-									auto CurrentContents = CFile::fs_ResolveSymbolicLink(FilePath);
-									if (CurrentContents == SymlinkContents)
-									{
-										CFile::fs_SetAttributesOnLink(FilePath, Attributes);
-										CFile::fs_SetWriteTimeOnLink(FilePath, WriteTime);
+								auto CaptureScope = co_await g_CaptureExceptions;
 
-										co_return {};
-									}
-
-									CFile::fs_DeleteFile(FilePath);
-								}
-								else if (CFile::fs_FileExists(FilePath, EFileAttrib_File))
-									CFile::fs_DeleteFile(FilePath);
+								// A job queued before the cancellation doesn't change the destination.
+								fg_CheckCancelled(*pBlockingJobs);
 
 								CFile::fs_CreateDirectory(CFile::fs_GetPath(FilePath));
-								CFile::fs_CreateSymbolicLink(SymlinkContents, FilePath, FileAttributes, ESymbolicLinkFlag_Relative);
-								CFile::fs_SetAttributesOnLink(FilePath, Attributes);
-								CFile::fs_SetWriteTimeOnLink(FilePath, WriteTime);
 
-								co_return {};
-							}
-							else if (FileAttributes & EFileAttrib_Directory)
-							{
-								CFile::fs_CreateDirectory(FilePath);
-								CFile::fs_SetAttributes(FilePath, Attributes | EFileAttrib_UserExecute | EFileAttrib_UnixAttributesValid);
-								CFile::fs_SetWriteTime(FilePath, WriteTime);
-
-								co_return {};
-							}
-							else if (FileAttributes & EFileAttrib_File)
-							{
-								if (CFile::fs_FileExists(FilePath, EFileAttrib_Link))
-									CFile::fs_DeleteFile(FilePath);
-								else if (CFile::fs_FileExists(FilePath, EFileAttrib_Directory))
-									CFile::fs_DeleteDirectoryRecursive(FilePath);
-							}
-
-							auto OpenAttributes = Attributes | EFileAttrib_UserWrite | EFileAttrib_UserRead | EFileAttrib_UnixAttributesValid;
-
-							if ((_Flags & EReceiveFlag_IgnoreExisting) || ExpectedLen == TCLimitsInt<uint64>::mc_Max)
-							{
-								CFile File;
-								File.f_Open(FilePath, EFileOpen_Write | EFileOpen_ShareAll | EFileOpen_NoLocalCache, OpenAttributes);
-								co_return CResumeFileInfoParams{.m_File = fg_Move(File)};
-							}
-
-							CFile File;
-							File.f_Open(FilePath, EFileOpen_Read | EFileOpen_Write | EFileOpen_DontTruncate | EFileOpen_ShareAll | EFileOpen_NoLocalCache, OpenAttributes);
-
-							uint64 CurrentLength = File.f_GetLength();
-							uint64 ResumeLength;
-							if (CurrentLength == ExpectedLen)
-								ResumeLength = ExpectedLen;
-							else
-								ResumeLength = (fg_Min(CurrentLength, ExpectedLen) / gc_IdealIoSize) * gc_IdealIoSize;
-
-							auto HashDigest = CFile::fs_GetFileChecksum_SHA256(File, ResumeLength);
-
-							co_return CResumeFileInfoParams
+								if (FileAttributes & EFileAttrib_Link)
 								{
-									.m_StartPosition = ResumeLength
-									, .m_StartDigest = HashDigest
-									, .m_File = fg_Move(File)
+									if (CFile::fs_FileExists(FilePath, EFileAttrib_Link))
+									{
+										auto CurrentContents = CFile::fs_ResolveSymbolicLink(FilePath);
+										if (CurrentContents == SymlinkContents)
+										{
+											CFile::fs_SetAttributesOnLink(FilePath, Attributes);
+											CFile::fs_SetWriteTimeOnLink(FilePath, WriteTime);
+
+											co_return {};
+										}
+
+										CFile::fs_DeleteFile(FilePath);
+									}
+									else if (CFile::fs_FileExists(FilePath, EFileAttrib_File))
+										CFile::fs_DeleteFile(FilePath);
+
+									CFile::fs_CreateDirectory(CFile::fs_GetPath(FilePath));
+									CFile::fs_CreateSymbolicLink(SymlinkContents, FilePath, FileAttributes, ESymbolicLinkFlag_Relative);
+									CFile::fs_SetAttributesOnLink(FilePath, Attributes);
+									CFile::fs_SetWriteTimeOnLink(FilePath, WriteTime);
+
+									co_return {};
 								}
-							;
-						}
+								else if (FileAttributes & EFileAttrib_Directory)
+								{
+									CFile::fs_CreateDirectory(FilePath);
+									CFile::fs_SetAttributes(FilePath, Attributes | EFileAttrib_UserExecute | EFileAttrib_UnixAttributesValid);
+									CFile::fs_SetWriteTime(FilePath, WriteTime);
+
+									co_return {};
+								}
+								else if (FileAttributes & EFileAttrib_File)
+								{
+									if (CFile::fs_FileExists(FilePath, EFileAttrib_Link))
+										CFile::fs_DeleteFile(FilePath);
+									else if (CFile::fs_FileExists(FilePath, EFileAttrib_Directory))
+										fg_DeleteExisting(FilePath, *pBlockingJobs);
+
+									fg_CheckCancelled(*pBlockingJobs);
+								}
+
+								auto OpenAttributes = Attributes | EFileAttrib_UserWrite | EFileAttrib_UserRead | EFileAttrib_UnixAttributesValid;
+
+								if ((_Flags & EReceiveFlag_IgnoreExisting) || ExpectedLen == TCLimitsInt<uint64>::mc_Max)
+								{
+									pResumeFileInfo->m_File.f_Open(FilePath, EFileOpen_Write | EFileOpen_ShareAll | EFileOpen_NoLocalCache, OpenAttributes);
+									co_return {};
+								}
+
+								auto &File = pResumeFileInfo->m_File;
+								File.f_Open(FilePath, EFileOpen_Read | EFileOpen_Write | EFileOpen_DontTruncate | EFileOpen_ShareAll | EFileOpen_NoLocalCache, OpenAttributes);
+
+								uint64 CurrentLength = File.f_GetLength();
+								uint64 ResumeLength;
+								if (CurrentLength == ExpectedLen)
+									ResumeLength = ExpectedLen;
+								else
+									ResumeLength = (fg_Min(CurrentLength, ExpectedLen) / gc_IdealIoSize) * gc_IdealIoSize;
+
+								pResumeFileInfo->m_StartDigest = CFile::fs_GetFileChecksum_SHA256(File, ResumeLength);
+								pResumeFileInfo->m_StartPosition = ResumeLength;
+
+								co_return {};
+							}
+						)
 						% "Failed to generate resume file info"
 					)
 				;
@@ -502,14 +669,20 @@ namespace NMib::NCloud
 				{
 					auto &&Data = *iData;
 					auto DataLen = Data.f_GetLen();
-					(
-						g_Dispatch(*BlockingActors) / [pResumeFileInfo, FilePosition, Data = fg_Move(Data)]() mutable
-						{
-							auto &File = pResumeFileInfo->m_File;
-							File.f_WriteNoLocalCache(FilePosition, Data.f_GetArray(), Data.f_GetLen());
-						}
-					)
-					> Writes;
+					fg_BlockingJob<void>
+						(
+							Internal.m_pBlockingJobs
+							, g_Dispatch(*BlockingActors) / [pResumeFileInfo, pBlockingJobs = Internal.m_pBlockingJobs, FilePosition, Data = fg_Move(Data)]() mutable
+							{
+								if (pBlockingJobs->m_bCancelled.f_Load())
+									return;
+
+								auto &File = pResumeFileInfo->m_File;
+								File.f_WriteNoLocalCache(FilePosition, Data.f_GetArray(), Data.f_GetLen());
+							}
+						)
+						> Writes
+					;
 
 					FilePosition += DataLen;
 					Result.m_nBytes += DataLen;
@@ -523,10 +696,15 @@ namespace NMib::NCloud
 
 			{
 				auto BlockingActorCheckout = fg_BlockingActor();
-				co_await
+				co_await fg_BlockingJob<void>
 					(
-						g_Dispatch(BlockingActorCheckout) / [pResumeFileInfo, Attributes, WriteTime = RemoteFile.m_WriteTime, FilePosition]() mutable
+						Internal.m_pBlockingJobs
+						, g_Dispatch(BlockingActorCheckout) / [pResumeFileInfo, pBlockingJobs = Internal.m_pBlockingJobs, Attributes, WriteTime = RemoteFile.m_WriteTime, FilePosition]
+						() mutable
 						{
+							// The end of the blocking jobs closes the file of a cancelled receive
+							fg_CheckCancelled(*pBlockingJobs);
+
 							auto &File = pResumeFileInfo->m_File;
 							File.f_SetLength(FilePosition);
 							File.f_SetAttributes(Attributes);
@@ -571,6 +749,9 @@ namespace NMib::NCloud
 				{
 					if (!Internal.m_bTransferDone)
 					{
+						// The writes end before the destroy starts, since a destroy that the owner calls while this one runs returns at once.
+						co_await fp_EndBlockingJobs();
+
 						auto Error = co_await fg_ThisActor(this).f_Destroy().f_Wrap();
 						if (!Error.f_HasExceptionType<CExceptionActorAlreadyDestroyed>())
 							Error > fg_LogError("FileTransferReceive", "Failed to destroy file transfer when aborting");
