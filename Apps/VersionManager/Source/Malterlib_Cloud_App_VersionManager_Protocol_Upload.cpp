@@ -7,6 +7,7 @@
 #include <Mib/Concurrency/DistributedActorTrustManager>
 #include <Mib/Concurrency/DistributedActorTrustManagerDatabases/JsonDirectory>
 #include <Mib/Concurrency/ActorSubscription>
+#include <Mib/Concurrency/AsyncDestroy>
 #include <Mib/Concurrency/LogError>
 
 #include "Malterlib_Cloud_App_VersionManager.h"
@@ -162,6 +163,29 @@ namespace NMib::NCloud::NVersionManager
 		if (pThis->mp_bRefreshInProgress)
 			RefreshSubscription = co_await pThis->mp_RefreshSequencer.f_Sequence();
 
+		CStr ApplicationDirectory = fg_Format("{}/Applications", pThis->mp_AppState.m_RootDirectory);
+		CStr VersionPath = fg_Format("{}/{}/{}", ApplicationDirectory, pParams->m_Application, pParams->m_VersionIDAndPlatform.f_EncodeFileName());
+
+		// The upload sequencer admits several uploads at once, and two uploads of one version would receive into or replace the same directory,
+		// which could leave the files of one with the info of the other. Paths that differ only in case are one directory on a case-insensitive
+		// volume. A sync that downloads the version while a forced upload replaces it isn't covered: forced uploads are manual corrections.
+		CStr UploadingKey = VersionPath.f_LowerCase();
+		if (pThis->mp_VersionPathsUploading.f_FindEqual(UploadingKey))
+			co_return Auditor.f_Exception("The version is already being uploaded");
+
+		// The abort of the upload takes the reservation from the finish, so it holds the version until the receive it destroys has stopped writing
+		pThis->mp_VersionPathsUploading[UploadingKey];
+		TCSharedPointer<CActorSubscription> pUploadingVersionSubscription = fg_Construct
+			(
+				g_ActorSubscription / [pThis, UploadingKey]() -> TCFuture<void>
+				{
+					pThis->mp_VersionPathsUploading.f_Remove(UploadingKey);
+
+					co_return {};
+				}
+			)
+		;
+
 		++pThis->mp_nInProgressUploads;
 		auto InProgressSubscription = g_ActorSubscription / [pThis]() -> TCFuture<void>
 			{
@@ -201,13 +225,18 @@ namespace NMib::NCloud::NVersionManager
 			}
 		;
 
-		CStr ApplicationDirectory = fg_Format("{}/Applications", pThis->mp_AppState.m_RootDirectory);
-		CStr VersionPath = fg_Format("{}/{}/{}", ApplicationDirectory, pParams->m_Application, pParams->m_VersionIDAndPlatform.f_EncodeFileName());
+		// A forced overwrite is received into a directory of its own and replaces the version only once the transfer completed, so an upload that
+		// fails or is aborted leaves the files of the version that downloads still get as they were.
+		bool bForceOverwrite = pParams->m_Flags & CVersionManager::CStartUploadVersion::EFlag_ForceOverwrite;
+		CStr StagingPath;
+		if (bForceOverwrite)
+			StagingPath = pThis->mp_AppState.m_RootDirectory / "UploadTemp" / UploadID;
 
-		pUpload->m_FileTransferReceive = fg_ConstructActor<CFileTransferReceive>(VersionPath, gc_FilePermissions, gc_FilePermissions);
+		CStr ReceivePath = bForceOverwrite ? StagingPath / "Version" : VersionPath;
+		pUpload->m_FileTransferReceive = fg_ConstructActor<CFileTransferReceive>(ReceivePath, gc_FilePermissions, gc_FilePermissions);
 
 		auto ReceiveFlags = CFileTransferReceive::EReceiveFlag_FailOnExisting;
-		if (pParams->m_Flags & CVersionManager::CStartUploadVersion::EFlag_ForceOverwrite)
+		if (bForceOverwrite)
 			ReceiveFlags = CFileTransferReceive::EReceiveFlag_DeleteExisting;
 
 		auto VersionID = pParams->m_VersionIDAndPlatform;
@@ -223,14 +252,53 @@ namespace NMib::NCloud::NVersionManager
 				, VersionID
 				, VersionInfo
 				, VersionPath
+				, StagingPath
+				, ReceivePath
 				, Desc
 				, Auditor
 				, pParams
 				, InProgressSubscription = fg_Move(InProgressSubscription)
+				, pUploadingVersionSubscription
 				, UploadSequenceSubscription = fg_Move(UploadSequenceSubscription)
 			]
 			(TCFuture<CFileTransferResult> _ReceiveFilesFuture) mutable -> TCFuture<void>
 			{
+				// The finish ends the reservation of the version, unless the abort of the upload took it
+				auto ReleaseUploadingVersion = g_OnScopeExit / [&]
+					{
+						pUploadingVersionSubscription->f_Clear();
+					}
+				;
+
+				// The abort of the upload removes the staging directory once the receive it destroys has ended, as its writes can still run. A
+				// VersionManager that stops leaves it in UploadTemp, as a crash does.
+				bool bRemoveStaging = true;
+				auto RemoveStaging = co_await fg_AsyncDestroy
+					(
+						[StagingPath, &bRemoveStaging]() -> TCFuture<void>
+						{
+							auto LocalStagingPath = StagingPath;
+							if (LocalStagingPath.f_IsEmpty() || !bRemoveStaging)
+								co_return {};
+
+							auto BlockingActorCheckout = fg_BlockingActor();
+							co_await
+								(
+									g_Dispatch(BlockingActorCheckout) / [LocalStagingPath]
+									{
+										if (CFile::fs_FileExists(LocalStagingPath))
+											CFile::fs_DeleteDirectoryRecursive(LocalStagingPath);
+									}
+								)
+								.f_Wrap()
+								> fg_LogError("VersionManager/Upload", "Failed to remove the staging directory of a forced upload")
+							;
+
+							co_return {};
+						}
+					)
+				;
+
 				auto ReceiveResult = co_await fg_Move(_ReceiveFilesFuture).f_Wrap();
 
 				if (!ReceiveResult)
@@ -246,7 +314,10 @@ namespace NMib::NCloud::NVersionManager
 
 				auto *pUpload = pThis->mp_VersionUploads.f_FindEqual(UploadID);
 				if (!pUpload)
+				{
+					bRemoveStaging = false;
 					co_return DMibErrorInstance("Upload aborted");
+				}
 
 				auto FileTransferReceive = fg_Move(pUpload->m_FileTransferReceive);
 
@@ -264,6 +335,57 @@ namespace NMib::NCloud::NVersionManager
 						co_return Auditor.f_Exception("Failed to receive files. See Version Manager log.");
 				}
 
+				if (!StagingPath.f_IsEmpty())
+				{
+					// The replaced files move into the staging directory, which the cleanup removes. A download that starts before the info below is
+					// saved can get the new files with the time and tags of the replaced build: forced uploads are manual corrections of a version, and
+					// no other upload of the version runs until this one has saved the info. A VersionManager that stops between the two renames
+					// leaves the replaced files in UploadTemp, where an administrator moves them back, as for other leftovers of a crash there.
+					// Downloads of the version that run during the replacement aren't drained, as an operator replaces a version on purpose: such a
+					// download can get the start of one build's file with the other's size, and on Windows a file that it holds open fails the
+					// rename below, which the operator sees and retries.
+					// A sender reports a file that it can't send as an error of the transfer, so the receive completes only with every file it listed.
+					// A CloudClient older than that can end a transfer without the file, as it could when a forced upload wrote into the version
+					// directly; telling it apart needs a new protocol version.
+					auto BlockingActorCheckout = fg_BlockingActor();
+					auto PublishResult = co_await
+						(
+							g_Dispatch(BlockingActorCheckout) / [VersionPath, StagingPath, ReceivePath]
+							{
+								CFile::fs_CreateDirectory(ReceivePath);
+								if (!CFile::fs_FileExists(VersionPath))
+								{
+									CFile::fs_CreateDirectoryForFile(VersionPath);
+									CFile::fs_RenameFile(ReceivePath, VersionPath);
+									return;
+								}
+
+								CStr ReplacedPath = StagingPath / "Replaced";
+								CFile::fs_RenameFile(VersionPath, ReplacedPath);
+								try
+								{
+									CFile::fs_RenameFile(ReceivePath, VersionPath);
+								}
+								catch (NFile::CExceptionFile const &)
+								{
+									// The cleanup deletes the staging directory, so the replaced files go back before the error is reported. A rename back
+									// within the volume that the first rename just used fails only on an abnormal host, so the cleanup doesn't keep the files for it.
+									CFile::fs_RenameFile(ReplacedPath, VersionPath);
+									throw;
+								}
+							}
+						)
+						.f_Wrap()
+					;
+
+					if (!PublishResult)
+					{
+						Auditor.f_Error(fg_Format("'{}' Failed to replace version with the uploaded files: {}", Desc, PublishResult.f_GetExceptionStr()));
+						co_return Auditor.f_Exception("Failed to replace version. See Version Manager log.");
+					}
+				}
+
+				// Writing the info file fails only on an abnormal host, like a full disk, so a forced upload doesn't keep the replaced files for it
 				auto InfoWriteResult = co_await pThis->fp_SaveVersionInfo(VersionPath, VersionInfo).f_Wrap();
 				if (!InfoWriteResult)
 				{
@@ -349,10 +471,20 @@ namespace NMib::NCloud::NVersionManager
 			CVersionManager::CStartUploadTransferDeprecated StartTransfer;
 			StartTransfer.m_TransferContextDeprecated = fg_Move(*FileTransferContext);
 
+			// A shutdown during the start of a legacy forced upload ends this coroutine before fFinishUpload, which leaves what the sender wrote in
+			// UploadTemp, as a crash does
 			auto Result = co_await (*pParams->m_StartTransferDeprecated)(fg_Move(StartTransfer)).f_Wrap();
 			if (!Result)
 			{
 				CStr Error = Auditor.f_Error({"Failed to start transfer. See Version Manager log.", fg_Format("'{}': {}", Desc, Result.f_GetExceptionStr())});
+
+				// The sender can send parts of files before its start returns, so the upload ends as a failed transfer does, which removes the staging
+				// directory once the receive has ended
+				pThis->self.f_Invoke(fg_Move(fFinishUpload), TCFuture<CFileTransferResult>(Result.f_GetException()))
+					> fg_LogWarning("VersionManager/Upload", "Failed to end an upload whose transfer failed to start")
+				;
+				Cleanup->f_Clear();
+
 				co_return DMibErrorInstance(Error);
 			}
 
@@ -368,11 +500,15 @@ namespace NMib::NCloud::NVersionManager
 		StartUploadResult.m_DeniedTags = DeniedTags;
 		StartUploadResult.m_fFinish = g_ActorFunctor
 			(
-				g_ActorSubscription / [pThis, UploadID, Desc, Auditor]() -> TCFuture<void>
+				g_ActorSubscription / [pThis, UploadID, Desc, Auditor, StagingPath, pUploadingVersionSubscription]() -> TCFuture<void>
 				{
+					auto LocalStagingPath = StagingPath;
+
 					auto *pUpload = pThis->mp_VersionUploads.f_FindEqual(UploadID);
 					if (!pUpload)
 						co_return {};
+
+					auto UploadingVersionSubscription = fg_Move(*pUploadingVersionSubscription);
 
 					TCFutureVector<void> DestroyResults;
 
@@ -386,6 +522,22 @@ namespace NMib::NCloud::NVersionManager
 						Auditor.f_Error(fg_Format("'{}' Aborted upload of version", Desc));
 
 					co_await fg_AllDone(DestroyResults).f_Wrap() > fg_LogWarning("VersionUpload", "Failed to destroy finish start upload subscription");
+
+					if (!LocalStagingPath.f_IsEmpty())
+					{
+						auto BlockingActorCheckout = fg_BlockingActor();
+						co_await
+							(
+								g_Dispatch(BlockingActorCheckout) / [LocalStagingPath]
+								{
+									if (CFile::fs_FileExists(LocalStagingPath))
+										CFile::fs_DeleteDirectoryRecursive(LocalStagingPath);
+								}
+							)
+							.f_Wrap()
+							> fg_LogError("VersionManager/Upload", "Failed to remove the staging directory of an aborted forced upload")
+						;
+					}
 
 					co_return {};
 				}

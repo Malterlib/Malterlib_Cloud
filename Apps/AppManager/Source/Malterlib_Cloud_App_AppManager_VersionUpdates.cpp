@@ -472,8 +472,10 @@ namespace NMib::NCloud::NAppManager
 		auto const DownloadID = fg_RandomID(mp_Downloads);
 		auto &DownloadState = mp_Downloads[DownloadID];
 
-		// The download ends once the receive actor is destroyed, which waits for the write that the transfer runs, so no write of the transfer
-		// reaches the destination after the download returned: the caller can release the storage it downloads into.
+		// The download ends once the receive actor is destroyed, which waits for the write that the transfer runs and closes the files it wrote,
+		// also with the deprecated transfer of a version manager before 0x109, so no write of the transfer reaches the destination and no file
+		// stays open after the download returned: the caller can release the storage it downloads into. A destroy that returns at
+		// once because the abort of the version manager destroys the receive also finds the writes ended, since that abort ends them first.
 		auto EndDownload = co_await fg_AsyncDestroyLogError
 			(
 				[this, DownloadID]() -> TCFuture<void>

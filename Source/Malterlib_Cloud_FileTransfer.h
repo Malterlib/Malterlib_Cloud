@@ -138,6 +138,7 @@ namespace NMib::NCloud
 		struct CInternal;
 
 		NConcurrency::TCFuture<void> fp_Destroy() override;
+		NConcurrency::TCFuture<void> fp_EndBlockingJobs();
 
 		NStorage::TCUniquePointer<CInternal> mp_pInternal;
 	};
