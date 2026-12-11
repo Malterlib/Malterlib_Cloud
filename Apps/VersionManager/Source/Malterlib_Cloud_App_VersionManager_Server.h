@@ -220,6 +220,7 @@ namespace NMib::NCloud::NVersionManager
 
 		TCMap<CStr, CVersionDownload> mp_VersionDownloads;
 		TCMap<CStr, CVersionUpload> mp_VersionUploads;
+		TCSet<CStr> mp_VersionPathsUploading;
 
 		TCMap<CStr, CApplication> mp_Applications;
 
