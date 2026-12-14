@@ -71,9 +71,27 @@ namespace NMib::NCloud
 		return State.m_RootDirectory;
 	}
 
+	// Test cleanup can move the helper while a coroutine is suspended. Keep the shared state alive so the resume check can
+	// detect that cleanup has started even after the move.
+	CFutureCoroutineContextOnResumeScopeAwaiter CAppManagerTestHelper::fp_CheckDestroyedOnResume() const
+	{
+		return fg_OnResume
+			(
+				[pState = m_pState]() -> NException::CExceptionPointer
+				{
+					if (pState->m_bDestroyed)
+						return DMibErrorInstance("AppManager test helper cleanup has started");
+
+					return {};
+				}
+			)
+		;
+	}
+
 	TCFuture<NStr::CStr> CAppManagerTestHelper::f_LaunchTool(NStr::CStr _Executable, NContainer::TCVector<NStr::CStr> _Params, NStr::CStr _WorkingDir)
 	{
 		auto &State = *m_pState;
+		auto CheckDestroy = co_await fp_CheckDestroyedOnResume();
 
 		if (State.m_Options & EOption_EnableOtherOutput)
 		{
@@ -96,6 +114,7 @@ namespace NMib::NCloud
 	TCFuture<CProcessLaunchActor::CSimpleLaunchResult> CAppManagerTestHelper::f_LaunchSimple(NStr::CStr _Executable, NContainer::TCVector<NStr::CStr> _Params, NStr::CStr _WorkingDir)
 	{
 		auto &State = *m_pState;
+		auto CheckDestroy = co_await fp_CheckDestroyedOnResume();
 
 		if (State.m_Options & EOption_EnableOtherOutput)
 		{
@@ -116,6 +135,8 @@ namespace NMib::NCloud
 	TCFuture<void> CAppManagerTestHelper::f_Destroy()
 	{
 		auto &State = *m_pState;
+		State.m_bDestroyed = true;
+
 		TCFutureVector<void> Destroys;
 		for (auto &Info : State.m_AppManagerInfos)
 		{
@@ -258,6 +279,7 @@ namespace NMib::NCloud
 	TCFuture<void> CAppManagerTestHelper::f_SetupTrust()
 	{
 		auto &State = *m_pState;
+		auto CheckDestroy = co_await fp_CheckDestroyedOnResume();
 
 		TCFutureVector<void> InitialTrustResults;
 		for (auto &AppManager : State.m_AppManagerInfos)
@@ -371,6 +393,7 @@ namespace NMib::NCloud
 	TCFuture<void> CAppManagerTestHelper::f_InstallTestApp(CStr _Name, CStr _Tag, CStr _Group, CStr _VersionManagerApplication)
 	{
 		auto &State = *m_pState;
+		auto CheckDestroy = co_await fp_CheckDestroyedOnResume();
 
 		TCFutureVector<void> AddAppResults;
 		for (auto &AppManager : State.m_AppManagerInfos)
@@ -438,6 +461,7 @@ namespace NMib::NCloud
 	TCFuture<void> CAppManagerTestHelper::f_CheckCloudManager(umint _Sequence)
 	{
 		auto &State = *m_pState;
+		auto CheckDestroy = co_await fp_CheckDestroyedOnResume();
 
 		DMibTestPath("CloudManager{}"_f << _Sequence);
 
@@ -496,6 +520,7 @@ namespace NMib::NCloud
 	TCFuture<void> CAppManagerTestHelper::f_StopCloudManager()
 	{
 		auto &State = *m_pState;
+		auto CheckDestroy = co_await fp_CheckDestroyedOnResume();
 
 		if (State.m_CloudManagerLaunch)
 			co_await State.m_CloudManagerLaunch->f_Destroy();
@@ -507,6 +532,7 @@ namespace NMib::NCloud
 	TCFuture<void> CAppManagerTestHelper::f_StartCloudManager()
 	{
 		auto &State = *m_pState;
+		auto CheckDestroy = co_await fp_CheckDestroyedOnResume();
 
 		State.m_CloudManagerLaunch = co_await State.m_LaunchHelper
 			(
@@ -525,6 +551,7 @@ namespace NMib::NCloud
 	TCFuture<void> CAppManagerTestHelper::f_Setup(umint _nAppManagers)
 	{
 		auto &State = *m_pState;
+		auto CheckDestroy = co_await fp_CheckDestroyedOnResume();
 
 		State.m_nAppManagers = _nAppManagers;
 		CProcessLaunch::fs_KillProcessesInDirectory("*", {}, State.m_RootDirectory, 10.0);
@@ -848,7 +875,7 @@ namespace NMib::NCloud
 		}
 
 		DMibTestMark;
-		co_await f_SetupTrust().f_Timeout(State.m_Timeout, "Timed out waiting for setup trust");
+		co_await f_SetupTrust();
 		DMibTestMark;
 		if (_nAppManagers)
 		{
@@ -860,9 +887,9 @@ namespace NMib::NCloud
 		}
 
 		DMibTestMark;
-		co_await f_InstallTestApp().f_Timeout(State.m_Timeout, "Timed out waiting for install test app");
+		co_await f_InstallTestApp();
 		DMibTestMark;
-		co_await f_CheckCloudManager(0).f_Timeout(State.m_Timeout, "Timed out waiting for check cloud manager");
+		co_await f_CheckCloudManager(0);
 		DMibTestMark;
 
 		co_return {};

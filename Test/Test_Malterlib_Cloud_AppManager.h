@@ -116,6 +116,7 @@ namespace NMib::NCloud
 			umint m_nAppManagers = 0;
 			fp64 m_Timeout = 60.0;
 			EOption m_Options = EOption_None;
+			bool m_bDestroyed = false; // Set when f_Destroy starts
 		};
 
 		CAppManagerTestHelper(CStr const &_RootDirectory, EOption _Options, fp64 _Timeout);
@@ -142,6 +143,9 @@ namespace NMib::NCloud
 		static auto constexpr mc_WaitForSubscriptions = EDistributedActorTrustManagerOrderingFlag_WaitForSubscriptions;
 
 		TCSharedPointer<CState> m_pState;
+
+	private:
+		CFutureCoroutineContextOnResumeScopeAwaiter fp_CheckDestroyedOnResume() const;
 	};
 }
 
