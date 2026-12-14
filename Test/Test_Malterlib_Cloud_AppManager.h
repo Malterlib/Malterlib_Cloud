@@ -49,9 +49,9 @@ namespace NMib::NCloud
 			, EOption_EnableVersionManager            = DMibBit(1)
 			, EOption_LaunchTestAppInApp              = DMibBit(2)
 			, EOption_DisablePatchMonitoring          = DMibBit(3)
-			, EOption_DisableDiskMonitoring           = DMibBit(3)
-			, EOption_DisableApplicationStatusSensors = DMibBit(4)
-			, EOption_DisableEncryptionStatusSensors  = DMibBit(5)
+			, EOption_DisableDiskMonitoring           = DMibBit(4)
+			, EOption_DisableApplicationStatusSensors = DMibBit(5)
+			, EOption_DisableEncryptionStatusSensors  = DMibBit(6)
 		};
 
 		struct CAppManagerInfo
