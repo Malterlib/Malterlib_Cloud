@@ -1080,7 +1080,10 @@ namespace NMib::NCloud::NAppManager
 		pApplication->m_LastMigratedVersion = pApplication->m_LastInstalledVersion;
 		pApplication->m_LastMigratedVersionInfo = pApplication->m_LastInstalledVersionInfo;
 
-		fp_OnApplicationAdded(pApplication);
+		if (auto *pAddedApplication = mp_Applications.f_FindEqual(pApplication->m_Name); pAddedApplication && *pAddedApplication == pApplication)
+			fp_OnApplicationAdded(*pAddedApplication);
+		else
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Application '{}' was removed while it was being added", pApplication->m_Name);
 
 		// Subscriptions can omit this agent distribution's platform, and a resubscription or a version manager that connects while the package
 		// is read or downloaded can send its versions before the application is published. List its platform explicitly after publication so

@@ -906,7 +906,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_PauseReporting();
 		TCFuture<void> fp_ReadState();
 		void fp_InitApplications();
-		void fp_OnApplicationAdded(TCSharedPointer<CApplication> const &_pApplication);
+		void fp_OnApplicationAdded(DMibKeepsArgument TCSharedPointer<CApplication> const &_pApplication);
 
 		TCFuture<CActorSubscription> fp_SetInProgressWithWait(TCSharedPointer<CApplication> _pApplication, CStr _Description);
 		void fp_ReportInProgress(TCSharedPointer<CCommandLineControl> const &_pCommandLine, CStr const &_ApplicationName);
