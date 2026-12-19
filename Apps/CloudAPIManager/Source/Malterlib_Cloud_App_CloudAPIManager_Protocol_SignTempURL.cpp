@@ -72,10 +72,10 @@ namespace NMib::NCloud::NCloudAPIManager
 					CStr HMAC_Body = fg_Format("{}\n{}\n{}", _Params.m_Method, Expires, URL.f_GetFullPath());
 
 					CByteVector Data;
-					Data.f_Insert((uint8 *)HMAC_Body.f_GetStr(), HMAC_Body.f_GetLen());
+					Data.f_Insert((uint8 const *)HMAC_Body.f_GetStr(), HMAC_Body.f_GetLen());
 
 					CSecureByteVector Key;
-					Key.f_Insert((uint8 *)_Params.m_TempURLKey.f_GetStr(), _Params.m_TempURLKey.f_GetLen());
+					Key.f_Insert((uint8 const *)_Params.m_TempURLKey.f_GetStr(), _Params.m_TempURLKey.f_GetLen());
 
 					auto Digest = fg_MessageAuthenication_HMAC_SHA1(Data, Key);
 
