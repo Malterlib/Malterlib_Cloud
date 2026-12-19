@@ -695,7 +695,7 @@ namespace NMib::NCloud::NAppManager
 		{
 			struct CCompareActor
 			{
-				auto &operator () (CRemoteAppManager const &_Node) const;
+				auto &operator () (DMibReturnsPart() CRemoteAppManager const &_Node) const;
 			};
 
 			CStr const &f_GetHostID() const;

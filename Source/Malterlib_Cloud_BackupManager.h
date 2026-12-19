@@ -154,7 +154,7 @@ namespace NMib::NCloud
 
 		static bool fs_ApplyManifestChange(NFile::CDirectoryManifest &o_Manifest, NStr::CStr const &_FileName, CManifestChange const &_Change);
 		static bool fs_PretendApplyManifestChange(NFile::CDirectoryManifest const &_Manifest, NStr::CStr const &_FileName, CManifestChange const &_Change);
-		static NFile::CDirectoryManifestFile const &fs_ManifestFileFromChange(CManifestChange const &_Change);
+		static NFile::CDirectoryManifestFile const &fs_ManifestFileFromChange(DMibReturnsPart() CManifestChange const &_Change);
 		static bool fs_ManifestChangeValid(NStr::CStr const &_FileName, CManifestChange const &_Change, NStr::CStr &o_Error);
 		static bool fs_ManifestFileValid(NStr::CStr const &_FileName, NFile::CDirectoryManifestFile const &_File, NStr::CStr &o_Error);
 
