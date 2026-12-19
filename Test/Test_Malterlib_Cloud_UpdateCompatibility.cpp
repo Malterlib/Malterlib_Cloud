@@ -175,17 +175,17 @@ void CUpdateCompatibility_Tests::f_DoTests()
 				CPackageOptions AppManagerOptions(_AppManager);
 				CStr PackageExtension = AppManagerOptions.f_HasFeatureFlag("NoZstdPackages") ? ".tar.gz" : ".tar.zst";
 
-				auto fInitPackage = [&](CStr &o_PackagePath) -> TCUnsafeFuture<void>
+				auto fInitPackage = [&, UniqueName = _UniqueName](CStr &o_PackagePath) -> TCUnsafeFuture<void>
 					{
 						if (!o_PackagePath)
 							co_return {};
 
-						CStr BasePath = "{}/TestApps/Latest/{}"_f << ProgramDirectory << _UniqueName;
+						CStr BasePath = "{}/TestApps/Latest/{}"_f << ProgramDirectory << UniqueName;
 						CFile::fs_CreateDirectory(BasePath);
 
 						CStr AppName = CFile::fs_GetFileNoExt(CFile::fs_GetFileNoExt(o_PackagePath));
 
-						CStr SourceTempPath = "{}/TestApps/LatestSource/{}/{}"_f << ProgramDirectory << _UniqueName << AppName;
+						CStr SourceTempPath = "{}/TestApps/LatestSource/{}/{}"_f << ProgramDirectory << UniqueName << AppName;
 
 						CFile::fs_DiffCopyFileOrDirectory("{}/TestApps/{}"_f << ProgramDirectory << AppName, SourceTempPath, nullptr);
 
@@ -688,7 +688,7 @@ void CUpdateCompatibility_Tests::fp_RunUpgradeTests(CStr const &_AppManagerPacka
 		}
 	;
 
-	auto fSetupAppManager = [&](CStr const &_Directory) -> TCUnsafeFuture<void>
+	auto fSetupAppManager = [&, AppManagerPackage = _AppManagerPackage](CStr const &_Directory) -> TCUnsafeFuture<void>
 		{
 			DMibLogWithCategory(Test, Info, "Setup AppManager ({})", CFile::fs_GetFile(_Directory));
 
@@ -700,7 +700,7 @@ void CUpdateCompatibility_Tests::fp_RunUpgradeTests(CStr const &_AppManagerPacka
 					g_Dispatch(BlockingActorCheckout) / [=]
 					{
 						CFile::fs_CreateDirectory(_Directory);
-						CProcessLaunch::fs_LaunchTool(BinaryDirectory / "bin/bsdtar", {"--no-same-owner", "--no-xattr", "-xf", _AppManagerPackage}, _Directory);
+						CProcessLaunch::fs_LaunchTool(BinaryDirectory / "bin/bsdtar", {"--no-same-owner", "--no-xattr", "-xf", AppManagerPackage}, _Directory);
 					}
 				)
 			;
@@ -1130,12 +1130,12 @@ void CUpdateCompatibility_Tests::fp_RunUpgradeTests(CStr const &_AppManagerPacka
 	TCMap<CStr, CVersionManagerHelper::CPackageInfo> AppPackageInfos;
 	TCSet<CStr> DoneInitPackageInfo;
 
-	auto fUpdateApp = [&](CStr _Name, TCSet<CStr> _Tags) -> TCUnsafeFuture<CVersionManagerHelper::CPackageInfo>
+	auto fUpdateApp = [&, UniqueName = _UniqueName](CStr _Name, TCSet<CStr> _Tags) -> TCUnsafeFuture<CVersionManagerHelper::CPackageInfo>
 		{
 			DMibLogWithCategory(Test, Info, "Update App ({})", _Name);
 
-			CStr AppArchive = "{}/TestApps/Dynamic/{}/{}{}"_f << ProgramDirectory << _UniqueName << _Name << PackageExtension;
-			CStr SourceTempPath = "{}/TestApps/LatestSource/{}/{}"_f << ProgramDirectory << _UniqueName << _Name;
+			CStr AppArchive = "{}/TestApps/Dynamic/{}/{}{}"_f << ProgramDirectory << UniqueName << _Name << PackageExtension;
+			CStr SourceTempPath = "{}/TestApps/LatestSource/{}/{}"_f << ProgramDirectory << UniqueName << _Name;
 
 			{
 				CStr VersionInfoFile = "{}/{}VersionInfo.json"_f << SourceTempPath << _Name;
@@ -1694,7 +1694,7 @@ void CUpdateCompatibility_Tests::fp_RunMultiAuthCompatibilityTests(CStr const &_
 		}
 	;
 
-	auto fSetupAppManager = [&](CStr const &_Directory) -> TCUnsafeFuture<void>
+	auto fSetupAppManager = [&, AppManagerPackage = _AppManagerPackage](CStr const &_Directory) -> TCUnsafeFuture<void>
 		{
 			DMibLogWithCategory(Test, Info, "Setup AppManager ({})", CFile::fs_GetFile(_Directory));
 
@@ -1705,7 +1705,7 @@ void CUpdateCompatibility_Tests::fp_RunMultiAuthCompatibilityTests(CStr const &_
 					g_Dispatch(BlockingActorCheckout) / [=]
 					{
 						CFile::fs_CreateDirectory(_Directory);
-						CProcessLaunch::fs_LaunchTool(BinaryDirectory / "bin/bsdtar", {"--no-same-owner", "--no-xattr", "-xf", _AppManagerPackage}, _Directory);
+						CProcessLaunch::fs_LaunchTool(BinaryDirectory / "bin/bsdtar", {"--no-same-owner", "--no-xattr", "-xf", AppManagerPackage}, _Directory);
 					}
 				)
 			;
