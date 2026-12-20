@@ -379,7 +379,7 @@ namespace NMib::NCloud::NAppManager
 	{
 		using namespace NStr;
 
-		auto const DownloadID = fg_RandomID(mp_Downloads);
+		DMibActorEntryKey(mp_Downloads) auto const DownloadID = fg_RandomID(mp_Downloads);
 		auto &DownloadState = mp_Downloads[DownloadID];
 		auto Cleanup = g_OnScopeExitActor / [this, DownloadID]
 			{

@@ -176,7 +176,7 @@ namespace NMib::NCloud::NAppDistributionManager
 	{
 		auto OnResume = co_await f_CheckDestroyedOnResume();
 
-		auto const DownloadID = fg_RandomID(mp_Downloads);
+		DMibActorEntryKey(mp_Downloads) auto const DownloadID = fg_RandomID(mp_Downloads);
 		auto &DownloadState = mp_Downloads[DownloadID];
 		auto Cleanup = g_OnScopeExitActor / [this, DownloadID]
 			{

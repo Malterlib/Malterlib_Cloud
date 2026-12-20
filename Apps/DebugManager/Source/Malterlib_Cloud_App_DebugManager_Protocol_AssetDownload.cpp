@@ -26,7 +26,7 @@ namespace NMib::NCloud::NDebugManager
 		if (!bHasPermissions)
 			co_return Auditor.f_AccessDenied("(Download asset)", Permissions);
 
-		auto const DownloadID = fg_RandomID(pThis->mp_Downloads);
+		DMibActorEntryKey(mp_Downloads) auto const DownloadID = fg_RandomID(pThis->mp_Downloads);
 		auto &Download = pThis->mp_Downloads[DownloadID];
 
 		auto Cleanup = co_await fg_AsyncDestroy
