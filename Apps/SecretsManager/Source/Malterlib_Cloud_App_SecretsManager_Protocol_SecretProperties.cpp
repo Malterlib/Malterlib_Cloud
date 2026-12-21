@@ -27,7 +27,7 @@ namespace NMib::NCloud::NSecretsManager
 				, TCOptional<CStrSecure> const &_SemanticID
 				, TCOptional<CStrSecure> const &_Name
 				, TCSet<CStrSecure> const &_TagsExclusive
-				, tf_FFunctor &&_fFunc
+				, DMibRunsGivenFunctionInPlace tf_FFunctor &&_fFunc
 			)
 		{
 			for (auto const &SecretProperties : _Secrets)
