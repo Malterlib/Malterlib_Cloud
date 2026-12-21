@@ -20,7 +20,7 @@ private:
 		(
 			CStr _Name
 			, TCSharedPointer<TCActorFunctor<TCFuture<void> (CStr _Root, CAppManagerTestHelper *_pAppManagerTestHelper)>> _pGenerateEntries
-			, TCFunction<void (CEJsonSorted const &_Entries)> _fCheckEntries
+			, DMibRunsGivenFunctionBeforeCompletion TCFunction<void (CEJsonSorted const &_Entries)> _fCheckEntries
 			, bool _bStopCloudManager
 		)
 		-> TCFuture<void>
@@ -30,7 +30,7 @@ private:
 		(
 			CStr _Name
 			, TCActorFunctor<TCFuture<void> (CStr _Root, CAppManagerTestHelper *_pAppManagerTestHelper)> _fGenerateEntries
-			, TCFunction<void (CEJsonSorted const &_Entries)> _fCheckEntries
+			, DMibRunsGivenFunctionBeforeCompletion TCFunction<void (CEJsonSorted const &_Entries)> _fCheckEntries
 		)
 		-> TCFuture<void>
 	;
@@ -356,7 +356,7 @@ auto CAppManager_DistributedLog_Tests::fp_TestLimitsImpl
 	(
 		CStr _Name
 		, TCSharedPointer<TCActorFunctor<TCFuture<void> (CStr _Root, CAppManagerTestHelper *_pAppManagerTestHelper)>> _pGenerateEntries
-		, TCFunction<void (CEJsonSorted const &_Entries)> _fCheckEntries
+		, DMibRunsGivenFunctionBeforeCompletion TCFunction<void (CEJsonSorted const &_Entries)> _fCheckEntries
 		, bool _bStopCloudManager
 	)
 	-> TCFuture<void>
@@ -470,7 +470,7 @@ auto CAppManager_DistributedLog_Tests::fp_TestLimitsImpl
 	(
 		CStr _Name
 		, TCActorFunctor<TCFuture<void> (CStr _Root, CAppManagerTestHelper *_pAppManagerTestHelper)> _fGenerateEntries
-		, TCFunction<void (CEJsonSorted const &_Entries)> _fCheckEntries
+		, DMibRunsGivenFunctionBeforeCompletion TCFunction<void (CEJsonSorted const &_Entries)> _fCheckEntries
 	)
 	-> TCFuture<void>
 {
