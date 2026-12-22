@@ -2671,6 +2671,42 @@ void CAppManager_General_Tests::f_DoTests()
 		}
 
 		{
+			DMibTestPath("Add Removes Downloads Of Interrupted Adds");
+
+			CStr DownloadRoot = AppManagerInfo.m_RootDirectory / "App/InterruptedDownload/TempVersionDownload";
+			co_await
+				(
+					g_Dispatch / [DownloadRoot]
+					{
+						CFile::fs_CreateDirectory(DownloadRoot / "Interrupted");
+						CFile::fs_WriteStringToFile(DownloadRoot / "Interrupted/Package.tar", "Partial package");
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out creating download")
+			;
+
+			CAppManagerInterface::CApplicationAdd Add;
+			Add.m_Version = fVersionID("master", 0, 9);
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_VersionManagerApplication = "CopiedTimes";
+			Settings.m_AutoUpdate = false;
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Add)("InterruptedDownload", Add, Settings).f_Timeout(gs_Timeout, "Timed out adding application");
+
+			bool bDownloadRootExists = co_await
+				(
+					g_Dispatch / [DownloadRoot]
+					{
+						return CFile::fs_FileExists(DownloadRoot);
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out checking download")
+			;
+			DMibExpectFalse(bDownloadRootExists);
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)("InterruptedDownload").f_Timeout(gs_Timeout, "Timed out removing application");
+		}
+
+		{
 			DMibTestPath("Pending Self-Update Of An Earlier AppManager");
 
 			CStr StateFile = AppManagerInfo.m_RootDirectory / "AppManagerState.json";

@@ -339,6 +339,14 @@ namespace NMib::NCloud::NAppManager
 
 		auto Result = co_await fp_UpdateApplicationRunProcess(pState).f_Wrap();
 
+		// Await staging cleanup before releasing the application operation. A retry can reuse these roots as soon as the operation ends.
+		if (pState->m_TemporaryDirectoryCleanup)
+			co_await pState->m_TemporaryDirectoryCleanup->f_Destroy().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to clean up the update unpack directory");
+		if (pState->m_DownloadDirectoryCleanup)
+			co_await pState->m_DownloadDirectoryCleanup->f_Destroy().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to clean up the update download directory");
+		pState->m_DownloadDirectoryCleanup.f_Clear();
+		pState->m_TemporaryDirectoryCleanup.f_Clear();
+
 		if (Result)
 		{
 			Auditor.f_Info(fg_Format("Application '{}' updated successfully", pState->m_pApplication->m_Name));

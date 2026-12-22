@@ -521,6 +521,7 @@ namespace NMib::NCloud::NAppManager
 			CVersionManager::CVersionIDAndPlatform m_VersionID;
 			CStr m_SourcePath;
 			TCSharedPointer<CStr> m_pDownloadDirectory = fg_Construct();
+			TCSharedPointer<bool> m_pDownloadSucceeded = fg_Construct(false);
 			bool m_bNullApplication = false;
 		};
 
@@ -829,6 +830,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_AddApplication_Download(TCSharedPointer<CAddApplicationState> _pState);
 		TCFuture<TCVector<CStr>> fp_AddApplication_InstallOnHost(TCSharedPointer<CAddApplicationState> _pState);
 		void fp_AddApplication_ApplyVersion(CAddApplicationState &_State, CVersionManager::CVersionIDAndPlatform const &_VersionID, CVersionManager::CVersionInformation const &_VersionInfo);
+		static void fsp_CleanUpDownload(CStr const &_DownloadDirectory, bool _bSucceeded);
 		bool fp_ApplicationExistsInState(CStr const &_Name) const;
 
 		auto fp_ChangeApplicationSettings(CChangeSettingsParams _Params) -> TCFuture<void>;
@@ -1081,6 +1083,7 @@ namespace NMib::NCloud::NAppManager
 		TCUniquePointer<CHostMonitorController> mp_pHostMonitor;
 		TCUniquePointer<CRebootPreventionTracker> mp_pRebootPrevention;
 		TCUniquePointer<CUpdateNotifier> mp_pUpdateNotifier;
+		TCSet<CStr> mp_AddingApplicationNames;
 		TCTrustedActorSubscription<CKeyManager> mp_KeyManagerSubscription;
 		TCTrustedActorSubscription<CVersionManager> mp_VersionManagerSubscription;
 		TCTrustedActorSubscription<CCloudManager> mp_CloudManagerSubscription;

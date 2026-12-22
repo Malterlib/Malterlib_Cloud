@@ -486,6 +486,23 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
 		}
 
+		{
+			DMibTestPath("Concurrent Adds Of One Name");
+
+			CAppManagerInterface::CApplicationAdd Add;
+			CAppManagerInterface::CApplicationSettings Settings;
+
+			auto [First, Second] = co_await
+				(
+					Interface.f_CallActor(&CAppManagerInterface::f_Add)("RaceApp", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application")
+					+ Interface.f_CallActor(&CAppManagerInterface::f_Add)("RaceApp", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application")
+				)
+				.f_Wrap()
+			;
+
+			DMibExpect(umint(!!First) + umint(!!Second), ==, 1u);
+		}
+
 		co_return {};
 	};
 

@@ -85,6 +85,17 @@ namespace NMib::NCloud::NAppManager
 		if (fp_ApplicationExistsInState(pApplication->m_Name))
 			co_return Auditor.f_Exception(fg_Format("Application with name '{}' already exists", pApplication->m_Name));
 
+		// Reserve the application name before any add can write to its shared staging or install directories.
+		if (mp_AddingApplicationNames.f_FindEqual(pApplication->m_Name))
+			co_return Auditor.f_Exception(fg_Format("Application with name '{}' is already being added", pApplication->m_Name));
+
+		mp_AddingApplicationNames[pApplication->m_Name];
+		auto AddingScope = g_OnScopeExit / [this, Name = pApplication->m_Name]
+			{
+				mp_AddingApplicationNames.f_Remove(Name);
+			}
+		;
+
 		// Read local package metadata before opening encrypted storage. Downloads may need that storage for staging before their metadata is available.
 		if (!State.m_Params.m_FromLocalFile.f_IsEmpty())
 			co_await fp_AddApplication_ReadLocalPackage(pState);
@@ -92,22 +103,9 @@ namespace NMib::NCloud::NAppManager
 		// A download goes into the encrypted storage, so an add that downloads sets it up before the download
 		co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, State.m_Params.m_bForceOverwriteEncryption) % Auditor);
 
-		auto CleanupDownload = g_BlockingActorSubscription / [pDownloadDirectory = State.m_pDownloadDirectory]
+		auto CleanupDownload = g_BlockingActorSubscription / [pDownloadDirectory = State.m_pDownloadDirectory, pSucceeded = State.m_pDownloadSucceeded]
 			{
-				if (pDownloadDirectory->f_IsEmpty())
-					return;
-
-				try
-				{
-					CStr DownloadRoot = CFile::fs_GetPath(*pDownloadDirectory);
-					if (CFile::fs_FileExists(DownloadRoot))
-						CFile::fs_DeleteDirectoryRecursive(DownloadRoot);
-				}
-				catch (CExceptionFile const &_Exception)
-				{
-					[[maybe_unused]] auto &Exception = _Exception;
-					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up version download: {}", Exception);
-				}
+				fsp_CleanUpDownload(*pDownloadDirectory, *pSucceeded);
 			}
 		;
 
@@ -131,7 +129,10 @@ namespace NMib::NCloud::NAppManager
 			co_return Auditor.f_Exception(fg_Format("Application with name '{}' already exists", pApplication->m_Name));
 
 		if (CleanupDownload)
+		{
+			*State.m_pDownloadSucceeded = true;
 			co_await CleanupDownload->f_Destroy();
+		}
 
 		pApplication->m_Files = fg_Move(Files);
 
@@ -366,6 +367,9 @@ namespace NMib::NCloud::NAppManager
 		CStr DownloadDirectoryRoot = pApplication->f_GetDirectory() / "TempVersionDownload";
 		CStr DownloadDirectory = DownloadDirectoryRoot / fg_FastRandomID();
 
+		// Record the download path before starting the transfer so failure or rejection can still trigger cleanup.
+		*State.m_pDownloadDirectory = DownloadDirectory;
+
 		State.m_Params.m_fOnInfo(fg_Format("Downloading version '{}' from version managers", State.m_VersionID));
 		auto VersionInfo = co_await
 			(
@@ -377,10 +381,44 @@ namespace NMib::NCloud::NAppManager
 			fp_AddApplication_ApplyVersion(State, State.m_VersionID, VersionInfo);
 		}
 
-		*State.m_pDownloadDirectory = DownloadDirectory;
 		State.m_SourcePath = DownloadDirectory;
 
 		co_return {};
+	}
+
+	// Deletes the download of an add. Blocks on the file system.
+	void CAppManagerActor::fsp_CleanUpDownload(CStr const &_DownloadDirectory, bool _bSucceeded)
+	{
+		if (_DownloadDirectory.f_IsEmpty())
+			return;
+
+		try
+		{
+			CStr DownloadRoot = CFile::fs_GetPath(_DownloadDirectory);
+
+			// Cleanup from a failed add can still be running when a later add removes the download root.
+			if (_bSucceeded)
+			{
+				if (CFile::fs_FileExists(DownloadRoot))
+					CFile::fs_DeleteDirectoryRecursive(DownloadRoot);
+
+				return;
+			}
+
+			if (CFile::fs_FileExists(_DownloadDirectory))
+				CFile::fs_DeleteDirectoryRecursive(_DownloadDirectory);
+
+			// The name of the application is free again before the cleanup of a failed add runs, so a retry of the add can download into
+			// the root meanwhile. The root is removed only when it is empty. A retry that starts right as the root is removed fails and
+			// can be run again: administrators retry a failed add after it reported its failure.
+			if (CFile::fs_FileExists(DownloadRoot) && CFile::fs_FindFiles(DownloadRoot / "*", EFileAttrib_File | EFileAttrib_Directory).f_IsEmpty())
+				CFile::fs_DeleteDirectory(DownloadRoot);
+		}
+		catch (CExceptionFile const &_Exception)
+		{
+			[[maybe_unused]] auto &Exception = _Exception;
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up version download: {}", Exception);
+		}
 	}
 
 	bool CAppManagerActor::fp_ApplicationExistsInState(CStr const &_Name) const
