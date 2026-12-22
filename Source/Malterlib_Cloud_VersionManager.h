@@ -369,6 +369,7 @@ namespace NMib::NCloud
 
 		NConcurrency::TCUnsafeFuture<CPackageInfo> f_CreatePackage(NStr::CStr _SourceDirectory, NStr::CStr _DestinationFileName, uint32 _CompressionLevel) const;
 		static CPackageInfo fs_GetSourcePackageInfo(NStr::CStr const &_SourceDirectory);
+		static NTime::CTime fs_GetNewestFileTime(NStr::CStr const &_ArchiveListing);
 		NConcurrency::TCFuture<CPackageInfo> f_GetPackageInfo(NStr::CStr const &_PackageFile) const;
 		NConcurrency::TCFuture<void> f_AbortAll() const;
 

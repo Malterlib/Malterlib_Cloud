@@ -85,6 +85,10 @@ namespace NMib::NCloud::NAppManager
 		if (fp_ApplicationExistsInState(pApplication->m_Name))
 			co_return Auditor.f_Exception(fg_Format("Application with name '{}' already exists", pApplication->m_Name));
 
+		// Read local package metadata before opening encrypted storage. Downloads may need that storage for staging before their metadata is available.
+		if (!State.m_Params.m_FromLocalFile.f_IsEmpty())
+			co_await fp_AddApplication_ReadLocalPackage(pState);
+
 		// A download goes into the encrypted storage, so an add that downloads sets it up before the download
 		co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, State.m_Params.m_bForceOverwriteEncryption) % Auditor);
 
@@ -109,12 +113,15 @@ namespace NMib::NCloud::NAppManager
 
 		if (bDownload)
 			co_await fp_AddApplication_Download(pState);
-		else if (!State.m_Params.m_FromLocalFile.f_IsEmpty())
-			co_await fp_AddApplication_ReadLocalPackage(pState);
 
 #ifdef DPlatformFamily_Windows
 		if (!pApplication->m_Settings.m_RunAsUser.f_IsEmpty() && pApplication->m_Settings.m_RunAsUserPassword.f_IsEmpty())
 			pApplication->m_Settings.m_RunAsUserPassword = fg_HighEntropyRandomID("23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz&=*!@~^") + "2Dg&";
+
+		// Forget any password generated for an earlier update before creating the account with the add's password. The cache entry stays
+		// cleared if the add fails.
+		if (!pApplication->m_Settings.m_RunAsUser.f_IsEmpty())
+			mp_GeneratedRunAsPasswords.f_Remove(pApplication->m_Settings.m_RunAsUser);
 #endif
 		State.m_Params.m_fOnInfo("Unpacking application");
 
@@ -308,198 +315,41 @@ namespace NMib::NCloud::NAppManager
 		auto &State = *_pState;
 		auto &Auditor = State.m_Auditor;
 		auto pApplication = State.m_pApplication;
-		CStr FromLocalFile = State.m_Params.m_FromLocalFile;
 
-		auto fApplyVersionInfo = [&](CStr const &_VersionInfoContents, CTime const &_VersionTime)
-			{
-				try
-				{
-					CEJsonSorted VersionInfoJson = CEJsonSorted::fs_FromString(_VersionInfoContents);
-
-					CStr Application;
-					CStr Version;
-					CStr Configuration;
-					CStr Platform;
-					CEJsonSorted ExtraInfo;
-
-					auto fApplySettings = [&](CEJsonSorted const &_Settings)
-						{
-							if (auto *pValue = _Settings.f_GetMember("Application", EJsonType_String))
-								Application = pValue->f_String();
-							if (auto *pValue = _Settings.f_GetMember("Version", EJsonType_String))
-								Version = pValue->f_String();
-							if (auto *pValue = _Settings.f_GetMember("Configuration", EJsonType_String))
-								Configuration = pValue->f_String();
-							if (auto *pValue = _Settings.f_GetMember("Platform", EJsonType_String))
-								Platform = pValue->f_String();
-							if (auto *pValue = _Settings.f_GetMember("ExtraInfo", EJsonType_Object))
-								ExtraInfo = pValue->f_Object();
-						}
-					;
-
-					fApplySettings(VersionInfoJson);
-
-					if (Application.f_IsEmpty())
-						DMibError("Application must be specified");
-					if (Version.f_IsEmpty())
-						DMibError("Version must be specified");
-
-					if (!CVersionManager::fs_IsValidApplicationName(Application))
-						DMibError("Application format is invalid");
-
-					CVersionManager::CVersionIDAndPlatform VersionID;
-					{
-						CStr Error;
-						if (!CVersionManager::fs_IsValidVersionIdentifier(Version, Error, &VersionID.m_VersionID))
-							DMibError(fg_Format("Version identifier format is invalid: {}", Error));
-					}
-
-					if (!CVersionManager::fs_IsValidPlatform(Platform))
-						DMibError("Invalid version platform format");
-
-					VersionID.m_Platform = Platform;
-
-					CVersionManager::CVersionInformation VersionInfo;
-					VersionInfo.m_Configuration = Configuration;
-					VersionInfo.m_ExtraInfo = ExtraInfo;
-					VersionInfo.m_Time = _VersionTime;
-
-					fp_AddApplication_ApplyVersion(State, VersionID, VersionInfo);
-
-					pApplication->m_Settings.m_VersionManagerApplication = Application;
-				}
-				catch (CException const &_Exception)
-				{
-					State.m_Params.m_fOnInfo("Failed to parse version info from VersionInfo.json in package: {}"_f << _Exception);
-				}
-			}
+		auto PackageInfo = co_await
+			(
+				fp_ReadPackageVersionInfo(State.m_Params.m_FromLocalFile, State.m_Params.m_Settings.m_UpdateTags) % "Failed to read version info from package" % Auditor
+			)
 		;
 
-		if (State.m_Params.m_bSettingsFromVersionInfo && (FromLocalFile.f_EndsWith(".tar.gz") || FromLocalFile.f_EndsWith(".tar.zst") || FromLocalFile.f_EndsWith(".tar")))
 		{
-			auto &LaunchActor = mp_LaunchActors.f_Insert() = fg_Construct();
-			CProcessLaunchActor::CSimpleLaunch Launch
-				{
-					mp_State.m_RootDirectory / "bin/bsdtar"
-					,
-					{
-						"-xqOf"
-						, FromLocalFile
-						, "*VersionInfo.json"
-					}
-					, CFile::fs_GetPath(FromLocalFile)
-					, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
-				}
-			;
-
-			auto &LaunchListActor = mp_LaunchActors.f_Insert() = fg_Construct();
-			CProcessLaunchActor::CSimpleLaunch LaunchList
-				{
-					mp_State.m_RootDirectory / "bin/bsdtar"
-					,
-					{
-						"-tvvf"
-						, FromLocalFile
-					}
-					, CFile::fs_GetPath(FromLocalFile)
-					, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
-				}
-			;
-
-			auto [LaunchResult, LaunchListResult] = co_await
-				(
-					LaunchActor(&CProcessLaunchActor::f_LaunchSimple, fg_Move(Launch)) + LaunchListActor(&CProcessLaunchActor::f_LaunchSimple, fg_Move(LaunchList))
-				)
-				.f_Wrap()
-			;
-
-			if (!LaunchResult)
-				State.m_Params.m_fOnInfo("Failed to extract version info from package: {}"_f << LaunchResult.f_GetExceptionStr());
-
-			if (!LaunchListResult)
-				State.m_Params.m_fOnInfo("Failed to extract version time from package: {}"_f << LaunchListResult.f_GetExceptionStr());
-
-			auto fGetVersionTime = [&]() -> CTime
-				{
-					if (!LaunchListResult)
-						return {};
-
-					auto ListStr = (*LaunchListResult).f_GetStdOut();
-					CTime Newest;
-					for (auto &Line : ListStr.f_SplitLine<true>())
-					{
-						ch8 const *pParse = Line.f_GetStr();
-
-						auto fParseField = [&]() -> CStr
-							{
-								ch8 const *pStart = pParse;
-								fg_ParseNonWhiteSpaceAndSeparators(pParse, "");
-								CStr Field(pStart, pParse - pStart);
-								fg_ParseWhiteSpace(pParse);
-								return Field;
-							}
-						;
-
-						fParseField(); // Permissions
-						fParseField(); // ?
-						fParseField(); // User
-						fParseField(); // Group
-						fParseField(); // Size
-
-						CStr UnixSeconds = fParseField();
-						CStr NanoSeconds = fParseField();
-
-						auto FileTime = CTimeConvert::fs_FromUnixSeconds(UnixSeconds.f_ToInt(int64(0)));
-						FileTime.f_SetFraction(fp64(NanoSeconds.f_ToInt(int32(0))) / fp64(1'000'000'000.0));
-
-						if (!Newest.f_IsValid() || FileTime > Newest)
-							Newest = FileTime;
-					}
-
-					return CTimeConvert::fs_FromUnixMilliseconds(CTimeConvert(Newest).f_UnixMilliseconds());
-				}
-			;
-
-			if (LaunchResult)
-				fApplyVersionInfo(LaunchResult->f_GetStdOut(), fGetVersionTime());
+			auto CaptureScope = co_await (g_CaptureExceptions % "Failed to apply version info from package" % Auditor);
+			fp_AddApplication_ApplyVersion(State, PackageInfo.m_VersionID, PackageInfo.m_VersionInfo);
 		}
-		else
+
+		// Without package settings, leave the update source unset to prevent the version manager from replacing the local package.
+		bool bTakeUpdateSource = State.m_Params.m_bSettingsFromVersionInfo;
+
+		// Require access to the version manager application even when the package supplies its name.
+		if (bTakeUpdateSource && PackageInfo.m_Application != State.m_Params.m_Settings.m_VersionManagerApplication)
 		{
-			auto BlockingActorCheckout = fg_BlockingActor();
-			auto [VersionInfoContents, VersionTime] = co_await
+			NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> VersionPermissions;
+			VersionPermissions["Version"] = {{"AppManager/VersionAppAll", fg_Format("AppManager/VersionApp/{}", PackageInfo.m_Application)}};
+
+			NContainer::TCMap<NStr::CStr, bool> HasVersionPermissions = co_await
 				(
-					g_Dispatch(BlockingActorCheckout)
-					/ [FromLocalFile]
-					{
-						if (!CFile::fs_FileExists(FromLocalFile, EFileAttrib_Directory))
-							return fg_Tuple(CStr{}, CTime{});
-
-						CStr VersionInfoFile;
-
-						if (CFile::fs_FileExists(FromLocalFile / "VersionInfo.json", EFileAttrib_Directory))
-							VersionInfoFile = FromLocalFile / "VersionInfo.json";
-						else
-						{
-							auto Files = CFile::fs_FindFiles(FromLocalFile / "*VersionInfo.json");
-
-							if (Files.f_GetLen() != 1)
-								return fg_Tuple(CStr{}, CTime{});
-
-							VersionInfoFile = Files[0];
-						}
-
-						return fg_Tuple(CFile::fs_ReadStringFromFile(VersionInfoFile, true), CFile::fs_GetWriteTime(VersionInfoFile));
-					}
-					% "Failed to unpack application"
-					% Auditor
+					mp_Permissions.f_HasPermissions("Add application to AppManager", VersionPermissions, State.m_Params.m_CallingHostInfo) % "Permission denied adding application" % Auditor
 				)
 			;
 
-			if (!VersionInfoContents.f_IsEmpty())
-				fApplyVersionInfo(VersionInfoContents, VersionTime);
+			if (!HasVersionPermissions["Version"])
+				co_return Auditor.f_AccessDenied("(Application add, version application of the package)", VersionPermissions["Version"]);
 		}
 
-		State.m_SourcePath = FromLocalFile;
+		if (bTakeUpdateSource)
+			pApplication->m_Settings.m_VersionManagerApplication = PackageInfo.m_Application;
+
+		State.m_SourcePath = State.m_Params.m_FromLocalFile;
 
 		co_return {};
 	}

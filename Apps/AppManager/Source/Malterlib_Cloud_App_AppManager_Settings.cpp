@@ -618,19 +618,6 @@ namespace NMib::NCloud::NAppManager
 		{
 			auto &BackupJson = *pValue;
 
-			if (auto pValue = BackupJson.f_GetMember("IncludeWildcards", EJsonType_Array))
-			{
-				o_ChangedSettings |= EApplicationSetting_BackupIncludeWildcards;
-				m_Backup_IncludeWildcards.f_Clear();
-				for (auto &Wildcard : pValue->f_Object())
-				{
-					auto &Destination = m_Backup_IncludeWildcards[Wildcard.f_Name()];
-					if (Wildcard.f_Value().f_IsNull())
-						Destination = CDirectoryManifestConfig::CDestination{};
-					else
-						Destination = Wildcard.f_Value().f_String();
-				}
-			}
 			if (auto pValue = BackupJson.f_GetMember("ExcludeWildcards", EJsonType_Array))
 			{
 				o_ChangedSettings |= EApplicationSetting_BackupExcludeWildcards;

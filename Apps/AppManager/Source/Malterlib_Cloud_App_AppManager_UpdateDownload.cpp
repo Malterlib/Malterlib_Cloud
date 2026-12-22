@@ -6,8 +6,98 @@
 
 #include "Malterlib_Cloud_App_AppManager.h"
 
+namespace NMib::NCloud
+{
+	auto fg_AppManager_UpdateRunAsUserPassword
+		(
+			NStr::CStr const &_RunAsUser
+			, bool _bAccountExists
+			, NStr::CStrSecure const &_SuppliedPassword
+			, NStr::CStrSecure const &_ApplicationPassword
+			, NContainer::TCMap<NStr::CStr, NStr::CStrSecure> &o_GeneratedPasswords
+		)
+		-> NStr::CStrSecure
+	{
+		if (!_SuppliedPassword.f_IsEmpty())
+		{
+			o_GeneratedPasswords.f_Remove(_RunAsUser);
+			return _SuppliedPassword;
+		}
+
+		if (_bAccountExists)
+		{
+			if (!_ApplicationPassword.f_IsEmpty())
+			{
+				o_GeneratedPasswords.f_Remove(_RunAsUser);
+				return _ApplicationPassword;
+			}
+
+			if (auto *pGeneratedPassword = o_GeneratedPasswords.f_FindEqual(_RunAsUser))
+				return *pGeneratedPassword;
+
+			return {};
+		}
+
+		if (!_ApplicationPassword.f_IsEmpty())
+			return _ApplicationPassword;
+
+		auto &GeneratedPassword = o_GeneratedPasswords[_RunAsUser];
+		if (GeneratedPassword.f_IsEmpty())
+			GeneratedPassword = NCryptography::fg_HighEntropyRandomID("23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz&=*!@~^") + "2Dg&";
+
+		return GeneratedPassword;
+	}
+}
+
 namespace NMib::NCloud::NAppManager
 {
+	auto CAppManagerActor::fp_UpdateApplication_ReadPackageVersion(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState) -> TCFuture<CVersionManager::CVersionInformation>
+	{
+		auto &State = *_pState;
+
+		// The operator must keep the package unchanged between reading its metadata and unpacking its files.
+		auto PackageInfo = co_await (fp_ReadPackageVersionInfo(State.m_SourcePath, State.m_pApplication->m_Settings.m_UpdateTags) % "Failed to read the package's version metadata");
+
+		if (auto pException = State.f_CheckAbort())
+			co_return pException;
+
+		// Preserve the installed build time on reinstall because copying a package can change its file times.
+		auto &Installed = *State.m_pApplication;
+		if (PackageInfo.m_VersionID == Installed.m_LastInstalledVersion)
+		{
+			if (PackageInfo.m_VersionInfo.m_Time != Installed.m_LastInstalledVersionInfo.m_Time)
+				PackageInfo.m_VersionInfo.m_RetrySequence = 0; // The sequence belongs to the build with the other time
+
+			PackageInfo.m_VersionInfo.m_Time = Installed.m_LastInstalledVersionInfo.m_Time;
+		}
+
+		auto &LastTriedInfo = Installed.m_LastTriedInstalledVersionInfo;
+		if (PackageInfo.m_VersionID == Installed.m_LastTriedInstalledVersion && PackageInfo.m_VersionInfo.m_Time == LastTriedInfo.m_Time)
+			PackageInfo.m_VersionInfo.m_RetrySequence = fg_Max(PackageInfo.m_VersionInfo.m_RetrySequence, LastTriedInfo.m_RetrySequence);
+
+		// A package's application name must match the configured update source. CloudClient can publish under an alias without changing the
+		// name inside the package.
+		auto &VersionManagerApplication = State.m_pApplication->m_Settings.m_VersionManagerApplication;
+		if (!VersionManagerApplication.f_IsEmpty() && PackageInfo.m_Application != VersionManagerApplication)
+		{
+			co_return DMibErrorInstance
+				(
+					"The package is for application '{}', but application '{}' updates from version manager application '{}'"_f
+					<< PackageInfo.m_Application
+					<< State.m_pApplication->m_Name
+					<< VersionManagerApplication
+				)
+			;
+		}
+
+		State.m_VersionID = PackageInfo.m_VersionID;
+		State.m_VersionTime = PackageInfo.m_VersionInfo.m_Time;
+
+		State.m_VersionRetrySequence = PackageInfo.m_VersionInfo.m_RetrySequence;
+
+		co_return fg_Move(PackageInfo.m_VersionInfo);
+	}
+
 	auto CAppManagerActor::fp_UpdateApplication_Download(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState) -> TCFuture<CVersionManager::CVersionInformation>
 	{
 		auto &State = *_pState;
@@ -59,6 +149,53 @@ namespace NMib::NCloud::NAppManager
 			NewSettings.f_FromVersionInfo(*State.m_pVersionInfo, NewChangedSettings);
 		}
 
+#ifdef DPlatformFamily_Windows
+		// An update does not reset an existing Windows account password. A generated password survives restart once saved in
+		// application settings.
+		if (!NewSettings.m_RunAsUser.f_IsEmpty() && NewSettings.m_RunAsUser != Application.m_Settings.m_RunAsUser)
+		{
+			bool bAccountExists = false;
+			{
+				auto CaptureScope = co_await (g_CaptureExceptions % "Failed to look up the account of the run-as user");
+
+				CStr UserID;
+				bAccountExists = NSys::fg_UserManagement_UserExists(mp_pUniqueUserGroup->f_GetUser(NewSettings.m_RunAsUser), UserID);
+			}
+
+			CStrSecure ApplicationPassword;
+			for (auto &pOtherApplication : mp_Applications)
+			{
+				auto &OtherSettings = pOtherApplication->m_Settings;
+				if (OtherSettings.m_RunAsUser == NewSettings.m_RunAsUser && !OtherSettings.m_RunAsUserPassword.f_IsEmpty())
+				{
+					ApplicationPassword = OtherSettings.m_RunAsUserPassword;
+					break;
+				}
+			}
+
+			NewSettings.m_RunAsUserPassword = fg_AppManager_UpdateRunAsUserPassword
+				(
+					NewSettings.m_RunAsUser
+					, bAccountExists
+					, State.m_RunAsUserPassword
+					, ApplicationPassword
+					, mp_GeneratedRunAsPasswords
+				)
+			;
+
+			if (NewSettings.m_RunAsUserPassword.f_IsEmpty())
+			{
+				co_return DMibErrorInstance
+					(
+						"The run-as account '{}' already exists, but AppManager has no password for it. Supply the account password with --run-as-user-password."_f << NewSettings.m_RunAsUser
+					)
+				;
+			}
+		}
+		else if (!NewSettings.m_RunAsUser.f_IsEmpty() && NewSettings.m_RunAsUserPassword.f_IsEmpty())
+			NewSettings.m_RunAsUserPassword = fg_HighEntropyRandomID("23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz&=*!@~^") + "2Dg&";
+#endif
+
 		CStr Error;
 		if (!NewSettings.f_Validate(Error))
 			co_return DMibErrorInstance(fg_Format("Updating settings resulted in invalid settings: {}", Error));
@@ -75,10 +212,12 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
-		if (!State.m_SourcePath.f_IsEmpty())
-			co_return {}; // Already specified
+		CVersionManager::CVersionInformation VersionInfo;
 
-		CVersionManager::CVersionInformation VersionInfo = co_await fp_UpdateApplication_Download(_pState);
+		if (!State.m_SourcePath.f_IsEmpty())
+			VersionInfo = co_await fp_UpdateApplication_ReadPackageVersion(_pState);
+		else
+			VersionInfo = co_await fp_UpdateApplication_Download(_pState);
 
 		auto &Application = *State.m_pApplication;
 

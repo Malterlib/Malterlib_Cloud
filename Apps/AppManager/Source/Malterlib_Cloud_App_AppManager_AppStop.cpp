@@ -142,16 +142,6 @@ namespace NMib::NCloud::NAppManager
 			pApplication->f_Clear();
 		}
 
-		{
-			TCFutureVector<void> Destroys;
-
-			for (auto &Launch : mp_LaunchActors)
-				fg_Move(Launch).f_Destroy() > Destroys;
-			mp_LaunchActors.f_Clear();
-
-			co_await fg_AllDone(Destroys).f_Wrap() > LogError.f_Warning("Failed to destroy app launchers");
-		}
-
 		co_await fp_StopApp_DestroyInterfaces();
 
 		co_return {};

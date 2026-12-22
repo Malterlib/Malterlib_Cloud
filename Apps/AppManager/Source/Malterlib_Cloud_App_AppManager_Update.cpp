@@ -62,12 +62,18 @@ namespace NMib::NCloud::NAppManager
 		CAppManagerInterface::CApplicationUpdate Update;
 		Update.m_bBypassCoordination = true;
 
+		CStrSecure RunAsUserPassword;
+		if (auto *pValue = _Params.f_GetMember("RunAsUserPassword"))
+			RunAsUserPassword = pValue->f_String();
+
 		if (auto *pValue = _Params.f_GetMember("Package"))
 		{
 			Package = pValue->f_String();
 			if (Package.f_IsEmpty())
 				co_return DMibErrorInstance("You have to specify a package");
 			Package = CFile::fs_GetExpandedPath(CFile::fs_GetFullPath(Package, mp_State.m_RootDirectory));
+
+			Update.m_bUpdateSettings = _Params.f_GetMemberValue("UpdateSettings", true).f_Boolean();
 		}
 		else
 		{
@@ -96,6 +102,9 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
+		if (_Params.f_GetMember("RunAsUserPassword") && !Update.m_bUpdateSettings)
+			co_return DMibErrorInstance("--run-as-user-password requires package settings to be applied with --update-settings");
+
 		auto Result = co_await fp_UpdateApplication
 			(
 				Name
@@ -108,6 +117,8 @@ namespace NMib::NCloud::NAppManager
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Update application '{}': {}", Name, _Info);
 				}
 				, fg_GetCallingHostInfo()
+				, true
+				, fg_Move(RunAsUserPassword)
 			)
 			.f_Wrap()
 		;
@@ -262,6 +273,7 @@ namespace NMib::NCloud::NAppManager
 			, TCFunction<void (CStr const &_Info)> _fOnInfo
 			, CCallingHostInfo _CallingHostInfo
 			, bool _bCheckPermissions
+			, CStrSecure _RunAsUserPassword
 		)
 		-> TCFuture<void>
 	{
@@ -301,7 +313,8 @@ namespace NMib::NCloud::NAppManager
 		pState->m_bDryRun = _FromFileName.f_IsEmpty() && _Update.m_bDryRun;
 		pState->m_bBypassCoordination = _Update.m_bBypassCoordination;
 		pState->m_Auditor = Auditor;
-		pState->m_bUpdateSettings = _FromFileName.f_IsEmpty() && _Update.m_bUpdateSettings;
+		pState->m_bUpdateSettings = _Update.m_bUpdateSettings;
+		pState->m_RunAsUserPassword = fg_Move(_RunAsUserPassword);
 		pState->m_pStopwatch = fg_Construct(true);
 		pState->m_StartUpdateTime = NTime::CTime::fs_NowUTC();
 		pState->m_SourcePath = _FromFileName;

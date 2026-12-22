@@ -162,6 +162,11 @@ namespace NMib::NCloud::NAppManager
 			State.m_NewSettings.m_RunAsUserPassword = fg_HighEntropyRandomID("23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz&=*!@~^") + "2Dg&";
 			State.m_ChangedSettings |= EApplicationSetting_RunAsUserPassword;
 		}
+
+		// A settings change can set an account password independently of an update. Forget the cached update password before attempting the
+		// change.
+		if (!State.m_NewSettings.m_RunAsUser.f_IsEmpty() && (State.m_ChangedSettings & EApplicationSetting_RunAsUserPassword))
+			mp_GeneratedRunAsPasswords.f_Remove(State.m_NewSettings.m_RunAsUser);
 #endif
 
 		if (State.m_ChangedSettings & EApplicationSetting_EncryptionStorage)

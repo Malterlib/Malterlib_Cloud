@@ -275,6 +275,8 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
+		// The pre-update script prepares the installed version under its current account. The staged files can already belong to the next
+		// version's account.
 		co_await fp_RunUpdateScript
 			(
 				State.m_pApplication
@@ -381,6 +383,10 @@ namespace NMib::NCloud::NAppManager
 		{
 			State.m_fUpdateVersionInfo();
 			bSettingsChange = true;
+
+			fp_VersionManagerSubscribePlatforms({State.m_pApplication->m_LastInstalledVersion.m_Platform})
+				> fg_LogError("Malterlib/Cloud/AppManager", "Failed to subscribe to the versions of a new platform")
+			;
 		}
 
 		if (bSettingsChange)
@@ -441,10 +447,7 @@ namespace NMib::NCloud::NAppManager
 		bool bNeedsEncryption = false;
 		if (!State.m_pApplication->f_DependenciesSatisfied(Message, Severity, bNeedsEncryption))
 		{
-			if (State.m_VersionID.f_IsValid())
-				State.m_fOnInfo(fg_Format("Application was successfully updated to version {}. Launch skipped because of missing dependency: {}", State.m_VersionID, Message));
-			else
-				State.m_fOnInfo(fg_Format("Application was successfully updated. Launch skipped because of missing dependency: {}", Message));
+			State.m_fOnInfo(fg_Format("Application was successfully updated to version {}. Launch skipped because of missing dependency: {}", State.m_VersionID, Message));
 
 			fp_SetAppLaunchStatus(State.m_pApplication, Message, Severity);
 
@@ -474,10 +477,7 @@ namespace NMib::NCloud::NAppManager
 				co_return DMibErrorInstance(AppLaunchResult.m_StartupError);
 		}
 
-		if (State.m_VersionID.f_IsValid())
-			State.m_fOnInfo(fg_Format("Application was successfully updated to version {}", State.m_VersionID));
-		else
-			State.m_fOnInfo("Application was successfully updated");
+		State.m_fOnInfo(fg_Format("Application was successfully updated to version {}", State.m_VersionID));
 
 		co_return AppLaunchResult.m_bQuitManager;
 	}

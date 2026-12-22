@@ -37,6 +37,60 @@ void CAppManager_Environment_Tests::f_DoTests()
 		co_await AppManagerTestHelper.f_Setup(1);
 
 		auto &AppManagerInfo = *AppManagerTestHelper.m_pState->m_AppManagerInfos.f_FindAny();
+		auto &Interface = AppManagerInfo.m_Interface;
+
+		{
+			DMibTestPath("Add Without Settings From Version Info");
+
+			CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / "NoSettingsPackage";
+			NTime::CTime PayloadTime = NTime::CTimeConvert::fs_FromUnixMilliseconds(1'700'000'000'123);
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [PackageDirectory, PayloadTime]
+					{
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "NoSettings";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = "TestPlatform";
+
+						CFile::fs_CreateDirectory(PackageDirectory / "Sub");
+						CFile::fs_WriteStringToFile(PackageDirectory / "NoSettingsVersionInfo.json", VersionInfo.f_ToString());
+						CFile::fs_WriteStringToFile(PackageDirectory / "Sub/Data.txt", "Data");
+						CFile::fs_SetWriteTime(PackageDirectory / "NoSettingsVersionInfo.json", PayloadTime - NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(60.0));
+						CFile::fs_SetWriteTime(PackageDirectory / "Sub/Data.txt", PayloadTime);
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating package")
+			;
+
+			auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", PackageDirectory, "--name", "NoSettings", "--settings-from-version-info=false"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+			DMibAssert(AddResult.m_ExitCode, ==, 0u);
+
+			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			auto pApplication = Installed.f_FindEqual("NoSettings");
+			DMibAssertTrue(pApplication != nullptr);
+			DMibExpect(pApplication->m_VersionManagerApplication, ==, "");
+			DMibExpect(pApplication->m_VersionInfo.m_Time, ==, PayloadTime);
+
+			auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-remove", "NoSettings"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing application")
+			;
+			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
+		}
 
 		{
 			DMibTestPath("Update Deletes Files Of Previous Update");
@@ -58,6 +112,9 @@ void CAppManager_Environment_Tests::f_DoTests()
 							VersionInfo["Application"] = "UpdatedFiles";
 							VersionInfo["Version"] = "master/{}"_f << Version;
 							VersionInfo["Platform"] = "TestPlatform";
+
+							if (Version != "1.0.0")
+								VersionInfo["ExtraInfo"]["Backup"]["IncludeWildcards"]["Data/^*"] = nullptr;
 
 							CFile::fs_CreateDirectory(PackageDirectory);
 							CFile::fs_WriteStringToFile(PackageDirectory / "UpdatedFilesVersionInfo.json", VersionInfo.f_ToString());
@@ -107,6 +164,42 @@ void CAppManager_Environment_Tests::f_DoTests()
 			;
 			DMibExpect(Data, ==, "1.0.2");
 			DMibExpectFalse(bExtraExists);
+
+			{
+				DMibTestPath("Same Version Keeps Installed Time");
+
+				auto InstalledBefore = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+				auto pBefore = InstalledBefore.f_FindEqual("UpdatedFiles");
+				DMibAssertTrue(pBefore != nullptr);
+				DMibExpectTrue(pBefore->m_Backup_IncludeWildcards.f_FindEqual("Data/^*") == nullptr);
+				NTime::CTime InstalledTime = pBefore->m_VersionInfo.m_Time;
+				DMibAssertTrue(InstalledTime.f_IsValid());
+
+				co_await
+					(
+						g_Dispatch / [VersionInfoFile = PackagesDirectory / "1.0.2/UpdatedFilesVersionInfo.json", InstalledTime]
+						{
+							CFile::fs_SetWriteTime(VersionInfoFile, InstalledTime + NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(60.0));
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out changing package time")
+				;
+
+				auto UpdateResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-update-from-file", "--name", "UpdatedFiles", PackagesDirectory / "1.0.2"}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out updating application")
+				;
+				DMibAssert(UpdateResult.m_ExitCode, ==, 0u);
+
+				auto InstalledAfter = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+				auto pAfter = InstalledAfter.f_FindEqual("UpdatedFiles");
+				DMibAssertTrue(pAfter != nullptr);
+				DMibExpect(pAfter->m_VersionInfo.m_Time, ==, InstalledTime);
+			}
 
 			auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
 				(

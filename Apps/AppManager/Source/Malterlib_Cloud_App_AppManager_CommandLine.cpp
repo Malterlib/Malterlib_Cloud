@@ -133,6 +133,15 @@ namespace NMib::NCloud::NAppManager
 				"This password is automatically set when a user is created. If you change it you can use this function to change the password used to launch the application."
 			}
 		;
+		auto UpdateOption_RunAsUserPassword = "RunAsUserPassword?"_o=
+			{
+				"Names"_o= _o["--run-as-user-password"]
+				, "Type"_o= ""
+				, "Description"_o= "Password for the run-as account selected by the package settings.\n"
+				"For an existing account, supply its current password if AppManager has no saved password.\n"
+				"For a new account, AppManager can generate a password if none is available."
+			}
+		;
 #endif
 		auto SettingsOption_RunAsGroup = "RunAsGroup?"_o=
 			{
@@ -336,7 +345,10 @@ namespace NMib::NCloud::NAppManager
 						{
 							"Names"_o= _o["--from-file"]
 							, "Default"_o= false
-							, "Description"_o= "Install the application from a local file or directory instead of downloading from version manager."
+							, "Description"_o= "Install the application from a local package directory or archive.\n"
+							"For a directory package, use VersionInfo.json or one file matching *VersionInfo.json at its root. Use the first match in an archive. "
+							"A directory containing only one .tar, .tar.gz or .tar.zst "
+							"file is treated as that archive."
 						}
 						, "EncryptionStorage?"_o=
 						{
@@ -434,7 +446,7 @@ namespace NMib::NCloud::NAppManager
 						{
 							"Type"_o= COneOfType{COneOf{nullptr}, ""}
 							, "Description"_o= "The files needed to run the application.\n"
-							"Can be a version manager application name, a directory, a tar.gz file or null. Will look for version manager applications"
+							"Can be a version manager application name, a directory, a .tar, .tar.gz or .tar.zst file or null. Will look for version manager applications"
 							" by default. Specify --from-file to look for the package on disk. Specifying null will add a application with no package. "
 							"Useful for example when you want to have an encrypted container shared between several applications."
 						}
@@ -463,10 +475,9 @@ namespace NMib::NCloud::NAppManager
 						}
 						, "FromFile?"_o=
 						{
-							"Names"_o= _o[]
-							, "Hidden"_o= true
-							, "Description"_o= "Hidden"
+							"Names"_o= _o["--from-file"]
 							, "Default"_o= false
+							, "Description"_o= "Install the self update application from a local file or directory instead of downloading from version manager."
 						}
 						, "EncryptionStorage?"_o=
 						{
@@ -531,7 +542,8 @@ namespace NMib::NCloud::NAppManager
 						"Package?"_o=
 						{
 							"Default"_o= "AppManager"
-							, "Description"_o= "Package AppManager defaulted for self update."
+							, "Description"_o= "Package AppManager defaulted for self update.\n"
+							"With --from-file this is instead the local file or directory to install from."
 						}
 					}
 				}
@@ -748,7 +760,10 @@ namespace NMib::NCloud::NAppManager
 			(
 				{
 					"Names"_o= _o["--application-update-from-file"]
-					, "Description"_o= "Update the application package from file."
+					, "Description"_o= "Update the application from a local package directory or archive.\n"
+					"For a directory package, use VersionInfo.json or one file matching *VersionInfo.json at its root. Use the first match in an archive. "
+					"A directory containing only one .tar, .tar.gz or .tar.zst file is "
+					"treated as that archive."
 					, "Options"_o=
 					{
 						"Name"_o=
@@ -757,6 +772,15 @@ namespace NMib::NCloud::NAppManager
 							, "Type"_o= ""
 							, "Description"_o= "Unique name of the application to update."
 						}
+						, "UpdateSettings?"_o=
+						{
+							"Names"_o= _o["--update-settings"]
+							, "Type"_o= true
+							, "Description"_o= "Apply settings from the package. Defaults to true."
+						}
+#ifdef DPlatformFamily_Windows
+						, UpdateOption_RunAsUserPassword
+#endif
 					}
 					, "Parameters"_o=
 					{
@@ -764,7 +788,7 @@ namespace NMib::NCloud::NAppManager
 						{
 							"Type"_o= ""
 							, "Description"_o= "The files needed to run the application.\n"
-							"Can be a directory, or a tar.gz file."
+							"Can be a directory, or a .tar, .tar.gz or .tar.zst file."
 						}
 					}
 				}
@@ -799,6 +823,9 @@ namespace NMib::NCloud::NAppManager
 							, "Default"_o= false
 							, "Description"_o= "Update settings with settings from downloaded app."
 						}
+#ifdef DPlatformFamily_Windows
+						, UpdateOption_RunAsUserPassword
+#endif
 						, "RequiredTags?"_o=
 						{
 							"Names"_o= _o["--require-tags"]

@@ -415,6 +415,46 @@ namespace NMib::NCloud
 		}
 	}
 
+	// Read the newest entry timestamp from bsdtar -tvvf output at millisecond precision. Return an invalid time when the listing is empty.
+	CTime CVersionManagerHelper::fs_GetNewestFileTime(NStr::CStr const &_ArchiveListing)
+	{
+		CTime Newest;
+		for (auto &Line : _ArchiveListing.f_SplitLine<true>())
+		{
+			ch8 const *pParse = Line.f_GetStr();
+
+			auto fParseField = [&]() -> CStr
+				{
+					ch8 const *pStart = pParse;
+					fg_ParseNonWhiteSpaceAndSeparators(pParse, "");
+					CStr Field(pStart, pParse - pStart);
+					fg_ParseWhiteSpace(pParse);
+					return Field;
+				}
+			;
+
+			fParseField(); // Permissions
+			fParseField(); // ?
+			fParseField(); // User
+			fParseField(); // Group
+			fParseField(); // Size
+
+			CStr UnixSeconds = fParseField();
+			CStr NanoSeconds = fParseField();
+
+			auto FileTime = CTimeConvert::fs_FromUnixSeconds(UnixSeconds.f_ToInt(int64(0)));
+			FileTime.f_SetFraction(fp64(NanoSeconds.f_ToInt(int32(0))) / fp64(1'000'000'000.0));
+
+			if (!Newest.f_IsValid() || FileTime > Newest)
+				Newest = FileTime;
+		}
+
+		if (!Newest.f_IsValid())
+			return {};
+
+		return CTimeConvert::fs_FromUnixMilliseconds(CTimeConvert(Newest).f_UnixMilliseconds());
+	}
+
 	NConcurrency::TCFuture<CVersionManagerHelper::CPackageInfo> CVersionManagerHelper::f_GetPackageInfo(NStr::CStr const &_PackageFile) const
 	{
 		return g_DirectDispatch / [pInternal = mp_pInternal, _PackageFile]() -> TCFuture<CVersionManagerHelper::CPackageInfo>
@@ -470,38 +510,7 @@ namespace NMib::NCloud
 
 				auto ListStr = (co_await pState->m_Launch2(&CProcessLaunchActor::f_LaunchSimple, fg_Move(LaunchList))).f_GetStdOut();
 
-				CTime Newest;
-				for (auto &Line : ListStr.f_SplitLine<true>())
-				{
-					ch8 const *pParse = Line.f_GetStr();
-
-					auto fParseField = [&]() -> CStr
-						{
-							ch8 const *pStart = pParse;
-							fg_ParseNonWhiteSpaceAndSeparators(pParse, "");
-							CStr Field(pStart, pParse - pStart);
-							fg_ParseWhiteSpace(pParse);
-							return Field;
-						}
-					;
-
-					fParseField(); // Permissions
-					fParseField(); // ?
-					fParseField(); // User
-					fParseField(); // Group
-					fParseField(); // Size
-
-					CStr UnixSeconds = fParseField();
-					CStr NanoSeconds = fParseField();
-
-					auto FileTime = CTimeConvert::fs_FromUnixSeconds(UnixSeconds.f_ToInt(int64(0)));
-					FileTime.f_SetFraction(fp64(NanoSeconds.f_ToInt(int32(0))) / fp64(1'000'000'000.0));
-
-					if (!Newest.f_IsValid() || FileTime > Newest)
-						Newest = FileTime;
-				}
-
-				PackageInfo.m_VersionInfo.m_Time = CTimeConvert::fs_FromUnixMilliseconds(CTimeConvert(Newest).f_UnixMilliseconds());
+				PackageInfo.m_VersionInfo.m_Time = fs_GetNewestFileTime(ListStr);
 
 				co_return PackageInfo;
 			}
