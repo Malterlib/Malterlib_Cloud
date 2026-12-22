@@ -86,13 +86,18 @@ namespace NMib::NCloud::NAppManager
 			co_return Auditor.f_Exception(fg_Format("Application with name '{}' already exists", pApplication->m_Name));
 
 		// Reserve the application name before any add can write to its shared staging or install directories.
-		if (mp_AddingApplicationNames.f_FindEqual(pApplication->m_Name))
+		if (mp_AddingApplications.f_FindEqual(pApplication->m_Name))
 			co_return Auditor.f_Exception(fg_Format("Application with name '{}' is already being added", pApplication->m_Name));
 
-		mp_AddingApplicationNames[pApplication->m_Name];
-		auto AddingScope = g_OnScopeExit / [this, Name = pApplication->m_Name]
+		mp_AddingApplications[pApplication->m_Name] = pApplication;
+		auto fReleaseName = [this, Name = pApplication->m_Name, pApplication]
 			{
-				mp_AddingApplicationNames.f_Remove(Name);
+				mp_AddingApplications.f_Remove(Name);
+			}
+		;
+		auto AddingScope = g_OnScopeExit / [&]
+			{
+				fReleaseName();
 			}
 		;
 
@@ -104,7 +109,7 @@ namespace NMib::NCloud::NAppManager
 
 		auto CleanupDownload = g_BlockingActorSubscription / [pDownloadDirectory = State.m_pDownloadDirectory, pSucceeded = State.m_pDownloadSucceeded]
 			{
-				fsp_CleanUpDownload(*pDownloadDirectory, *pSucceeded);
+				fsp_CleanUpStagingDirectory(*pDownloadDirectory, *pSucceeded);
 			}
 		;
 
@@ -153,7 +158,21 @@ namespace NMib::NCloud::NAppManager
 		pApplication->m_bJustUpdated = true;
 		co_await (fp_UpdateApplicationJson(pApplication) % "Failed to save state" % Auditor);
 
-		CAppLaunchResult AppLaunchResult = co_await (fp_LaunchApp(pApplication, false) % "Failed to launch app. Will retry periodically" % Auditor);
+		// Once the application is saved, the saved state reserves its name. Release the add reservation before the launch waits so a forced
+		// removal and a new add can reuse the name.
+		AddingScope.f_Clear();
+		fReleaseName();
+
+		auto LaunchResult = co_await fp_LaunchApp(pApplication, false).f_Wrap();
+
+		if (pApplication->m_bDeleted)
+			co_return Auditor.f_Exception("The application was removed while it was being added");
+		else if (pApplication->m_bForceRemoving)
+			co_return Auditor.f_Exception("The application is being removed");
+		else if (!LaunchResult)
+			co_return Auditor.f_Exception("Failed to launch app. Will retry periodically: {}"_f << LaunchResult.f_GetExceptionStr());
+
+		CAppLaunchResult AppLaunchResult = fg_Move(*LaunchResult);
 
 		State.m_Params.m_fOnInfo("Application was successfully added");
 		Auditor.f_Info("Application added");
@@ -392,7 +411,7 @@ namespace NMib::NCloud::NAppManager
 		State.m_Params.m_fOnInfo(fg_Format("Downloading version '{}' from version managers", State.m_VersionID));
 		auto VersionInfo = co_await
 			(
-				fp_DownloadApplication(VersionManagerApplication, State.m_VersionID, DownloadDirectory) % "Failed to download application from version manager" % Auditor
+				fp_DownloadApplication(VersionManagerApplication, State.m_VersionID, DownloadDirectory, pApplication) % "Failed to download application from version manager" % Auditor
 			)
 		;
 		{
@@ -405,38 +424,38 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	// Deletes the download of an add. Blocks on the file system.
-	void CAppManagerActor::fsp_CleanUpDownload(CStr const &_DownloadDirectory, bool _bSucceeded)
+	// Delete this operation's staging directory. Delete the entire root only when the caller owns it exclusively. This call blocks on file
+	// I/O.
+	void CAppManagerActor::fsp_CleanUpStagingDirectory(CStr const &_Directory, bool _bOwnsRoot)
 	{
-		if (_DownloadDirectory.f_IsEmpty())
+		if (_Directory.f_IsEmpty())
 			return;
 
 		try
 		{
-			CStr DownloadRoot = CFile::fs_GetPath(_DownloadDirectory);
+			CStr Root = CFile::fs_GetPath(_Directory);
 
 			// Cleanup from a failed add can still be running when a later add removes the download root.
-			if (_bSucceeded)
+			if (_bOwnsRoot)
 			{
-				if (CFile::fs_FileExists(DownloadRoot))
-					CFile::fs_DeleteDirectoryRecursive(DownloadRoot);
+				if (CFile::fs_FileExists(Root))
+					CFile::fs_DeleteDirectoryRecursive(Root);
 
 				return;
 			}
 
-			if (CFile::fs_FileExists(_DownloadDirectory))
-				CFile::fs_DeleteDirectoryRecursive(_DownloadDirectory);
+			if (CFile::fs_FileExists(_Directory))
+				CFile::fs_DeleteDirectoryRecursive(_Directory);
 
-			// The name of the application is free again before the cleanup of a failed add runs, so a retry of the add can download into
-			// the root meanwhile. The root is removed only when it is empty. A retry that starts right as the root is removed fails and
-			// can be run again: administrators retry a failed add after it reported its failure.
-			if (CFile::fs_FileExists(DownloadRoot) && CFile::fs_FindFiles(DownloadRoot / "*", EFileAttrib_File | EFileAttrib_Directory).f_IsEmpty())
-				CFile::fs_DeleteDirectory(DownloadRoot);
+			// A retry or a new add after forced removal can reuse the root. Delete only this operation's subdirectory and remove the root
+			// only if empty. A retry creating the root at the same time can still fail.
+			if (CFile::fs_FileExists(Root) && CFile::fs_FindFiles(Root / "*", EFileAttrib_File | EFileAttrib_Directory).f_IsEmpty())
+				CFile::fs_DeleteDirectory(Root);
 		}
 		catch (CExceptionFile const &_Exception)
 		{
 			[[maybe_unused]] auto &Exception = _Exception;
-			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up version download: {}", Exception);
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up '{}': {}", _Directory, Exception);
 		}
 	}
 

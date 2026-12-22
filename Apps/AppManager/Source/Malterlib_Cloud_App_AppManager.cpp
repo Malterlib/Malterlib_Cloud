@@ -74,6 +74,19 @@ namespace NMib::NCloud::NAppManager
 		if (m_pApplication->m_bDeleted)
 			return DMibErrorInstance("Application has been deleted, aborting").f_ExceptionPointer();
 
+		// A forced removal can close the parent's encrypted storage while a child operation is suspended. Refuse work that would resume
+		// against its mount point.
+		if (m_pApplication->f_IsChildApp() && !m_pApplication->m_pParentApplication)
+			return DMibErrorInstance("The parent application has been deleted, aborting").f_ExceptionPointer();
+
+		if (m_pApplication->m_bForceRemoving || (m_pApplication->m_pParentApplication && m_pApplication->m_pParentApplication->m_bForceRemoving))
+			return DMibErrorInstance("The application is being removed, aborting").f_ExceptionPointer();
+
+		// Files and migrated data are in the directory of the parent that was removed. If a parent is added again with other storage, its children
+		// have to be installed again by hand.
+		if ((!m_bFilesInstalled || m_bMigrationPending) && f_IsParentReplaced())
+			return DMibErrorInstance("The parent application was replaced, aborting").f_ExceptionPointer();
+
 		if (m_bCancel)
 			return DMibErrorInstance("Update was cancelled").f_ExceptionPointer();
 
@@ -82,6 +95,36 @@ namespace NMib::NCloud::NAppManager
 			return DMibErrorInstance("AppManager stopped").f_ExceptionPointer();
 
 		return nullptr;
+	}
+
+	// Until the post-update script has run, the data does not match the new files
+	void CAppManagerActor::CUpdateApplicationState::f_SetFilesInstalled()
+	{
+		auto &Settings = m_pNewSettings ? *m_pNewSettings : m_pApplication->m_Settings;
+
+		m_bFilesInstalled = true;
+		m_bMigrationPending = !Settings.m_UpdateScripts.f_GetScript(EUpdateScript_PostUpdate).f_IsEmpty();
+	}
+
+	bool CAppManagerActor::CUpdateApplicationState::f_IsParentReplaced() const
+	{
+		return m_pInitialParent && m_pApplication->m_pParentApplication && m_pApplication->m_pParentApplication != m_pInitialParent.f_Get();
+	}
+
+	// Removing the parent only postpones the launch of an installed and migrated version, but an update that was cancelled must still fail
+	bool CAppManagerActor::CUpdateApplicationState::f_ContinuesWithoutParent() const
+	{
+		return !m_bCancel && m_pApplication->f_IsParentRemoved();
+	}
+
+	// Without a post-update script, an installed version is ready, and only its launch waits for a removed parent
+	CExceptionPointer CAppManagerActor::CUpdateApplicationState::f_CheckAbortInstalled()
+	{
+		auto &Settings = m_pNewSettings ? *m_pNewSettings : m_pApplication->m_Settings;
+		if (m_bFilesInstalled && f_ContinuesWithoutParent() && Settings.m_UpdateScripts.f_GetScript(EUpdateScript_PostUpdate).f_IsEmpty())
+			return nullptr;
+
+		return f_CheckAbort();
 	}
 
 	CAppManagerActor::CAppManagerActor()

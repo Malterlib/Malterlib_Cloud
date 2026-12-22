@@ -133,6 +133,21 @@ namespace NMib::NCloud::NAppManager
 
 #define DDebugAppTurnUpdateLogic 0
 
+	bool CAppManagerActor::fp_UpdateLostParent(CApplication const &_Application)
+	{
+		if (!_Application.f_IsChildApp())
+			return false;
+
+		for (auto &pUpdateWeak : mp_RunningUpdates)
+		{
+			auto pUpdate = pUpdateWeak.f_Lock();
+			if (pUpdate && pUpdate->m_pApplication.f_Get() == &_Application && (!pUpdate->m_bFilesInstalled || pUpdate->m_bMigrationPending) && pUpdate->f_IsParentReplaced())
+				return true;
+		}
+
+		return false;
+	}
+
 	TCFuture<void> CAppManagerActor::fp_Coordination_WaitForOurAppsTurnToUpdate(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState)
 	{
 		CRemoteApplicationWithTypeKey OurRemoteKey{*_pState->m_pApplication, _pState->m_bBypassCoordination};
@@ -157,6 +172,11 @@ namespace NMib::NCloud::NAppManager
 						for (auto &pApplication : mp_Applications)
 						{
 							auto &Application = *pApplication;
+
+							// The update of a child can be stuck after its parent was removed and must not hold up other applications
+							if (Application.f_IsRemoving() || fp_UpdateLostParent(Application))
+								continue;
+
 							FirstApplication.f_AddApplication
 								(
 									Application.m_WantUpdateStage
@@ -331,7 +351,7 @@ namespace NMib::NCloud::NAppManager
 						{
 							auto &Application = *pApplication;
 
-							if (!Application.m_Settings.m_bAutoUpdate)
+							if (!Application.m_Settings.m_bAutoUpdate || Application.f_IsRemoving() || fp_UpdateLostParent(Application))
 								continue;
 
 							if (RemoteKey != CRemoteApplicationWithTypeKey(Application, _pState->m_bBypassCoordination && pApplication == _pState->m_pApplication))
@@ -410,7 +430,7 @@ namespace NMib::NCloud::NAppManager
 						{
 							auto &Application = *pApplication;
 
-							if (!Application.m_Settings.m_bAutoUpdate)
+							if (!Application.m_Settings.m_bAutoUpdate || Application.f_IsRemoving() || fp_UpdateLostParent(Application))
 								continue;
 
 							if (RemoteKey != CRemoteApplicationWithTypeKey(Application, _pState->m_bBypassCoordination && pApplication == _pState->m_pApplication))

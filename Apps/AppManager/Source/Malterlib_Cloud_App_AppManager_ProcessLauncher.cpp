@@ -10,10 +10,41 @@ namespace NMib::NCloud::NAppManager
 {
 	using namespace NConcurrency;
 	using namespace NProcess;
+	using namespace NStr;
 
 	// Use a process group so shutdown can reach descendants. Callers must also check the earlier distributed app stopping flag
 	// where a late launch could leave partial work.
 	auto CProcessLauncherActor::f_LaunchEndedAtShutdown(CLaunch _Launch) -> TCFuture<CLaunchResult>
+	{
+		co_return co_await fp_LaunchEndedAtShutdown(fg_Move(_Launch), ++mp_iLaunch);
+	}
+
+	auto CProcessLauncherActor::f_LaunchCancelable(CLaunch _Launch, CStr _CancelID) -> TCFuture<CLaunchResult>
+	{
+		uint64 iLaunch = ++mp_iLaunch;
+		mp_CancelableLaunches[_CancelID] = iLaunch;
+		auto RemoveCancel = g_OnScopeExit / [this, _CancelID]
+			{
+				mp_CancelableLaunches.f_Remove(_CancelID);
+			}
+		;
+
+		co_return co_await fp_LaunchEndedAtShutdown(fg_Move(_Launch), iLaunch);
+	}
+
+	TCFuture<void> CProcessLauncherActor::f_CancelLaunch(CStr _CancelID)
+	{
+		auto *pLaunchID = mp_CancelableLaunches.f_FindEqual(_CancelID);
+		if (!pLaunchID)
+			co_return {};
+
+		if (auto *pLaunchActor = mp_LaunchesEndedAtShutdown.f_FindEqual(*pLaunchID))
+			co_await fg_TempCopy(*pLaunchActor)(&CProcessLaunchActor::f_TerminateProcessTree);
+
+		co_return {};
+	}
+
+	auto CProcessLauncherActor::fp_LaunchEndedAtShutdown(CLaunch _Launch, uint64 _iLaunch) -> TCFuture<CLaunchResult>
 	{
 		if (mp_bLaunchesEnded)
 			co_return DMibErrorInstance("The AppManager is shutting down");
@@ -23,11 +54,10 @@ namespace NMib::NCloud::NAppManager
 
 		TCActor<CProcessLaunchActor> LaunchActor = fg_ConstructActor<CProcessLaunchActor>();
 
-		uint64 iLaunch = ++mp_iLaunch;
-		mp_LaunchesEndedAtShutdown[iLaunch] = LaunchActor;
-		auto RemoveLaunch = g_OnScopeExit / [this, iLaunch]
+		mp_LaunchesEndedAtShutdown[_iLaunch] = LaunchActor;
+		auto RemoveLaunch = g_OnScopeExit / [this, _iLaunch]
 			{
-				mp_LaunchesEndedAtShutdown.f_Remove(iLaunch);
+				mp_LaunchesEndedAtShutdown.f_Remove(_iLaunch);
 			}
 		;
 

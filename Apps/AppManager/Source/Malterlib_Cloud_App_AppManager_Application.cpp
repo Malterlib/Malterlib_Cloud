@@ -36,11 +36,19 @@ namespace NMib::NCloud::NAppManager
 		fg_Move(m_StatusSensorReporter.m_fReportReadings).f_Destroy() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to destroy application status reporter");
 
 		m_bDeleted = true;
+		m_pDeletedFlag->f_Store(true);
 		m_pParentApplication = nullptr;
 		m_ChildrenLink.f_Unlink();
 		for (auto &Child : m_Children)
 			Child.m_pParentApplication = nullptr;
 		m_Children.f_Clear();
+
+		// A stop that waits for the stop of this application can be what that one waits for
+		{
+			auto OnStops = fg_Move(m_OnStops);
+			for (auto &OnStop : OnStops)
+				OnStop.f_SetResult();
+		}
 
 		{
 			auto OnOperationInProgressFinished = fg_Move(m_OnOperationInProgressFinished);
@@ -67,6 +75,17 @@ namespace NMib::NCloud::NAppManager
 			return true;
 
 		return m_bEncryptionOpened;
+	}
+
+	bool CAppManagerActor::CApplication::f_IsRemoving() const
+	{
+		return m_bDeleted || m_bForceRemoving || f_IsParentRemoved();
+	}
+
+	// The child of a removed parent stays registered and continues when the parent is added again
+	bool CAppManagerActor::CApplication::f_IsParentRemoved() const
+	{
+		return !m_bDeleted && !m_bForceRemoving && f_IsChildApp() && (!m_pParentApplication || m_pParentApplication->m_bForceRemoving);
 	}
 
 	bool CAppManagerActor::CApplication::f_IsChildApp() const
@@ -193,6 +212,10 @@ namespace NMib::NCloud::NAppManager
 					co_return DMibErrorInstance("Application was deleted while waiting for in progress operation to finish");
 			}
 		}
+
+		// A forced removal can end the current operation before deleting the application. Do not start a queued operation in its place.
+		if (_pApplication->m_bForceRemoving)
+			co_return DMibErrorInstance("Application is being deleted");
 
 		co_return _pApplication->f_SetInProgress(_Description);
 	}

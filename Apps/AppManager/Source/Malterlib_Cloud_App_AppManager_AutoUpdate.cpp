@@ -348,6 +348,14 @@ namespace NMib::NCloud::NAppManager
 				continue;
 			}
 
+			// An update of a child fails until its parent is added again, which checks the pending updates
+			if (pApplication->f_IsRemoving())
+			{
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "It or its parent is removed, reschedule '{}'", pApplication->m_Name);
+				bReschedule = true;
+				continue;
+			}
+
 			CAppManagerInterface::CApplicationUpdate Update;
 			Update.m_Version = VersionID.m_VersionID;
 			Update.m_Platform = pApplication->m_LastInstalledVersion.m_Platform;

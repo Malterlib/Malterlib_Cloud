@@ -21,8 +21,68 @@ namespace NMib::NCloud::NAppManager
 		return Return;
 	}
 
+	// The removal stops everything that depends on the application, also through other applications. Count that, since a launch that ends because of it
+	// can return after the application was added again. Returns the application and what it stops.
+	auto CAppManagerActor::CApplication::f_CountRemovalInDependents() -> TCVector<TCSharedPointer<CApplication>>
+	{
+		TCSet<CApplication *> Visited;
+		Visited[this];
+
+		TCVector<CApplication *> ToVisit = {this};
+		while (!ToVisit.f_IsEmpty())
+		{
+			auto pApplication = ToVisit.f_PopBack();
+
+			auto fVisit = [&](CApplication &_Stopped)
+				{
+					if (!Visited(&_Stopped).f_WasCreated())
+						return;
+
+					++_Stopped.m_nDependencyRemovals;
+					ToVisit.f_Insert(&_Stopped);
+				}
+			;
+
+			for (auto &pDependent : pApplication->f_GetDependents())
+				fVisit(*pDependent);
+
+			for (auto &Child : pApplication->m_Children)
+				fVisit(Child);
+		}
+
+		TCVector<TCSharedPointer<CApplication>> Stopped;
+		for (auto *pStopped : Visited)
+			Stopped.f_Insert(TCSharedPointer<CApplication>(fg_Explicit(pStopped)));
+
+		return Stopped;
+	}
+
+	// An update can add a dependency after the removal has looked for the applications that it stops.
+	bool CAppManagerActor::CApplication::f_IsStoppedByRemoval() const
+	{
+		if (m_nForcedRemovals)
+			return true;
+
+		for (auto &Dependency : m_Settings.m_Dependencies)
+		{
+			auto *pDependency = m_pThis->mp_Applications.f_FindEqual(Dependency);
+			if (pDependency && (*pDependency)->m_bForceRemoving)
+				return true;
+		}
+
+		return false;
+	}
+
 	bool CAppManagerActor::CApplication::f_DependenciesSatisfied(CStr &o_State, CAppManagerInterface::EStatusSeverity &o_Severity, bool &o_bNeedsEncryption) const
 	{
+		// The removal stops this application, but waits for other work first
+		if (f_IsStoppedByRemoval())
+		{
+			o_State = "An application that this one depends on is being removed";
+			o_Severity = CAppManagerInterface::EStatusSeverity_Error;
+			return false;
+		}
+
 		if (m_bPreventLaunch_User)
 		{
 			o_State = "Prevented launch because application was previously manually stopped";
@@ -50,6 +110,13 @@ namespace NMib::NCloud::NAppManager
 			{
 				o_State = "Parent application does not exist";
 				o_Severity = CAppManagerInterface::EStatusSeverity_Error;
+				return false;
+			}
+
+			if (m_pParentApplication->m_bForceRemoving)
+			{
+				o_State = "Parent application is being removed";
+				o_Severity = CAppManagerInterface::EStatusSeverity_Warning;
 				return false;
 			}
 
@@ -110,8 +177,10 @@ namespace NMib::NCloud::NAppManager
 		CAppManagerInterface::EStatusSeverity Severity;
 		bool bDependenciesSatisfied = Application.f_DependenciesSatisfied(Status, Severity, o_bNeedsEncryption);
 
+		// An operation on the child of a removed parent, or its stop, can be stuck and must not keep the initial startup from finishing. When
+		// the parent is added again before the other applications have started, the startup waits for the child again.
 		if (Application.f_IsInProgress())
-			return false;
+			return Application.f_IsParentRemoved();
 
 		// A launch while the application stops can reach its process before the stop does, and the stop then ends the launched process. A stop that
 		// failed while its launcher can still reach the process leaves the launch to the next stop that completes, which updates the dependencies,
@@ -122,7 +191,7 @@ namespace NMib::NCloud::NAppManager
 		if (Application.m_bPendingStop || bStopIncomplete)
 		{
 			Application.m_bAutoLaunchWaitsForStop = true;
-			return !Application.m_bPendingStop;
+			return !Application.m_bPendingStop || Application.f_IsParentRemoved();
 		}
 
 		if (!bDependenciesSatisfied)
@@ -175,18 +244,33 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		++mp_PendingAutoLaunches;
-		auto CleanupAutoLaunches = g_OnScopeExitActor / [this]
+		++Application.m_nPendingAutoLaunches;
+		auto CleanupAutoLaunches = g_OnScopeExitActor / [this, _pApplication]
 			{
+				// A removal already ended the count
+				if (!_pApplication->m_nPendingAutoLaunches)
+					return;
+
+				--_pApplication->m_nPendingAutoLaunches;
 				if (--mp_PendingAutoLaunches == 0)
 					fp_UpdateApplicationDependencies();
 			}
 		;
 
 		auto InProgressScope = Application.f_SetInProgress("AutoStartApp");
-		fp_LaunchApp(_pApplication, true) > [this, InProgressScope = fg_Move(InProgressScope), _pApplication, CleanupAutoLaunches](TCAsyncResult<CAppLaunchResult> &&_Result)
+		umint nDependencyRemovals = Application.m_nDependencyRemovals;
+		fp_LaunchApp(_pApplication, true) > [this, InProgressScope = fg_Move(InProgressScope), _pApplication, CleanupAutoLaunches, nDependencyRemovals]
+			(TCAsyncResult<CAppLaunchResult> &&_Result)
 			{
 				if (_Result)
 					return;
+
+				// The parent, or an application this one depends on, can already have been added again
+				if (_pApplication->f_IsRemoving() || _pApplication->m_nDependencyRemovals != nDependencyRemovals)
+				{
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "The launch of app '{}' ended because of a removal: {}", _pApplication->m_Name, _Result.f_GetExceptionStr());
+					return;
+				}
 
 				fp_InitialStartupFailed(_Result.f_GetException());
 

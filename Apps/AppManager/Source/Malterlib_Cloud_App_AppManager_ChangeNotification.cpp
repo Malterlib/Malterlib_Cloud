@@ -150,6 +150,10 @@ namespace NMib::NCloud::NAppManager
 
 	void CAppManagerActor::fp_SendAppChange_Status(CApplication const &_Application)
 	{
+		// Suppress status from operations that outlive forced removal so subscribers cannot recreate the removed application.
+		if (_Application.m_bDeleted)
+			return;
+
 		fp_ChangeNotifications_SendChanges
 			(
 				{
@@ -167,6 +171,9 @@ namespace NMib::NCloud::NAppManager
 
 	void CAppManagerActor::fp_SendAppChange_AddedOrChanged(CApplication const &_Application)
 	{
+		if (_Application.m_bDeleted)
+			return;
+
 		fp_ChangeNotifications_SendChanges
 			(
 				{

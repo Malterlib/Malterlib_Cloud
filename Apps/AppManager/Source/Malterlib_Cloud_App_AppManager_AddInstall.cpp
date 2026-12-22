@@ -59,7 +59,9 @@ namespace NMib::NCloud::NAppManager
 
 			UnpackSource = co_await
 				(
-					fp_PreparePackageSource(State.m_SourcePath, ArchiveUnpackDirectory, pApplication->m_Name, State.m_Params.m_fOnInfo) % "Failed to unpack application" % Auditor
+					fp_PreparePackageSource(State.m_SourcePath, ArchiveUnpackDirectory, pApplication->m_Name, State.m_Params.m_fOnInfo, pApplication)
+					% "Failed to unpack application"
+					% Auditor
 				)
 			;
 			if (UnpackSource.f_IsEmpty())

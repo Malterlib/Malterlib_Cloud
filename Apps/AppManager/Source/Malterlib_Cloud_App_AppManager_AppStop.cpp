@@ -104,6 +104,9 @@ namespace NMib::NCloud::NAppManager
 
 		for (auto &Download : mp_Downloads)
 		{
+			if (Download.m_ReceiveDestroy)
+				continue;
+
 			TCActor<CFileTransferReceive> Receive = Download.m_DownloadVersionReceive;
 			Download.m_ReceiveDestroy = fg_Move(Receive).f_Destroy();
 		}
@@ -116,7 +119,7 @@ namespace NMib::NCloud::NAppManager
 		for (auto &pUpdateWeak : mp_RunningUpdates)
 		{
 			auto pUpdate = pUpdateWeak.f_Lock();
-			if (!pUpdate)
+			if (!pUpdate || pUpdate->m_pApplication->m_bDeleted) // The name can belong to a new application
 				continue;
 
 			for (CStr Name = pUpdate->m_pApplication->m_Name; !Name.f_IsEmpty() && !UpdatingApplications.f_FindEqual(Name);)
@@ -273,9 +276,13 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	// A destroy can come before the stop of an application has ended, as the shutdown stops waiting for a graceful stop at its deadline, and the
-	// launcher of an in-process AppManager stops waiting for its stop. The terminations of host applications and the destroys end by the force-stop
-	// deadline of the shutdown, or of a destroy without one.
+	TCFuture<void> CAppManagerActor::fsp_TerminateLaunch(TCActor<CProcessLaunchActor> _Launch)
+	{
+		co_await _Launch(&CProcessLaunchActor::f_TerminateProcessTree);
+
+		co_return {};
+	}
+
 	TCFuture<void> CAppManagerActor::fp_Destroy_ForceStop()
 	{
 		CLogError LogError("Malterlib/Cloud/AppManager");

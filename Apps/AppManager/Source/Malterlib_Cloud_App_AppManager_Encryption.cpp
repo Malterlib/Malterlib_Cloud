@@ -68,6 +68,23 @@ namespace NMib::NCloud::NAppManager
 	}
 #endif
 
+	// Encrypted storage can't be set up or opened under the name until the returned scope ends.
+	COnScopeExitShared CAppManagerActor::fp_RegisterEncryptionClose(CStr const &_Name)
+	{
+		CStr DeviceOwner = _Name.f_LowerCase();
+		++mp_EncryptionCloses[DeviceOwner][_Name];
+
+		return g_OnScopeExitShared / [this, DeviceOwner, Name = _Name]
+			{
+				auto &Closes = mp_EncryptionCloses[DeviceOwner];
+				if (!--Closes[Name])
+					Closes.f_Remove(Name);
+				if (Closes.f_IsEmpty())
+					mp_EncryptionCloses.f_Remove(DeviceOwner);
+			}
+		;
+	}
+
 	TCFuture<void> CAppManagerActor::fp_ChangeEncryption(TCSharedPointer<CApplication> _pApplication, EEncryptOperation _Operation, bool _bForceOverwrite)
 	{
 		auto pEncryptionApplication = _pApplication;
@@ -94,6 +111,10 @@ namespace NMib::NCloud::NAppManager
 			if (pEncryptionApplication->m_bEncryptionOpened)
 				co_return {};
 		}
+
+		COnScopeExitShared EndClose;
+		if (_Operation == EEncryptOperation_Close)
+			EndClose = fp_RegisterEncryptionClose(pEncryptionApplication->m_Name);
 
 		CSymmetricKey Key;
 
@@ -123,6 +144,11 @@ namespace NMib::NCloud::NAppManager
 					)
 				;
 			}
+
+			// A forced removal can finish before an encryption script returns. Storage opened by that script may stay open until a later
+			// add closes it.
+			if (pEncryptionApplication->m_bDeleted || _pApplication->m_bDeleted || pEncryptionApplication->m_bForceRemoving || _pApplication->m_bForceRemoving)
+				co_return DMibErrorInstance("The application '{}' of the encrypted storage has been deleted"_f << pEncryptionApplication->m_Name);
 		}
 
 		ch8 const *pScript = nullptr;
@@ -165,12 +191,17 @@ namespace NMib::NCloud::NAppManager
 
 		if (_Operation == EEncryptOperation_Open || _Operation == EEncryptOperation_Setup)
 		{
+			// Before the wait for the monitor, so that a removal in the meantime closes the storage
+			fp_AppEncryptionStateChanged(pEncryptionApplication, true);
+
 			CHostMonitor::CMonitorPathOptions PathOptions;
 			PathOptions.m_Path = pEncryptionApplication->f_GetDirectory();
 			if (mp_pHostMonitor->f_Monitor())
-				pEncryptionApplication->m_DirectoryMonitorSubscription = co_await mp_pHostMonitor->f_Monitor()(&CHostMonitor::f_MonitorPath, PathOptions);
-
-			fp_AppEncryptionStateChanged(pEncryptionApplication, true);
+			{
+				auto Subscription = co_await mp_pHostMonitor->f_Monitor()(&CHostMonitor::f_MonitorPath, PathOptions);
+				if (pEncryptionApplication->m_bEncryptionOpened)
+					pEncryptionApplication->m_DirectoryMonitorSubscription = fg_Move(Subscription);
+			}
 		}
 		else if (_Operation == EEncryptOperation_Close)
 			fp_AppEncryptionStateChanged(pEncryptionApplication, false);

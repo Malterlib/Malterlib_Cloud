@@ -202,6 +202,8 @@ namespace NMib::NCloud::NAppManager
 		auto &Application = *_pState->m_pApplication;
 		Application.m_LastMigratedVersion = Application.m_LastInstalledVersion;
 		Application.m_LastMigratedVersionInfo = Application.m_LastInstalledVersionInfo;
+		_pState->m_bMigrationPending = false;
+		Application.m_bPreventLaunch_Update = false; // Set when the parent was removed at the end of the migration
 
 		Application.m_bJustUpdated = true;
 		if (Application.m_Settings.m_bSelfUpdateSource)
@@ -241,18 +243,9 @@ namespace NMib::NCloud::NAppManager
 		CStr BuggyTemporaryDirectoryRoot = State.m_pApplication->f_GetDirectory() / "{}";
 		CStr TemporaryDirectory = TemporaryDirectoryRoot / fg_FastRandomID();
 		State.m_TempraryPath = TemporaryDirectory;
-		State.m_TemporaryDirectoryCleanup = g_BlockingActorSubscription / [TemporaryDirectoryRoot]
+		State.m_TemporaryDirectoryCleanup = g_BlockingActorSubscription / [TemporaryDirectory, pDeleted = State.m_pApplication->m_pDeletedFlag]
 			{
-				try
-				{
-					if (CFile::fs_FileExists(TemporaryDirectoryRoot))
-						CFile::fs_DeleteDirectoryRecursive(TemporaryDirectoryRoot);
-				}
-				catch (CExceptionFile const &_Exception)
-				{
-					[[maybe_unused]] auto &Exception = _Exception;
-					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up temp unpack: {}", Exception);
-				}
+				fsp_CleanUpStagingDirectory(TemporaryDirectory, !pDeleted->f_Load());
 			}
 		;
 
@@ -287,7 +280,7 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
-		CStr UnpackSource = co_await fp_PreparePackageSource(State.m_SourcePath, TemporaryDirectory, State.m_pApplication->m_Name, State.m_fOnInfo);
+		CStr UnpackSource = co_await fp_PreparePackageSource(State.m_SourcePath, TemporaryDirectory, State.m_pApplication->m_Name, State.m_fOnInfo, State.m_pApplication);
 
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
@@ -356,6 +349,9 @@ namespace NMib::NCloud::NAppManager
 
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
+
+		if (!State.m_pApplication->m_Settings.m_UpdateScripts.f_GetScript(EUpdateScript_PreUpdate).f_IsEmpty())
+			State.m_bPreUpdateScriptStarted = true;
 
 		// The pre-update script prepares the installed version under its current account. The staged files can already belong to the next
 		// version's account.
@@ -434,36 +430,46 @@ namespace NMib::NCloud::NAppManager
 			}
 			State.m_pApplication->m_Files = State.m_Files;
 
-			co_await
-				(
-					g_Dispatch(BlockingActorCheckout) /
-					[
-						OutputDirectory = State.m_pApplication->f_GetDirectory()
-						, Files = fg_Move(InstalledFiles)
-						, pApplication = State.m_pApplication
-						, Settings = State.m_pNewSettings ? *State.m_pNewSettings : State.m_pApplication->m_Settings
-						, VersionInfo = State.m_pApplication->m_LastTriedInstalledVersionInfo
-						, pUniqueUserGroup = mp_pUniqueUserGroup
-						, fOnInfo = State.m_fOnInfo
-						, pAbort = mp_pAbortFileReplacements
-					]
-					{
-						fsp_UpdateApplicationFilePermissions
-							(
-								OutputDirectory
-								, pApplication
-								, Settings
-								, VersionInfo
-								, Files
-								, pUniqueUserGroup
-								, fOnInfo
-								, EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup
-								, pAbort.f_Get()
-							)
-						;
-					}
-				)
-			;
+			// A new application can already use the directory after a forced removal. A child whose parent is removed stays registered, so
+			// its new files are still recorded.
+			if (State.m_pApplication->m_bDeleted)
+				co_return DMibErrorInstance("Application has been deleted, aborting");
+
+			if (!State.m_pApplication->f_IsRemoving() && !State.f_IsParentReplaced())
+			{
+				co_await
+					(
+						g_Dispatch(BlockingActorCheckout) /
+						[
+							OutputDirectory = State.m_pApplication->f_GetDirectory()
+							, Files = fg_Move(InstalledFiles)
+							, pApplication = State.m_pApplication
+							, Settings = State.m_pNewSettings ? *State.m_pNewSettings : State.m_pApplication->m_Settings
+							, VersionInfo = State.m_pApplication->m_LastTriedInstalledVersionInfo
+							, pUniqueUserGroup = mp_pUniqueUserGroup
+							, fOnInfo = State.m_fOnInfo
+							, pAbort = mp_pAbortFileReplacements
+						]
+						{
+							fsp_UpdateApplicationFilePermissions
+								(
+									OutputDirectory
+									, pApplication
+									, Settings
+									, VersionInfo
+									, Files
+									, pUniqueUserGroup
+									, fOnInfo
+									, EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup
+									, pAbort.f_Get()
+								)
+							;
+						}
+					)
+				;
+				if (!State.f_IsParentReplaced())
+					State.f_SetFilesInstalled();
+			}
 		}
 
 		if (State.m_TemporaryDirectoryCleanup)
@@ -498,7 +504,7 @@ namespace NMib::NCloud::NAppManager
 
 			State.m_fOnInfo("Saving application state");
 
-			if (auto pException = State.f_CheckAbort())
+			if (auto pException = State.f_CheckAbortInstalled())
 				EventResult.f_SetException(fg_Move(pException));
 			else
 				EventResult = co_await fp_OnUpdateEvent(_pState, EUpdateStage::EUpdateStage_SaveApplicationState, {}).f_Wrap();
@@ -526,7 +532,7 @@ namespace NMib::NCloud::NAppManager
 
 		// If notification failed or the operator cancelled before this check, keep launches blocked across restarts. Shutdown lets a
 		// replacement already in progress finish, subject to the deadline.
-		if (EventResult && !State.f_CheckAbort())
+		if (EventResult && !State.f_CheckAbortInstalled())
 			State.m_pApplication->m_bPreventLaunch_Update = false;
 
 		co_await fp_UpdateApplicationJson(State.m_pApplication);
@@ -541,12 +547,12 @@ namespace NMib::NCloud::NAppManager
 	{
 		auto &State = *_pState;
 
-		if (auto pException = State.f_CheckAbort())
+		if (auto pException = State.f_CheckAbortInstalled())
 			co_return pException;
 
 		co_await fp_OnUpdateEvent(_pState, EUpdateStage::EUpdateStage_PostUpdateScript, {});
 
-		if (auto pException = State.f_CheckAbort())
+		if (auto pException = State.f_CheckAbortInstalled())
 			co_return pException;
 
 		auto ScriptResult = co_await fp_RunUpdateScript
@@ -574,11 +580,31 @@ namespace NMib::NCloud::NAppManager
 	{
 		auto &State = *_pState;
 
+		// The new version is installed and migrated, so removing the parent only postpones the launch until the parent is added again
+		auto fPostponeLaunch = [&]() -> bool
+			{
+				if (!State.f_ContinuesWithoutParent() || State.m_pApplication->m_Settings.m_bSelfUpdateSource)
+					return false;
+
+				State.m_fOnInfo("Launch postponed because the parent application was removed");
+				State.m_bLaunchPostponed = true;
+				State.m_pApplication->m_bAutoStart = true;
+
+				return true;
+			}
+		;
+
+		if (fPostponeLaunch())
+			co_return false;
+
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
 		State.m_fOnInfo("Launching updated application");
 		co_await fp_OnUpdateEvent(_pState, EUpdateStage::EUpdateStage_StartNewApp, {});
+
+		if (fPostponeLaunch())
+			co_return false;
 
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
@@ -599,14 +625,44 @@ namespace NMib::NCloud::NAppManager
 			fp_SetAppLaunchStatus(State.m_pApplication, Message, Severity);
 
 			State.m_pApplication->m_bAutoStart = true;
+			if (State.m_pApplication->f_IsStoppedByRemoval())
+				State.m_bLaunchPostponed = true;
 
 			co_return false;
 		}
 
-		CAppLaunchResult AppLaunchResult = co_await fp_LaunchApp(State.m_pApplication, false);
+		State.m_nLaunchDependencyRemovals = State.m_pApplication->m_nDependencyRemovals;
+		auto LaunchResult = co_await fp_LaunchApp(State.m_pApplication, false).f_Wrap();
+		bool bLaunchFailed = !LaunchResult || !LaunchResult->m_StartupError.f_IsEmpty();
+		if (bLaunchFailed && fPostponeLaunch())
+			co_return false;
+
+		// The removal of a dependency stops this application, which doesn't make the installed version a failed one
+		if
+		(
+			bLaunchFailed
+			&& State.m_pApplication->m_nDependencyRemovals != State.m_nLaunchDependencyRemovals
+			&& !State.m_pApplication->m_Settings.m_bSelfUpdateSource
+			&& !State.f_CheckAbort()
+		)
+		{
+			State.m_fOnInfo("Launch postponed because an application it depends on was removed");
+			State.m_bLaunchPostponed = true;
+			State.m_pApplication->m_bAutoStart = true;
+
+			co_return false;
+		}
+
+		if (!LaunchResult)
+			co_return LaunchResult.f_GetException();
+
+		CAppLaunchResult AppLaunchResult = fg_Move(*LaunchResult);
 
 		if (!AppLaunchResult.m_StartupError.f_IsEmpty())
 		{
+			if (State.m_pApplication->f_IsRemoving())
+				co_return DMibErrorInstance(AppLaunchResult.m_StartupError);
+
 			fp_RunUpdateScript
 				(
 					State.m_pApplication
@@ -633,12 +689,22 @@ namespace NMib::NCloud::NAppManager
 	{
 		auto &State = *_pState;
 
-		if (auto pException = State.f_CheckAbort())
+		// The update of a child has finished also when its parent is being removed
+		auto fCheckAbort = [&]() -> CExceptionPointer
+			{
+				if (State.f_ContinuesWithoutParent())
+					return nullptr;
+
+				return State.f_CheckAbort();
+			}
+		;
+
+		if (auto pException = fCheckAbort())
 			co_return pException;
 
 		co_await fp_OnUpdateEvent(_pState, EUpdateStage::EUpdateStage_PostLaunch, {});
 
-		if (auto pException = State.f_CheckAbort())
+		if (auto pException = fCheckAbort())
 			co_return pException;
 
 		TCAsyncResult<void> ScriptResult = co_await fp_RunUpdateScript
@@ -657,6 +723,9 @@ namespace NMib::NCloud::NAppManager
 
 		if (!ScriptResult)
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Post launch script failed: {}", ScriptResult.f_GetExceptionStr());
+
+		if (State.m_pApplication->m_bDeleted || State.m_pApplication->m_bForceRemoving)
+			co_return DMibErrorInstance("The application is being removed, aborting");
 
 		co_await fp_OnUpdateEvent(_pState, EUpdateStage::EUpdateStage_Finished, {}).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed waiting for finished event");
 

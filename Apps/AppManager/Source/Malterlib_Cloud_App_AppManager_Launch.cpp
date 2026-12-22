@@ -42,6 +42,9 @@ namespace NMib::NCloud::NAppManager
 		if (!_pApplication->m_ProcessLaunch.f_IsOfType<void>() || _pApplication->m_bLaunched)
 			co_return DMibErrorInstance("Application is already launched");
 
+		if (_pApplication->m_bDeleted || _pApplication->m_bForceRemoving)
+			co_return DMibErrorInstance("Application deleted");
+
 		CStr Status;
 		CAppManagerInterface::EStatusSeverity Severity;
 		bool bNeedsEncryption = false;
@@ -84,6 +87,13 @@ namespace NMib::NCloud::NAppManager
 
 				co_return Result.f_GetException();
 			}
+
+			// Recheck on resume because a forced removal can begin or finish while this launch waits
+			if (_pApplication->f_IsRemoving())
+				co_return DMibErrorInstance("Application deleted");
+
+			if (_pApplication->m_bStopped)
+				co_return DMibErrorInstance("Application was stopped while opening its encrypted storage");
 		}
 
 		auto &Application = *_pApplication;
@@ -106,6 +116,12 @@ namespace NMib::NCloud::NAppManager
 
 			Application.m_Settings.m_AppManagerVersion = mcp_CurrentAppMangerVersion;
 			co_await fp_UpdateApplicationJson(_pApplication);
+
+			if (_pApplication->f_IsRemoving())
+				co_return DMibErrorInstance("Application deleted");
+
+			if (_pApplication->m_bStopped)
+				co_return DMibErrorInstance("Application was stopped while its settings were upgraded");
 		}
 
 		// Check immediately before launching because an application that starts after shutdown collects its stop list could escape both

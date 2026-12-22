@@ -1,6 +1,7 @@
 // Copyright © Unbroken AB
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <Mib/Concurrency/LogError>
 #include "Malterlib_Cloud_App_AppManager.h"
 
 namespace NMib::NCloud::NAppManager
@@ -48,8 +49,16 @@ namespace NMib::NCloud::NAppManager
 		if (_Flags & EStopFlag_AutoStart)
 			_pApplication->m_bAutoStart = true;
 
-		while (_pApplication->m_bPendingStop)
+		while (_pApplication->m_bPendingStop && !_pApplication->m_bDeleted)
 			co_await _pApplication->m_OnStops.f_Insert().f_Future();
+
+		// A stop resumed after forced removal can refer to an application whose dependents now belong to a replacement. Leave them alone.
+		if (_pApplication->m_bDeleted)
+		{
+			fg_Move(SaveStateFuture) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to save the state of application '{}'"_f << _pApplication->m_Name);
+
+			co_return 0;
+		}
 
 		_pApplication->m_bPendingStop = true;
 
@@ -87,10 +96,16 @@ namespace NMib::NCloud::NAppManager
 			if (!StopResult)
 				co_return DMibErrorInstance(fg_Format("Error stopping process, cannot close encryption: {}", StopResult.f_GetExceptionStr()));
 
-			if (_pApplication->m_bDeleted)
+			if (_pApplication->m_bDeleted || _pApplication->m_bStopClosesEncryption)
+			{
+				bSuccessfulStop = true;
 				co_return 0;
+			}
 
+			_pApplication->m_bStopClosesEncryption = true;
 			auto CloseEncryptionResult = co_await _pApplication->f_CloseEncryption(*StopResult).f_Wrap();
+			_pApplication->m_bStopClosesEncryption = false;
+
 			if (!CloseEncryptionResult)
 				DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Error closing encryption: {}", CloseEncryptionResult.f_GetExceptionStr());
 

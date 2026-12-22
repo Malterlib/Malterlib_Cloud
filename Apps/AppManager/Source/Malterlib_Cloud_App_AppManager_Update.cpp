@@ -240,7 +240,11 @@ namespace NMib::NCloud::NAppManager
 	{
 		auto &State = *_pState;
 
-		if (!State.m_pApplication->m_bDeleted && State.m_bUnencrypted)
+		// Refuse to start a script once removal can close the encrypted storage that script would keep busy, or against the storage of another parent.
+		if (State.m_pApplication->f_IsRemoving() || State.f_IsParentReplaced())
+			co_return {};
+
+		if (!State.m_pApplication->m_bDeleted && !State.m_pApplication->m_bForceRemoving && State.m_bUnencrypted)
 		{
 			auto ScriptResult = co_await fp_RunUpdateScript
 				(
@@ -382,6 +386,7 @@ namespace NMib::NCloud::NAppManager
 		auto [EventResult, ScriptResult] = co_await ((fp_OnUpdateEvent(pState, EUpdateStage::EUpdateStage_Failed, Error) + fp_UpdateApplication_RunErrorScript(pState, Error)).f_Wrap());
 
 		fg_Move(EventResult) > fg_LogError("Malterlib/Cloud/AppManager", "Error sending failed event notification");
+
 		fg_Move(ScriptResult) > fg_LogError("Malterlib/Cloud/AppManager", "Error running error script");
 
 		co_return Auditor.f_Exception(Error);

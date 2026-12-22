@@ -3,12 +3,18 @@
 
 #include <Mib/Encoding/JsonShortcuts>
 #include <Mib/Concurrency/AsyncDestroy>
+#include <Mib/Concurrency/LogError>
 #include <Mib/Cryptography/RandomID>
 #include "Malterlib_Cloud_App_AppManager.h"
 
 namespace NMib::NCloud::NAppManager
 {
 	NConcurrency::TCFuture<void> CAppManagerActor::CAppManagerInterfaceImplementation::f_Remove(NStr::CStr _Name)
+	{
+		co_return co_await f_RemoveInternal(fg_Move(_Name), false);
+	}
+
+	NConcurrency::TCFuture<void> CAppManagerActor::CAppManagerInterfaceImplementation::f_RemoveInternal(NStr::CStr _Name, bool _bForce)
 	{
 		auto pThis = m_pThis;
 		auto Auditor = pThis->f_Auditor();
@@ -30,21 +36,144 @@ namespace NMib::NCloud::NAppManager
 		if (!pApplication)
 			co_return Auditor.f_Exception(fg_Format("No such application '{}'", _Name));
 
-		auto pRemovingApplication = *pApplication;
+		auto pApplicationPtr = *pApplication;
 
-		auto InProgressScope = co_await (pThis->fp_SetInProgressWithWait(pRemovingApplication, "Remove") % Auditor);
+		CActorSubscription InProgressScope;
+		if (!_bForce)
+			InProgressScope = co_await (pThis->fp_SetInProgressWithWait(pApplicationPtr, "Remove") % Auditor);
+		else
+		{
+			if (pApplicationPtr->m_bForceRemoving)
+				co_return Auditor.f_Exception(fg_Format("Application '{}' is already being removed", _Name));
+
+			// Forced removal skips the operation wait. File work already dispatched can still write to a directory reused by a later add.
+			pApplicationPtr->m_bPreventLaunch_User = true;
+			pApplicationPtr->m_bForceRemoving = true;
+			pApplicationPtr->f_AbortPendingLaunches();
+
+			// The children stop too, and what waits for their start would otherwise continue at a later start
+			for (auto &Child : pApplicationPtr->m_Children)
+				Child.f_AbortPendingLaunches();
+		}
+
+		TCVector<TCSharedPointer<CApplication>> Stopped;
+		auto EndForceRemoving = g_OnScopeExit / [pThis, pApplicationPtr, _bForce, &Stopped]
+			{
+				if (!_bForce)
+					return;
+
+				for (auto &pStopped : Stopped)
+					--pStopped->m_nForcedRemovals;
+
+				pApplicationPtr->m_bForceRemoving = false;
+
+				// Launches and updates waited for the end of the removal
+				pThis->fp_UpdateApplicationDependencies();
+			}
+		;
+
+		// Another removal can release the name while this one waits, before it closes the storage
+		COnScopeExitShared EndClose;
+		if (_bForce && !pApplicationPtr->m_Settings.m_EncryptionStorage.f_IsEmpty())
+			EndClose = pThis->fp_RegisterEncryptionClose(_Name);
+
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
-		if (CStr Error = pThis->fp_GetApplicationStopErrors(co_await pRemovingApplication->f_Stop(EStopFlag_CloseEncryption).f_Wrap(), _Name); !Error.f_IsEmpty())
-			Auditor.f_Warning(Error);
+		Stopped = pApplicationPtr->f_CountRemovalInDependents();
+
+		if (_bForce)
+		{
+			// A launch before the stop would not be noticed by updates that wait for the application
+			for (auto &pStopped : Stopped)
+				++pStopped->m_nForcedRemovals;
+
+			co_await pThis->fp_AbortWorkOfRemovedApplications(Stopped);
+		}
+
+		auto StopFuture = pApplicationPtr->f_Stop(EStopFlag_CloseEncryption);
+		if (_bForce)
+			StopFuture = fg_Move(StopFuture).f_Timeout(30.0, "Timed out stopping the application during forced removal");
+
+		auto StopResult = co_await fg_Move(StopFuture).f_Wrap();
+		if (CStr StopError = pThis->fp_GetApplicationStopErrors(StopResult, _Name); !StopError.f_IsEmpty())
+			Auditor.f_Warning(StopError);
+
+		if (_bForce && !StopResult && pApplicationPtr->m_ProcessLaunch.f_IsOfType<TCActor<CDistributedAppInProcessActor>>())
+		{
+			auto InProcessLaunch = pApplicationPtr->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>();
+
+			// Without the deadline, the launcher waits for the stop that is already running
+			InProcessLaunch(&CDistributedAppInProcessActor::f_SetDestroyDeadline, NTime::CStopwatch{true}, 5.0)
+				> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to limit the time to end an application in this process")
+			;
+			co_await fg_Move(InProcessLaunch).f_Destroy().f_Timeout(10.0, "Timed out ending the application").f_Wrap()
+				> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end an application in this process that is removed")
+			;
+		}
+
+		// Terminate the process while its launcher is still available. A stop that resumes after removal cannot take responsibility for
+		// backup or encryption cleanup.
+		if (_bForce && !StopResult && pApplicationPtr->m_ProcessLaunch.f_IsOfType<TCActor<CDistributedAppInterfaceLaunchActor>>())
+		{
+			co_await fg_TempCopy(pApplicationPtr->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInterfaceLaunchActor>>())
+				(&CProcessLaunchActor::f_TerminateProcessTree)
+				.f_Timeout(10.0, "Timed out terminating the application")
+				.f_Wrap()
+				> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to terminate an application that is removed")
+			;
+
+			NTime::CStopwatch Waited{true};
+			constexpr fp64 c_MaxWait = 10.0;
+			while (pApplicationPtr->m_bPendingStop)
+			{
+				fp64 TimeLeft = c_MaxWait - Waited.f_GetTime();
+				if (TimeLeft < 0.001)
+					break;
+
+				co_await pApplicationPtr->m_OnStops.f_Insert().f_Future().f_Timeout(TimeLeft, "Timed out waiting for the stop of the application").f_Wrap()
+					> fg_LogWarning("Malterlib/Cloud/AppManager", "Waiting for the application stop failed during forced removal")
+				;
+			}
+		}
+
+		if (_bForce && !StopResult && pApplicationPtr->m_bEncryptionOpened && !pApplicationPtr->m_bStopClosesEncryption)
+		{
+			pApplicationPtr->m_bStopClosesEncryption = true;
+
+			if (pApplicationPtr->m_BackupClient)
+			{
+				co_await fg_Move(pApplicationPtr->m_BackupClient).f_Destroy().f_Timeout(10.0, "Timed out stopping the backup").f_Wrap()
+					> fg_LogError("Malterlib/Cloud/AppManager", "Failed to stop the application's backup during forced removal")
+				;
+			}
+
+			auto CloseResult = co_await pApplicationPtr->f_CloseEncryption(0).f_Timeout(30.0, "Timed out closing the encrypted storage").f_Wrap();
+			pApplicationPtr->m_bStopClosesEncryption = false;
+
+			if (!CloseResult)
+				Auditor.f_Warning(fg_Format("Encrypted storage for application '{}' may still be open. {}", _Name, CloseResult.f_GetExceptionStr()));
+		}
 
 		pApplication = pThis->mp_Applications.f_FindEqual(_Name);
-		if (!pApplication)
-			co_return Auditor.f_Exception(fg_Format("No such application '{}'", _Name));
+		if (!pApplication || *pApplication != pApplicationPtr)
+			co_return Auditor.f_Exception(fg_Format("Application '{}' was removed while it stopped", _Name));
 
-		auto pApplicationPtr = *pApplication;
+		// A launch that is stuck would keep the initial startup from finishing, which automatic updates wait for after a self-update
+		pThis->mp_PendingAutoLaunches -= fg_Exchange(pApplicationPtr->m_nPendingAutoLaunches, umint(0));
+		for (auto &Child : pApplicationPtr->m_Children)
+			pThis->mp_PendingAutoLaunches -= fg_Exchange(Child.m_nPendingAutoLaunches, umint(0));
+
 		(*pApplication)->f_Delete();
 		pThis->mp_Applications.f_Remove(_Name);
+
+		// End backup here if the stop is still waiting so it cannot continue against a new application with the same name.
+		if (pApplicationPtr->m_BackupClient)
+			fg_Move(pApplicationPtr->m_BackupClient).f_Destroy() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to stop the backup of a removed application");
+
+		// Recheck dependencies explicitly because forced removal skips the application operation that normally triggers the check.
+		if (_bForce)
+			pThis->fp_UpdateApplicationDependencies();
+
 		pThis->fp_SendRemovedAppToRemoteAppManagers(pApplicationPtr);
 		pThis->fp_SendAppChange_Removed(*pApplicationPtr);
 		pThis->fp_UpdateLimits();
@@ -56,7 +185,10 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		co_await pThis->mp_pRebootPrevention->f_RemoveApplication(_Name);
-		co_await (pThis->mp_State.m_StateDatabase.f_Save() % "Failed to save state" % Auditor);
+
+		auto SaveResult = co_await pThis->mp_State.m_StateDatabase.f_Save().f_Wrap();
+		if (!SaveResult)
+			co_return Auditor.f_Exception("Failed to save state: {}"_f << SaveResult.f_GetExceptionStr());
 
 		Auditor.f_Info(fg_Format("Removed application '{}'", _Name));
 
@@ -69,9 +201,12 @@ namespace NMib::NCloud::NAppManager
 	TCFuture<uint32> CAppManagerActor::fp_CommandLine_RemoveApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
 	{
 		CStr ApplicationName = _Params["Name"].f_String();
-		fp_ReportInProgress(_pCommandLine, ApplicationName);
+		bool bForce = _Params.f_GetMemberValue("Force", false).f_Boolean();
 
-		co_await mp_AppManagerInterface.m_Actor(&CAppManagerInterfaceImplementation::f_Remove, _Params["Name"].f_String());
+		if (!bForce)
+			fp_ReportInProgress(_pCommandLine, ApplicationName);
+
+		co_await mp_AppManagerInterface.m_Actor(&CAppManagerInterfaceImplementation::f_RemoveInternal, ApplicationName, bForce);
 
 		co_return 0;
 	}

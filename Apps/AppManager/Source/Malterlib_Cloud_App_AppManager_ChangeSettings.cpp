@@ -185,6 +185,9 @@ namespace NMib::NCloud::NAppManager
 
 		co_await fp_ChangeSettings_FindChanges(pState);
 
+		if (Application.m_bDeleted)
+			co_return Auditor.f_Exception("Application has been deleted, aborting");
+
 #ifdef DPlatformFamily_Windows
 		if (!State.m_NewSettings.m_RunAsUser.f_IsEmpty() && ((State.m_ChangedSettings & EApplicationSetting_RunAsUser) || State.m_NewSettings.m_RunAsUserPassword.f_IsEmpty()))
 		{
@@ -352,6 +355,9 @@ namespace NMib::NCloud::NAppManager
 		State.m_Params.m_fOnInfo("Saving application state");
 		co_await (fp_UpdateApplicationJson(pApplication) % "Failed to save application state" % Auditor);
 
+		if (Application.m_bDeleted)
+			co_return Auditor.f_Exception("Application has been deleted, aborting");
+
 		if (State.m_ChangedSettings & EApplicationSetting_BackupEnabled)
 		{
 			if (Application.m_Settings.m_bBackupEnabled)
@@ -376,7 +382,7 @@ namespace NMib::NCloud::NAppManager
 			(
 				[&]() -> CExceptionPointer
 				{
-					if (pApplication->m_bDeleted)
+					if (pApplication->f_IsRemoving())
 						return Auditor.f_Exception("Application has been deleted, aborting");
 
 					return {};

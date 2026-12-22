@@ -34,7 +34,7 @@ namespace NMib::NCloud::NAppManager
 		return "Unknown";
 	}
 
-	TCFuture<void> CAppManagerActor::fp_RunBashScript(CUpdateScriptLaunch _Script, NStr::CStrSecure _RunAsUserPassword)
+	TCFuture<void> CAppManagerActor::fp_RunBashScript(CUpdateScriptLaunch _Script, NStr::CStrSecure _RunAsUserPassword, TCSharedPointer<CApplication> _pApplication, bool _bPostLaunch)
 	{
 		struct CState
 		{
@@ -43,12 +43,14 @@ namespace NMib::NCloud::NAppManager
 				m_bReplied = true;
 				fg_Move(m_LaunchActor).f_Destroy().f_DiscardResult();
 				m_AbortRegistration.f_Clear();
+				m_RemovalRegistration.f_Clear();
 			}
 
 			TCPromise<void> m_Promise;
 			TCActor<CProcessLaunchActor> m_LaunchActor;
 			CActorSubscription m_LaunchSubscription;
 			CActorSubscription m_AbortRegistration;
+			CActorSubscription m_RemovalRegistration;
 			CStr m_ErrorOutput;
 			CStr m_StdOutput;
 			CStr m_AllOutput;
@@ -81,21 +83,47 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		// End the script's process group. A child left running can keep the script's output open after bash exits.
+		auto fAbort = [pState, fReportError](CStr const &_Reason) -> TCFuture<void>
+			{
+				if (!pState->m_LaunchActor)
+				{
+					fReportError(_Reason);
+					return g_Void;
+				}
+
+				TCFuture<void> Terminated = fsp_TerminateLaunch(pState->m_LaunchActor);
+				fReportError(_Reason);
+
+				return fg_Move(Terminated);
+			}
+		;
+
 		pState->m_AbortRegistration = mp_Shutdown.f_RegisterAbort
 			(
-				[pState, fReportError]
+				[fAbort]
 				{
-					if (pState->m_LaunchActor)
-					{
-						fg_TempCopy(pState->m_LaunchActor)(&CProcessLaunchActor::f_TerminateProcessTree)
-							> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end the update script at shutdown")
-						;
-					}
-
-					fReportError("The AppManager is shutting down");
+					fAbort("The AppManager is shutting down") > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end the update script at shutdown");
 				}
 			)
 		;
+
+		if (_pApplication)
+		{
+			uint64 iProcess = ++mp_iRunningUpdateProcess;
+			auto &RunningProcess = mp_RunningUpdateProcesses[iProcess];
+			RunningProcess.m_pApplication = _pApplication;
+			RunningProcess.m_bPostLaunch = _bPostLaunch;
+			RunningProcess.m_fAbort = [fAbort]() -> TCFuture<void>
+				{
+					return fAbort("The application is being removed");
+				}
+			;
+			pState->m_RemovalRegistration = g_ActorSubscription / [this, iProcess]
+				{
+					mp_RunningUpdateProcesses.f_Remove(iProcess);
+				}
+			;
+		}
 
 		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "[{}] Launch update script", Description);
 
@@ -219,6 +247,10 @@ namespace NMib::NCloud::NAppManager
 		if (Script.f_IsEmpty())
 			co_return {};
 
+		// The removal has already ended the running scripts, and a new one could keep the storage busy
+		if (_pApplication->f_IsRemoving() || fp_UpdateLostParent(*_pApplication))
+			co_return DMibErrorInstance("Cannot run update script: application '{}' or its parent was removed"_f << _pApplication->m_Name);
+
 		CUpdateScriptLaunch ScriptLaunch;
 		ScriptLaunch.m_Description = fg_Format("{}/{}", _pApplication->m_Name, _pApplication->m_Settings.m_UpdateScripts.f_GetName(_Script));
 		ScriptLaunch.m_Script = Script;
@@ -302,9 +334,9 @@ namespace NMib::NCloud::NAppManager
 		ScriptLaunch.m_RunAsGroup = fp_GetRunAsGroup(_pApplication->m_Settings);
 
 #ifdef DPlatformFamily_Windows
-		co_return co_await fp_RunBashScript(fg_Move(ScriptLaunch), _pApplication->m_Settings.m_RunAsUserPassword);
+		co_return co_await fp_RunBashScript(fg_Move(ScriptLaunch), _pApplication->m_Settings.m_RunAsUserPassword, _pApplication, _Script == EUpdateScript_PostLaunch);
 #else
-		co_return co_await fp_RunBashScript(fg_Move(ScriptLaunch));
+		co_return co_await fp_RunBashScript(fg_Move(ScriptLaunch), {}, _pApplication, _Script == EUpdateScript_PostLaunch);
 #endif
 	}
 }

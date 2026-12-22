@@ -14,6 +14,37 @@ namespace NMib::NCloud::NAppManager
 		co_return co_await mp_Shutdown.f_Launcher()(&CProcessLauncherActor::f_LaunchEndedAtShutdown, fg_Move(_Launch));
 	}
 
+	// A forced removal of the application ends the program, as does shutdown
+	auto CAppManagerActor::fp_LaunchForApplication(CProcessLaunchActor::CSimpleLaunch _Launch, TCSharedPointer<CApplication> _pApplication)
+		-> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
+	{
+		if (mp_State.m_bStoppingApp || mp_Shutdown.f_RefusesLaunches())
+			co_return DMibErrorInstance("The AppManager is shutting down");
+
+		if (_pApplication && (_pApplication->f_IsRemoving() || fp_UpdateLostParent(*_pApplication)))
+			co_return DMibErrorInstance("The application is being removed");
+
+		CStr LaunchID = fg_RandomID();
+		uint64 iProcess = ++mp_iRunningUpdateProcess;
+		if (_pApplication)
+		{
+			auto &RunningProcess = mp_RunningUpdateProcesses[iProcess];
+			RunningProcess.m_pApplication = _pApplication;
+			RunningProcess.m_fAbort = [this, LaunchID]() -> TCFuture<void>
+				{
+					return mp_Shutdown.f_Launcher()(&CProcessLauncherActor::f_CancelLaunch, LaunchID);
+				}
+			;
+		}
+		auto RemoveProcess = g_OnScopeExit / [this, iProcess]
+			{
+				mp_RunningUpdateProcesses.f_Remove(iProcess);
+			}
+		;
+
+		co_return co_await mp_Shutdown.f_Launcher()(&CProcessLauncherActor::f_LaunchCancelable, fg_Move(_Launch), LaunchID);
+	}
+
 	CStr CAppManagerActor::fsp_FindPackageArchive(CStr const &_Source)
 	{
 		if (!CFile::fs_FileExists(_Source, EFileAttrib_Directory))
@@ -27,7 +58,15 @@ namespace NMib::NCloud::NAppManager
 	}
 
 	// An empty result tells the caller to use the extracted destination. The caller owns cleanup if extraction stops partway.
-	TCFuture<CStr> CAppManagerActor::fp_PreparePackageSource(CStr _Source, CStr _ArchiveDestination, CStr _ApplicationName, TCFunction<void (CStr const &_Info)> _fOnInfo)
+	auto CAppManagerActor::fp_PreparePackageSource
+		(
+			CStr _Source
+			, CStr _ArchiveDestination
+			, CStr _ApplicationName
+			, TCFunction<void (CStr const &_Info)> _fOnInfo
+			, TCSharedPointer<CApplication> _pUpdatedApplication
+		)
+		-> TCFuture<CStr>
 	{
 		CStr Archive;
 		{
@@ -62,7 +101,7 @@ namespace NMib::NCloud::NAppManager
 
 		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "[{}] Extracting application", _ApplicationName);
 
-		auto Result = co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(Launch)).f_Wrap();
+		auto Result = co_await fp_LaunchForApplication(fg_Move(Launch), _pUpdatedApplication).f_Wrap();
 		if (!Result)
 			co_return DMibErrorInstance("[{}] Failed to extract application package. {}"_f << _ApplicationName << Result.f_GetExceptionStr());
 
@@ -72,7 +111,7 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	auto CAppManagerActor::fp_ReadPackageVersionInfo(CStr _Package, TCSet<CStr> _UpdateTags) -> TCFuture<CPackageVersionInfo>
+	auto CAppManagerActor::fp_ReadPackageVersionInfo(CStr _Package, TCSet<CStr> _UpdateTags, TCSharedPointer<CApplication> _pUpdatedApplication) -> TCFuture<CPackageVersionInfo>
 	{
 		// A directory can have an archive suffix. Use the same archive lookup when reading metadata and extracting files.
 		CStr Package;
@@ -102,7 +141,7 @@ namespace NMib::NCloud::NAppManager
 
 		CPackageMetadata Metadata;
 		if (bArchive)
-			Metadata = co_await fp_ReadArchiveMetadata(Package);
+			Metadata = co_await fp_ReadArchiveMetadata(Package, _pUpdatedApplication);
 		else
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
@@ -130,10 +169,10 @@ namespace NMib::NCloud::NAppManager
 		co_return fg_Move(PackageInfo);
 	}
 
-	auto CAppManagerActor::fp_ReadArchiveMetadata(CStr _Package) -> TCFuture<CPackageMetadata>
+	auto CAppManagerActor::fp_ReadArchiveMetadata(CStr _Package, TCSharedPointer<CApplication> _pUpdatedApplication) -> TCFuture<CPackageMetadata>
 	{
-		// Use the first matching metadata entry to agree with version uploads. Run both archive reads through the launcher so shutdown can
-		// end them.
+		// Use the first matching metadata entry to agree with version uploads. Run both archive reads through the launcher so shutdown and a
+		// forced removal can end them.
 		auto fReadArchive = [&](TCVector<CStr> &&_Arguments) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
 			{
 				CProcessLaunchActor::CSimpleLaunch Launch
@@ -145,7 +184,7 @@ namespace NMib::NCloud::NAppManager
 					}
 				;
 
-				return fp_LaunchSimpleEndedAtShutdown(fg_Move(Launch));
+				return fp_LaunchForApplication(fg_Move(Launch), _pUpdatedApplication);
 			}
 		;
 

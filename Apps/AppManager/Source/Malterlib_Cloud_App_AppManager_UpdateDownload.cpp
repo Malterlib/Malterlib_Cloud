@@ -56,7 +56,11 @@ namespace NMib::NCloud::NAppManager
 		auto &State = *_pState;
 
 		// The operator must keep the package unchanged between reading its metadata and unpacking its files.
-		auto PackageInfo = co_await (fp_ReadPackageVersionInfo(State.m_SourcePath, State.m_pApplication->m_Settings.m_UpdateTags) % "Failed to read the package's version metadata");
+		auto PackageInfo = co_await
+			(
+				fp_ReadPackageVersionInfo(State.m_SourcePath, State.m_pApplication->m_Settings.m_UpdateTags, State.m_pApplication) % "Failed to read the package's version metadata"
+			)
+		;
 
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
@@ -115,22 +119,15 @@ namespace NMib::NCloud::NAppManager
 		State.m_SourcePath = DownloadDirectory;
 		State.m_AllowSourceExist[DownloadDirectoryRoot];
 
-		State.m_DownloadDirectoryCleanup = g_BlockingActorSubscription / [DownloadDirectoryRoot]
+		State.m_DownloadDirectoryCleanup = g_BlockingActorSubscription / [DownloadDirectory, pDeleted = State.m_pApplication->m_pDeletedFlag]
 			{
-				try
-				{
-					if (CFile::fs_FileExists(DownloadDirectoryRoot))
-						CFile::fs_DeleteDirectoryRecursive(DownloadDirectoryRoot);
-				}
-				catch (CExceptionFile const &_Exception)
-				{
-					[[maybe_unused]] auto &Exception = _Exception;
-					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up version download: {}", Exception);
-				}
+				fsp_CleanUpStagingDirectory(DownloadDirectory, !pDeleted->f_Load());
 			}
 		;
 
-		auto DownloadResult = co_await fp_DownloadApplication(State.m_pApplication->m_Settings.m_VersionManagerApplication, State.m_VersionID, DownloadDirectory).f_Wrap();
+		auto DownloadResult = co_await fp_DownloadApplication(State.m_pApplication->m_Settings.m_VersionManagerApplication, State.m_VersionID, DownloadDirectory, State.m_pApplication)
+			.f_Wrap()
+		;
 
 		if (auto pException = State.f_CheckAbort())
 		{

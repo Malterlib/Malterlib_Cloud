@@ -477,7 +477,7 @@ namespace NMib::NCloud::NAppManager
 		if (!ExitStatus)
 			co_return Auditor.f_Exception("Failed to exit old application");
 
-		if (pApplication->m_bDeleted)
+		if (pApplication->m_bDeleted || pApplication->m_bForceRemoving)
 			co_return Auditor.f_Exception("Application has been deleted, aborting");
 
 		CPreventLaunchFlags PreviousPreventLaunch = co_await (pThis->fp_ClearPreventLaunchUnlessStopping(pApplication) % Auditor);

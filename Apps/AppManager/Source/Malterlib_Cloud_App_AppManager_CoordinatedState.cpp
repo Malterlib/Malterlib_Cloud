@@ -559,7 +559,9 @@ namespace NMib::NCloud::NAppManager
 
 	void CAppManagerActor::fp_OnAppUpdateInfoChange(TCSharedPointer<CApplication> const &_pApplication)
 	{
-		fp_SendAppToRemoteAppManagers(_pApplication);
+		if (!_pApplication->m_bDeleted)
+			fp_SendAppToRemoteAppManagers(_pApplication);
+
 		fp_OnAppUpdateInfoChange(); // Process our own changes
 	}
 

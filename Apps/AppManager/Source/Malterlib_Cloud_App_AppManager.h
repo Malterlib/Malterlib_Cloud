@@ -177,10 +177,14 @@ namespace NMib::NCloud::NAppManager
 			bool f_NeedsEncryption() const;
 			bool f_EncryptionOpened() const;
 			bool f_IsChildApp() const;
+			bool f_IsRemoving() const;
+			bool f_IsParentRemoved() const;
 			bool f_IsInProgress() const;
 			CStr f_InProgressDescription() const;
 			fp64 f_InProgressTime() const;
 			TCFuture<void> f_InProgressWait();
+			TCVector<TCSharedPointer<CApplication>> f_CountRemovalInDependents();
+			bool f_IsStoppedByRemoval() const;
 			bool f_DependenciesSatisfied(CStr &o_State, CAppManagerInterface::EStatusSeverity &o_Severity, bool &o_bNeedsEncryption) const;
 			bool f_IsLaunched() const;
 
@@ -236,9 +240,12 @@ namespace NMib::NCloud::NAppManager
 			bool m_bPreventLaunch_Update = false;
 			bool m_bPreventLaunch_DelayAfterFailure = false;
 			bool m_bDeleted = false;
+			bool m_bForceRemoving = false;
+			bool m_bStopClosesEncryption = false; /// The stop or forced removal owns the storage close.
 			bool m_bStopped = false;
-			bool m_bStopIncomplete = false; /// A pending or failed stop may still leave the process running.
+			bool m_bStopIncomplete = false;       /// A pending or failed stop may still leave the process running.
 			bool m_bAutoStart = false;
+			umint m_nPendingAutoLaunches = 0;     /// The part of mp_PendingAutoLaunches that a removal ends.
 			bool m_bOperationInProgress = false;
 			bool m_bEncryptionOpened = false;
 			bool m_bLaunching = false;
@@ -249,6 +256,8 @@ namespace NMib::NCloud::NAppManager
 			bool m_bAutoLaunchWaitsForStop = false;
 
 			CDistributedAppSensorReporter::ESensorInfoFlag m_PreventRebootSensorFlags = CDistributedAppSensorReporter::ESensorInfoFlag::mc_None;
+			umint m_nDependencyRemovals = 0; /// Counts removals of applications that this one depends on, directly or not.
+			umint m_nForcedRemovals = 0;     /// Forced removals that stop this application and are running.
 
 			CStr m_OperationInProgressDescription;
 			CStopwatch m_OperationInProgressStopwatch;
@@ -266,6 +275,7 @@ namespace NMib::NCloud::NAppManager
 
 			TCVariant<void, TCActor<CDistributedAppInterfaceLaunchActor>, TCActor<CDistributedAppInProcessActor>> m_ProcessLaunch;
 			CActorSubscription m_ProcessLaunchSubscription;
+			TCSharedPointer<TCAtomic<bool>> m_pDeletedFlag = fg_Construct(false); /// Mirrors m_bDeleted for cleanup on blocking actors.
 			TCVector<TCPromise<void>> m_OnStops;
 
 			CApplication *m_pParentApplication = nullptr;
@@ -342,7 +352,15 @@ namespace NMib::NCloud::NAppManager
 		{
 			TCActor<CFileTransferReceive> m_DownloadVersionReceive;
 			CActorSubscription m_Subscription;
-			TCOptional<TCFuture<void>> m_ReceiveDestroy; ///< The destroy of the receive actor that shutdown started, which the download waits for
+			TCOptional<TCFuture<void>> m_ReceiveDestroy;  ///< The destroy of the receive actor that a shutdown or removal started, which the download waits for
+			TCSharedPointer<CApplication> m_pApplication; ///< The updated application, null for an add.
+		};
+
+		struct CRunningUpdateProcess
+		{
+			TCSharedPointer<CApplication> m_pApplication;
+			TCFunctionMovable<TCFuture<void> ()> m_fAbort; ///< Returns when the process has ended.
+			bool m_bPostLaunch = false;                    ///< Can wait for the application, which the removal of a dependency stops.
 		};
 
 		struct CCloudManagerState
@@ -382,6 +400,7 @@ namespace NMib::NCloud::NAppManager
 
 			TCFuture<void> f_Add(CStr _Name, CApplicationAdd _Add, CApplicationSettings _Settings) override;
 			TCFuture<void> f_Remove(CStr _Name) override;
+			TCFuture<void> f_RemoveInternal(CStr _Name, bool _bForce);
 
 			TCFuture<void> f_Update(CStr _Name, CApplicationUpdate _Update) override;
 
@@ -537,6 +556,10 @@ namespace NMib::NCloud::NAppManager
 			CUpdateApplicationState(CUpdateApplicationState &&_Other) = delete;
 
 			CExceptionPointer f_CheckAbort();
+			CExceptionPointer f_CheckAbortInstalled();
+			bool f_ContinuesWithoutParent() const;
+			bool f_IsParentReplaced() const;
+			void f_SetFilesInstalled();
 			template <typename tf_CType>
 			bool f_CheckAbort(TCPromise<tf_CType> const &o_Error);
 
@@ -568,13 +591,19 @@ namespace NMib::NCloud::NAppManager
 			bool m_bUnencrypted = false;
 			bool m_bCancel = false;
 			bool m_bCancelOnAppManagerStop = false;
-			bool m_bReplacingFiles = false;    /// Began replacing the application files, so shutdown doesn't cancel the update.
+			bool m_bReplacingFiles = false;                 /// Began replacing the application files, so shutdown doesn't cancel the update.
+			bool m_bPreUpdateScriptStarted = false;
+			bool m_bLaunchPostponed = false;                /// The launch waits for an application that was removed.
+			umint m_nLaunchDependencyRemovals = 0;          /// CApplication::m_nDependencyRemovals when the update or its launch began.
+			TCSharedPointer<CApplication> m_pInitialParent; /// The parent application when the update started.
+			bool m_bFilesInstalled = false;                 /// The new files are in place with their permissions.
+			bool m_bMigrationPending = false;               /// The new files are installed, but the post-update script has not finished.
 			bool m_bSetLastTried = false;
-			bool m_bPendingSelfUpdate = false; /// Reports a self-update that a previous AppManager process installed.
+			bool m_bPendingSelfUpdate = false;              /// Reports a self-update that a previous AppManager process installed.
 			bool m_bReplacedSelfUpdateSource = false;
 			bool m_bSuperseded = false;
 			bool m_bBypassCoordination = false;
-			bool m_bFailureRecorded = false;   /// The failure is visible in application info while the error script still runs.
+			bool m_bFailureRecorded = false;                /// The failure is visible in application info while the error script still runs.
 		};
 
 		struct CSelectedUpdateVersion
@@ -724,6 +753,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_InitSensor();
 		TCFuture<void> fp_InitLog();
 		TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fp_LaunchSimpleEndedAtShutdown(CProcessLaunchActor::CSimpleLaunch _Launch);
+		auto fp_LaunchForApplication(CProcessLaunchActor::CSimpleLaunch _Launch, TCSharedPointer<CApplication> _pApplication) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>;
 
 		TCFuture<void> fp_StartApp(NEncoding::CEJsonSorted const _Params) override;
 		TCFuture<void> fp_StopApplicationsAtShutdown(TCVector<TCSharedPointer<CApplication>> _Applications);
@@ -821,7 +851,7 @@ namespace NMib::NCloud::NAppManager
 			)
 			-> TCFuture<void>
 		;
-		TCFuture<void> fp_RunBashScript(CUpdateScriptLaunch _Script, NStr::CStrSecure _RunAsUserPassword = {});
+		TCFuture<void> fp_RunBashScript(CUpdateScriptLaunch _Script, NStr::CStrSecure _RunAsUserPassword, TCSharedPointer<CApplication> _pApplication, bool _bPostLaunch);
 		TCFuture<bool> fp_SelfUpdate(TCSharedPointer<CApplication> _pApplication);
 		TCFuture<ERebootResult> fp_Reboot(bool _bErrorOnPreventReboot);
 
@@ -858,7 +888,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_AddApplication_Download(TCSharedPointer<CAddApplicationState> _pState);
 		TCFuture<TCVector<CStr>> fp_AddApplication_InstallOnHost(TCSharedPointer<CAddApplicationState> _pState);
 		void fp_AddApplication_ApplyVersion(CAddApplicationState &_State, CVersionManager::CVersionIDAndPlatform const &_VersionID, CVersionManager::CVersionInformation const &_VersionInfo);
-		static void fsp_CleanUpDownload(CStr const &_DownloadDirectory, bool _bSucceeded);
+		static void fsp_CleanUpStagingDirectory(CStr const &_Directory, bool _bOwnsRoot);
 		static void fsp_CleanUpArchiveUnpack(CStr const &_UnpackRoot, CStr const &_UnpackName, NAtomic::TCAtomic<bool> const *_pAbort);
 		bool fp_ApplicationExistsInState(CStr const &_Name) const;
 
@@ -920,7 +950,18 @@ namespace NMib::NCloud::NAppManager
 		static void fsp_SetApplicationDirectoryAttributes(CStr const &_Directory);
 		static CStr fsp_FindPackageArchive(CStr const &_Source);
 		static void fsp_GiveOwnerAccessToDirectories(CStr const &_Directory, NAtomic::TCAtomic<bool> const *_pAbort);
-		TCFuture<CStr> fp_PreparePackageSource(CStr _Source, CStr _ArchiveDestination, CStr _ApplicationName, TCFunction<void (CStr const &_Info)> _fOnInfo);
+		auto fp_PreparePackageSource
+			(
+				CStr _Source
+				, CStr _ArchiveDestination
+				, CStr _ApplicationName
+				, TCFunction<void (CStr const &_Info)> _fOnInfo
+				, TCSharedPointer<CApplication> _pUpdatedApplication
+			)
+			-> TCFuture<CStr>
+		;
+		static TCFuture<void> fsp_TerminateLaunch(TCActor<CProcessLaunchActor> _Launch);
+		COnScopeExitShared fp_RegisterEncryptionClose(CStr const &_Name);
 		TCFuture<void> fp_ChangeEncryption(TCSharedPointer<CApplication> _pApplication, EEncryptOperation _Operation, bool _bForceOverwrite);
 #ifdef DPlatformFamily_Linux
 		auto fp_GetEncryptionScriptEnvironment(CApplication const &_Application, EEncryptOperation _Operation, bool _bForceOverwrite) -> TCMap<CStr, CStr>;
@@ -938,14 +979,24 @@ namespace NMib::NCloud::NAppManager
 		auto fp_StartVersionDownload(TCDistributedActor<CVersionManager> _Manager, CVersionManager::CStartDownloadVersion _StartDownload)
 			-> TCFuture<CVersionManager::CStartDownloadVersion::CResult>
 		;
-		auto fp_DownloadApplicationFromManager(TCDistributedActor<CVersionManager> _Manager, CStr _ApplicationName, CVersionManager::CVersionIDAndPlatform _VersionID, CStr _DestinationDir)
+		auto fp_DownloadApplicationFromManager
+			(
+				TCDistributedActor<CVersionManager> _Manager
+				, CStr _ApplicationName
+				, CVersionManager::CVersionIDAndPlatform _VersionID
+				, CStr _DestinationDir
+				, TCSharedPointer<CApplication> _pApplication
+			)
 			-> TCFuture<CVersionManager::CVersionInformation>
 		;
 
-		TCFuture<CVersionManager::CVersionInformation> fp_DownloadApplication(CStr _ApplicationName, CVersionManager::CVersionIDAndPlatform _VersionID, CStr _DestinationDir);
+		auto fp_DownloadApplication(CStr _ApplicationName, CVersionManager::CVersionIDAndPlatform _VersionID, CStr _DestinationDir, TCSharedPointer<CApplication> _pApplication)
+			-> TCFuture<CVersionManager::CVersionInformation>
+		;
+		TCFuture<void> fp_AbortWorkOfRemovedApplications(TCVector<TCSharedPointer<CApplication>> _Stopped);
 
-		auto fp_ReadPackageVersionInfo(CStr _Package, TCSet<CStr> _UpdateTags = {}) -> TCFuture<CPackageVersionInfo>;
-		auto fp_ReadArchiveMetadata(CStr _Package) -> TCFuture<CPackageMetadata>;
+		auto fp_ReadPackageVersionInfo(CStr _Package, TCSet<CStr> _UpdateTags = {}, TCSharedPointer<CApplication> _pUpdatedApplication = nullptr) -> TCFuture<CPackageVersionInfo>;
+		auto fp_ReadArchiveMetadata(CStr _Package, TCSharedPointer<CApplication> _pUpdatedApplication) -> TCFuture<CPackageMetadata>;
 		static auto fsp_ReadDirectoryMetadata(CStr const &_Package) -> CPackageMetadata;
 		static auto fsp_ParsePackageMetadata(CPackageMetadata const &_Metadata) -> CPackageVersionInfo;
 		void fp_ApplyOfferedVersionInfo(CPackageVersionInfo &o_PackageInfo, TCSet<CStr> const &_UpdateTags) const;
@@ -1034,6 +1085,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_UpdateEncryptionSensorStatus(bool _bNeedEncryption);
 		TCFuture<void> fp_SetApplicationSensorStatus(TCSharedPointer<CApplication> _pApplication, CStr _LaunchStatus, CAppManagerInterface::EStatusSeverity _Severity);
 		TCFuture<void> fp_Coordination_WaitForOurAppsTurnToUpdate(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState);
+		bool fp_UpdateLostParent(CApplication const &_Application);
 		TCFuture<void> fp_Coordination_OneAtATime_WaitForOurTurnToUpdate(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState);
 		auto fp_Coordination_WaitForAllToReachWantUpdateStage
 			(
@@ -1111,7 +1163,7 @@ namespace NMib::NCloud::NAppManager
 		TCUniquePointer<CHostMonitorController> mp_pHostMonitor;
 		TCUniquePointer<CRebootPreventionTracker> mp_pRebootPrevention;
 		TCUniquePointer<CUpdateNotifier> mp_pUpdateNotifier;
-		TCSet<CStr> mp_AddingApplicationNames;
+		TCMap<CStr, TCSharedPointer<CApplication>> mp_AddingApplications; /// Reserves the names of the applications that are being added
 		TCTrustedActorSubscription<CKeyManager> mp_KeyManagerSubscription;
 		TCTrustedActorSubscription<CVersionManager> mp_VersionManagerSubscription;
 		TCTrustedActorSubscription<CCloudManager> mp_CloudManagerSubscription;
@@ -1141,6 +1193,9 @@ namespace NMib::NCloud::NAppManager
 		uint64 mp_RetentionDays = 0;
 
 		DMibActorEntries(Owner) TCMap<CStr, CVersionManagerDownloadState> mp_Downloads;
+		TCMap<uint64, CRunningUpdateProcess> mp_RunningUpdateProcesses;
+		TCMap<CStr, TCMap<CStr, zmint>> mp_EncryptionCloses; /// Closes that are running, by the lower case name and the name of the application.
+		uint64 mp_iRunningUpdateProcess = 0;
 
 		TCMap<CStr, CVersionManagerApplication> mp_VersionManagerApplications;
 		TCMap<TCDistributedActor<CVersionManager>, CVersionManagerState> mp_VersionManagers;

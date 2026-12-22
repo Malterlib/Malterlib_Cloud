@@ -776,6 +776,17 @@ namespace NMib::NCloud::NAppManager
 							, "Description"_o= "The name of the application to remove."
 						}
 					}
+					, "Options"_o=
+					{
+						"Force?"_o=
+						{
+							"Names"_o= _o["--force"]
+							, "Type"_o= false
+							, "Description"_o= "Force removal when a launch, update or other operation is stuck.\n"
+							"AppManager cancels pending launches and proceeds without waiting for the operation.\n"
+							"File work already in progress can continue after removal."
+						}
+					}
 				}
 				, [this](CEJsonSorted &&_Params, NStorage::TCSharedPointer<CCommandLineControl> &&_pCommandLine)
 				{

@@ -257,6 +257,7 @@ namespace NMib::NCloud::NAppManager
 			, CStr _ApplicationName
 			, CVersionManager::CVersionIDAndPlatform _VersionID
 			, CStr _DestinationDir
+			, TCSharedPointer<CApplication> _pApplication
 		)
 		-> TCFuture<CVersionManager::CVersionInformation>
 	{
@@ -266,8 +267,22 @@ namespace NMib::NCloud::NAppManager
 		if (mp_State.m_bStoppingApp)
 			co_return DMibErrorInstance("AppManager stopped");
 
+		// A forced removal closes the storage that the download writes to
+		auto fCheckRemoved = [this, _pApplication]() -> CExceptionPointer
+			{
+				if (_pApplication && (_pApplication->f_IsRemoving() || fp_UpdateLostParent(*_pApplication)))
+					return DMibErrorInstance("The application is being removed");
+
+				return nullptr;
+			}
+		;
+
+		if (auto pException = fCheckRemoved())
+			co_return pException;
+
 		auto const DownloadID = fg_RandomID(mp_Downloads);
 		auto &DownloadState = mp_Downloads[DownloadID];
+		DownloadState.m_pApplication = _pApplication;
 
 		// Await receiver teardown so it cancels queued writes, waits for running jobs and closes files for either transfer protocol.
 		// In the generator protocol, a remote abort drains writes before starting receiver destruction because a second destroy request can return immediately.
@@ -308,6 +323,9 @@ namespace NMib::NCloud::NAppManager
 			StartDownload.m_Subscription = co_await DownloadState.m_DownloadVersionReceive.f_Bind<&CFileTransferReceive::f_GetAbortSubscription>();
 
 			auto Result = co_await fp_StartVersionDownload(_Manager, fg_Move(StartDownload));
+
+			if (auto pException = fCheckRemoved())
+				co_return pException;
 
 			if (!Result.m_FilesGenerator)
 				co_return DMibErrorInstance("Internal error: invalid files generator");
@@ -382,7 +400,53 @@ namespace NMib::NCloud::NAppManager
 		}
 	}
 
-	TCFuture<CVersionManager::CVersionInformation> CAppManagerActor::fp_DownloadApplication(CStr _ApplicationName, CVersionManager::CVersionIDAndPlatform _VersionID, CStr _DestinationDir)
+	// Ends the downloads, transfers and processes in updates of the applications that a forced removal removes, since they would keep using the storage
+	TCFuture<void> CAppManagerActor::fp_AbortWorkOfRemovedApplications(TCVector<TCSharedPointer<CApplication>> _Stopped)
+	{
+		for (auto &Download : mp_Downloads)
+		{
+			if (!Download.m_pApplication || !Download.m_pApplication->f_IsRemoving() || Download.m_ReceiveDestroy || !Download.m_DownloadVersionReceive)
+				continue;
+
+			TCActor<CFileTransferReceive> Receive = Download.m_DownloadVersionReceive;
+			Download.m_ReceiveDestroy = fg_Move(Receive).f_Destroy();
+		}
+
+		TCFutureVector<void> ProcessEnds;
+		for (auto &pUpdateWeak : mp_RunningUpdates)
+		{
+			auto pUpdate = pUpdateWeak.f_Lock();
+			if (!pUpdate || !pUpdate->m_pApplication->f_IsRemoving())
+				continue;
+
+			// The new version must not start on data that is not migrated when the parent is added again or the AppManager restarts
+			if (pUpdate->m_bMigrationPending && !pUpdate->m_pApplication->m_bDeleted)
+			{
+				pUpdate->m_pApplication->m_bPreventLaunch_Update = true;
+				fp_UpdateApplicationJson(pUpdate->m_pApplication) > ProcessEnds;
+			}
+		}
+
+		TCVector<TCFunctionMovable<TCFuture<void> ()>> Aborts;
+		for (auto &Process : mp_RunningUpdateProcesses)
+		{
+			bool bWaitsForStopped = Process.m_bPostLaunch && _Stopped.f_Contains(Process.m_pApplication) >= 0;
+			if (Process.m_fAbort && (Process.m_pApplication->f_IsRemoving() || bWaitsForStopped))
+				Aborts.f_Insert(fg_Move(Process.m_fAbort));
+		}
+
+		for (auto &fAbort : Aborts)
+			fAbort() > ProcessEnds;
+
+		co_await fg_AllDone(ProcessEnds).f_Timeout(10.0, "Timed out ending the update processes of a removed application").f_Wrap()
+			> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end the update processes of a removed application")
+		;
+
+		co_return {};
+	}
+
+	auto CAppManagerActor::fp_DownloadApplication(CStr _ApplicationName, CVersionManager::CVersionIDAndPlatform _VersionID, CStr _DestinationDir, TCSharedPointer<CApplication> _pApplication)
+		-> TCFuture<CVersionManager::CVersionInformation>
 	{
 		TCSet<TCDistributedActor<CVersionManager>> ManagersToTrySet;
 		struct CState
@@ -421,15 +485,32 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		TCPromiseFuturePair<CVersionManager::CVersionInformation> Promise;
-		pState->m_fContinue = [this, Promise = fg_Move(Promise.m_Promise), _ApplicationName, _VersionID, _DestinationDir](TCSharedPointer<CState> const &_pState)
+		TCSharedPointer<CApplication> pInitialParent;
+		if (_pApplication && _pApplication->m_pParentApplication)
+			pInitialParent = fg_Explicit(_pApplication->m_pParentApplication);
+
+		auto fIsRemoved = [_pApplication, pInitialParent]
 			{
+				return _pApplication && (_pApplication->f_IsRemoving() || _pApplication->m_pParentApplication != pInitialParent.f_Get());
+			}
+		;
+
+		pState->m_fContinue = [this, Promise = fg_Move(Promise.m_Promise), _ApplicationName, _VersionID, _DestinationDir, _pApplication, fIsRemoved](TCSharedPointer<CState> const &_pState)
+			{
+				if (fIsRemoved())
+				{
+					Promise.f_SetException(DMibErrorInstance("Application '{}' or its parent was removed"_f << _pApplication->m_Name));
+					return;
+				}
+
 				if (_pState->m_ManagersToTry.f_IsEmpty())
 				{
 					Promise.f_SetException(DMibErrorInstance(fg_Format("Failed to download the application from any manager: {}", _pState->m_Errors)));
 					return;
 				}
 				auto Manager = _pState->m_ManagersToTry.f_Pop();
-				fp_DownloadApplicationFromManager(Manager, _ApplicationName, _VersionID, _DestinationDir) > [_pState, Promise](TCAsyncResult<CVersionManager::CVersionInformation> &&_Result)
+				fp_DownloadApplicationFromManager(Manager, _ApplicationName, _VersionID, _DestinationDir, _pApplication) > [_pState, Promise]
+					(TCAsyncResult<CVersionManager::CVersionInformation> &&_Result)
 					{
 						if (!_Result)
 						{
@@ -446,6 +527,9 @@ namespace NMib::NCloud::NAppManager
 		pState->m_fContinue(pState);
 
 		auto VersionInfo = co_await fg_Move(Promise.m_Future);
+
+		if (fIsRemoved())
+			co_return DMibErrorInstance("Application '{}' or its parent was removed"_f << _pApplication->m_Name);
 
 		// Check the download metadata too. A VersionManager can still serve an old version that predates timestamp validation.
 		if (!VersionInfo.m_Time.f_IsValid())
