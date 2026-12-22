@@ -1,0 +1,532 @@
+// Copyright © Unbroken AB
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#include <Mib/Test/Exception>
+
+#include "Test_Malterlib_Cloud_AppManager.h"
+
+namespace
+{
+	fp64 g_Timeout = 120.0 * NMib::NTest::gc_TimeoutMultiplier;
+}
+
+struct CAppManager_Environment_Tests : public NMib::NTest::CTest
+{
+	void f_DoTests();
+};
+
+void CAppManager_Environment_Tests::f_DoTests()
+{
+	DMibTestSuite("General") -> TCFuture<void>
+	{
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper("AppManagerEnvironmentTests", Options, g_Timeout);
+
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		co_await AppManagerTestHelper.f_Setup(1);
+
+		auto &AppManagerInfo = *AppManagerTestHelper.m_pState->m_AppManagerInfos.f_FindAny();
+
+		{
+			DMibTestPath("Update Deletes Files Of Previous Update");
+
+			CStr PackagesDirectory = AppManagerTestHelper.f_RootDirectory() / "UpdatedFilesPackages";
+			CStr ApplicationDirectory = AppManagerInfo.m_RootDirectory / "App/UpdatedFiles";
+
+			co_await
+				(
+					g_Dispatch / [PackagesDirectory]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						for (auto &Version : {CStr("1.0.0"), CStr("1.0.1"), CStr("1.0.2")})
+						{
+							CStr PackageDirectory = PackagesDirectory / Version;
+
+							CEJsonSorted VersionInfo;
+							VersionInfo["Application"] = "UpdatedFiles";
+							VersionInfo["Version"] = "master/{}"_f << Version;
+							VersionInfo["Platform"] = "TestPlatform";
+
+							CFile::fs_CreateDirectory(PackageDirectory);
+							CFile::fs_WriteStringToFile(PackageDirectory / "UpdatedFilesVersionInfo.json", VersionInfo.f_ToString());
+							CFile::fs_WriteStringToFile(PackageDirectory / "Data.txt", Version);
+						}
+
+						CFile::fs_WriteStringToFile(PackagesDirectory / "1.0.1/Extra.txt", "Only in 1.0.1");
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating packages")
+			;
+
+			auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", PackagesDirectory / "1.0.0", "--name", "UpdatedFiles"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+			DMibAssert(AddResult.m_ExitCode, ==, 0u);
+
+			for (auto &Version : {CStr("1.0.1"), CStr("1.0.2")})
+			{
+				DMibTestPath(Version);
+
+				auto UpdateResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-update-from-file", "--name", "UpdatedFiles", PackagesDirectory / Version}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out updating application")
+				;
+				DMibAssert(UpdateResult.m_ExitCode, ==, 0u);
+			}
+
+			auto [Data, bExtraExists] = co_await
+				(
+					g_Dispatch / [ApplicationDirectory]()
+					{
+						return fg_Tuple(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Data.txt"), CFile::fs_FileExists(ApplicationDirectory / "Extra.txt"));
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out reading application files")
+			;
+			DMibExpect(Data, ==, "1.0.2");
+			DMibExpectFalse(bExtraExists);
+
+			auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-remove", "UpdatedFiles"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing application")
+			;
+			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
+		}
+
+		co_return {};
+	};
+
+#ifndef DPlatformFamily_Windows
+	DMibTestSuite("Application Files Below Links")
+	{
+		CStr RootDirectory = CFile::fs_GetProgramDirectory() / "AppManagerEnvironmentFiles";
+		CStr ApplicationDirectory = RootDirectory / "App";
+		CStr OutsideDirectory = RootDirectory / "Outside";
+
+		fg_TestAddCleanupPath(RootDirectory);
+
+		if (CFile::fs_FileExists(RootDirectory))
+			CFile::fs_DeleteDirectoryRecursive(RootDirectory);
+
+		CFile::fs_CreateDirectory(ApplicationDirectory);
+		CFile::fs_CreateDirectory(OutsideDirectory);
+		CFile::fs_WriteStringToFile(OutsideDirectory / "Data.txt", "Outside", false);
+		CFile::fs_CreateSymbolicLink(OutsideDirectory, ApplicationDirectory / "Linked", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+
+		{
+			DMibTestPath("Delete Below Link");
+
+			fg_AppManager_DeleteApplicationFile(ApplicationDirectory, "Linked/Data.txt");
+			DMibExpectTrue(CFile::fs_FileExists(OutsideDirectory / "Data.txt", EFileAttrib_File));
+		}
+
+		{
+			DMibTestPath("Delete Directory Link");
+
+			fg_AppManager_DeleteApplicationFile(ApplicationDirectory, "Linked");
+			DMibExpectFalse(CFile::fs_FileExists(ApplicationDirectory / "Linked", EFileAttrib_Link));
+			DMibExpectTrue(CFile::fs_FileExists(OutsideDirectory / "Data.txt", EFileAttrib_File));
+		}
+
+		{
+			DMibTestPath("Create Replaces Link");
+
+			CFile::fs_CreateSymbolicLink(OutsideDirectory, ApplicationDirectory / "Linked", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+
+			fg_AppManager_CreateApplicationDirectory(ApplicationDirectory, "Linked/Sub");
+			DMibExpectFalse(CFile::fs_FileExists(ApplicationDirectory / "Linked", EFileAttrib_Link));
+			DMibExpectTrue(CFile::fs_FileExists(ApplicationDirectory / "Linked/Sub", EFileAttrib_Directory));
+			DMibExpectFalse(CFile::fs_FileExists(OutsideDirectory / "Sub"));
+			DMibExpectTrue(CFile::fs_FileExists(OutsideDirectory / "Data.txt", EFileAttrib_File));
+		}
+	};
+
+	DMibTestSuite("Replace Application Files Below Links")
+	{
+		CStr RootDirectory = CFile::fs_GetProgramDirectory() / "AppManagerReplaceApplicationFiles";
+		CStr ApplicationDirectory = RootDirectory / "App";
+		CStr SourceDirectory = RootDirectory / "Source";
+		CStr OutsideDirectory = RootDirectory / "Outside";
+
+		fg_TestAddCleanupPath(RootDirectory);
+
+		if (CFile::fs_FileExists(RootDirectory))
+			CFile::fs_DeleteDirectoryRecursive(RootDirectory);
+
+		CFile::fs_CreateDirectory(ApplicationDirectory);
+		CFile::fs_CreateDirectory(SourceDirectory / "Linked");
+		CFile::fs_CreateDirectory(OutsideDirectory);
+		CFile::fs_WriteStringToFile(OutsideDirectory / "Data.txt", "Outside", false);
+		CFile::fs_WriteStringToFile(ApplicationDirectory / "Old.txt", "Old", false);
+		CFile::fs_WriteStringToFile(SourceDirectory / "Linked/New.txt", "New", false);
+		CFile::fs_WriteStringToFile(SourceDirectory / "Top.txt", "Top", false);
+		CFile::fs_CreateSymbolicLink(OutsideDirectory, ApplicationDirectory / "Linked", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+		CFile::fs_CreateSymbolicLink(OutsideDirectory, ApplicationDirectory / "OldLink", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+
+		auto Installed = fg_AppManager_ReplaceApplicationFiles
+			(
+				ApplicationDirectory
+				, SourceDirectory
+				, {"Old.txt", "OldLink", "Linked/Data.txt"}
+				, {"Linked", "Linked/New.txt", "Top.txt", "Removed.txt"}
+			)
+		;
+		DMibExpect(Installed, ==, fg_CreateVector<CStr>("Linked", "Linked/New.txt", "Top.txt"));
+
+		{
+			DMibTestPath("Old Files");
+
+			DMibExpectFalse(CFile::fs_FileExists(ApplicationDirectory / "Old.txt"));
+			DMibExpectFalse(CFile::fs_FileExists(ApplicationDirectory / "OldLink", EFileAttrib_Link));
+			DMibExpectTrue(CFile::fs_FileExists(OutsideDirectory / "Data.txt", EFileAttrib_File));
+		}
+
+		{
+			DMibTestPath("New Files");
+
+			DMibExpectFalse(CFile::fs_FileExists(ApplicationDirectory / "Linked", EFileAttrib_Link));
+			DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Linked/New.txt"), ==, "New");
+			DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Top.txt"), ==, "Top");
+			DMibExpectFalse(CFile::fs_FileExists(OutsideDirectory / "New.txt"));
+		}
+
+		{
+			DMibTestPath("Unpack Below Link");
+
+			CStr UnpackDirectory = ApplicationDirectory / "TempVersion/Unpack";
+			CFile::fs_CreateDirectory(UnpackDirectory);
+			CFile::fs_CreateSymbolicLink(OutsideDirectory, UnpackDirectory / "Linked", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+
+			DMibExpectException
+				(
+					fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, UnpackDirectory, {}, {"Linked/Data.txt"})
+					, DMibErrorInstance("The unpacked application file 'Linked/Data.txt' is below a link")
+				)
+			;
+
+			DMibExpectTrue(CFile::fs_FileExists(OutsideDirectory / "Data.txt", EFileAttrib_File));
+			DMibExpectFalse(CFile::fs_FileExists(ApplicationDirectory / "Linked/Data.txt"));
+		}
+
+		{
+			DMibTestPath("Unpack Root Below Link");
+
+			CFile::fs_DeleteFile(ApplicationDirectory / "TempVersion/Unpack/Linked");
+			CFile::fs_DeleteDirectoryRecursive(ApplicationDirectory / "TempVersion");
+			CFile::fs_CreateDirectory(OutsideDirectory / "Unpack");
+			CFile::fs_WriteStringToFile(OutsideDirectory / "Unpack/Secret.txt", "Secret", false);
+			CFile::fs_CreateSymbolicLink(OutsideDirectory, ApplicationDirectory / "TempVersion", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+
+			DMibExpectException
+				(
+					fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, ApplicationDirectory / "TempVersion/Unpack", {}, {"Secret.txt"})
+					, DMibErrorInstance("The unpacked application file 'Secret.txt' is below a link")
+				)
+			;
+
+			DMibExpectTrue(CFile::fs_FileExists(OutsideDirectory / "Unpack/Secret.txt", EFileAttrib_File));
+			DMibExpectFalse(CFile::fs_FileExists(ApplicationDirectory / "Secret.txt"));
+		}
+
+		{
+			DMibTestPath("Empty Directories");
+
+			CStr EmptySource = RootDirectory / "EmptySource";
+			CFile::fs_CreateDirectory(EmptySource / "Empty");
+			CFile::fs_CreateDirectory(EmptySource / "InTheWay");
+			CFile::fs_WriteStringToFile(ApplicationDirectory / "InTheWay", "Application", false);
+
+			DMibExpect(fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, EmptySource, {}, {"Empty"}), ==, fg_CreateVector<CStr>("Empty"));
+			DMibExpectTrue(CFile::fs_FileExists(ApplicationDirectory / "Empty", EFileAttrib_Directory));
+
+			DMibExpectException
+				(
+					fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, EmptySource, {}, {"InTheWay"})
+					, DMibErrorInstance("The application file 'InTheWay' is where the update has a directory")
+				)
+			;
+			DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "InTheWay"), ==, "Application");
+		}
+
+#	ifndef DPlatformFamily_Windows
+		{
+			DMibTestPath("Empty Directory Permissions");
+
+			CStr PrivateSource = RootDirectory / "PrivateSource";
+			CFile::fs_CreateDirectory(PrivateSource / "Private");
+			CFile::fs_SetAttributes(PrivateSource / "Private", EFileAttrib_UnixAttributesValid | EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute);
+
+			DMibExpect(fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, PrivateSource, {}, {"Private"}), ==, fg_CreateVector<CStr>("Private"));
+
+			DMibExpect
+				(
+					CFile::fs_GetAttributes(ApplicationDirectory / "Private") & EFileAttrib_AllUnixPermissions
+					, ==
+					, EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute
+				)
+			;
+		}
+
+		{
+			DMibTestPath("Kept Directory Permissions");
+
+			constexpr EFileAttrib c_Private = EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute;
+			constexpr EFileAttrib c_Public = c_Private | EFileAttrib_GroupRead | EFileAttrib_GroupExecute | EFileAttrib_EveryoneRead | EFileAttrib_EveryoneExecute;
+
+			CStr PublicSource = RootDirectory / "PublicSource";
+			CFile::fs_CreateDirectory(PublicSource / "Data");
+			CFile::fs_CreateDirectory(PublicSource / "EmptyData");
+			CFile::fs_SetAttributes(PublicSource / "Data", EFileAttrib_UnixAttributesValid | c_Public);
+			CFile::fs_SetAttributes(PublicSource / "EmptyData", EFileAttrib_UnixAttributesValid | c_Public);
+
+			CFile::fs_CreateDirectory(ApplicationDirectory / "Data");
+			CFile::fs_WriteStringToFile(ApplicationDirectory / "Data/Database", "Data", false);
+			CFile::fs_SetAttributes(ApplicationDirectory / "Data", EFileAttrib_UnixAttributesValid | c_Private);
+			CFile::fs_CreateDirectory(ApplicationDirectory / "EmptyData");
+			CFile::fs_SetAttributes(ApplicationDirectory / "EmptyData", EFileAttrib_UnixAttributesValid | c_Private);
+
+			auto Installed = fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, PublicSource, {"Data", "EmptyData"}, {"Data", "EmptyData"});
+			DMibExpect(Installed, ==, fg_CreateVector<CStr>("Data", "EmptyData"));
+
+			DMibExpect(CFile::fs_GetAttributes(ApplicationDirectory / "Data") & EFileAttrib_AllUnixPermissions, ==, c_Private);
+			DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Data/Database"), ==, "Data");
+			DMibExpect(CFile::fs_GetAttributes(ApplicationDirectory / "EmptyData") & EFileAttrib_AllUnixPermissions, ==, c_Private);
+		}
+#	endif
+
+		{
+			DMibTestPath("Empty Directory Below Link");
+
+			CStr EmptySource = RootDirectory / "EmptyBelowLinkSource";
+			CFile::fs_CreateDirectory(EmptySource / "LinkedParent/Empty");
+			CFile::fs_WriteStringToFile(OutsideDirectory / "Empty", "Outside", false);
+			CFile::fs_CreateSymbolicLink(OutsideDirectory, ApplicationDirectory / "LinkedParent", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+
+			DMibExpect(fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, EmptySource, {}, {"LinkedParent/Empty"}), ==, fg_CreateVector<CStr>("LinkedParent/Empty"));
+			DMibExpectFalse(CFile::fs_FileExists(ApplicationDirectory / "LinkedParent", EFileAttrib_Link));
+			DMibExpectTrue(CFile::fs_FileExists(ApplicationDirectory / "LinkedParent/Empty", EFileAttrib_Directory));
+			DMibExpect(CFile::fs_ReadStringFromFile(OutsideDirectory / "Empty"), ==, "Outside");
+		}
+
+		{
+			DMibTestPath("Private Directories");
+
+			CStr PrivateApplication = RootDirectory / "PrivateApp";
+			CStr HomeSource = RootDirectory / "HomeSource";
+			CStr LinkedHome = RootDirectory / "LinkedHome";
+			CFile::fs_CreateDirectory(HomeSource / ".home/Config");
+			CFile::fs_CreateDirectory(LinkedHome);
+			CFile::fs_CreateDirectory(PrivateApplication / ".home");
+			CFile::fs_WriteStringToFile(HomeSource / ".home/Seed.txt", "Seed", false);
+			CFile::fs_WriteStringToFile(PrivateApplication / ".home/Old.txt", "Changed", false);
+
+			TCVector<CStr> HomeFiles = {".home", ".home/Config", ".home/Seed.txt"};
+			DMibExpect(fg_AppManager_ReplaceApplicationFiles(PrivateApplication, HomeSource, {".home/Old.txt"}, HomeFiles), ==, HomeFiles);
+			DMibExpect(CFile::fs_ReadStringFromFile(PrivateApplication / ".home/Seed.txt"), ==, "Seed");
+			DMibExpect(CFile::fs_ReadStringFromFile(PrivateApplication / ".home/Old.txt"), ==, "Changed");
+
+			{
+				DMibTestPath("Other Type");
+
+				CFile::fs_DeleteDirectoryRecursive(PrivateApplication / ".home/Config");
+				CFile::fs_WriteStringToFile(PrivateApplication / ".home/Config", "Application", false);
+
+				DMibExpect(fg_AppManager_ReplaceApplicationFiles(PrivateApplication, HomeSource, {}, {".home", ".home/Config"}), ==, fg_CreateVector<CStr>(".home"));
+				DMibExpect(CFile::fs_ReadStringFromFile(PrivateApplication / ".home/Config"), ==, "Application");
+			}
+
+			{
+				DMibTestPath("Linked");
+
+				CFile::fs_DeleteDirectoryRecursive(PrivateApplication / ".home");
+				CFile::fs_CreateSymbolicLink(LinkedHome, PrivateApplication / ".home", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+				CFile::fs_WriteStringToFile(HomeSource / ".home/Seed.txt", "Seed", false);
+
+				DMibExpect(fg_AppManager_ReplaceApplicationFiles(PrivateApplication, HomeSource, {}, HomeFiles), ==, TCVector<CStr>());
+				DMibExpectTrue(CFile::fs_FileExists(PrivateApplication / ".home", EFileAttrib_Link));
+				DMibExpectFalse(CFile::fs_FileExists(LinkedHome / "Seed.txt"));
+
+				CFile::fs_DeleteFile(PrivateApplication / ".home");
+			}
+		}
+
+		{
+			DMibTestPath("Directory Conflict Keeps Old Files");
+
+			CStr ConflictSource = RootDirectory / "ConflictSource";
+			CFile::fs_CreateDirectory(ConflictSource / "Blocked");
+			CFile::fs_CreateDirectory(ConflictSource / "Nested");
+			CFile::fs_WriteStringToFile(ConflictSource / "Nested/File.txt", "New", false);
+			CFile::fs_WriteStringToFile(ApplicationDirectory / "Blocked", "Application", false);
+			CFile::fs_WriteStringToFile(ApplicationDirectory / "Old.txt", "Old", false);
+
+			DMibExpectException
+				(
+					fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, ConflictSource, {"Old.txt"}, {"Blocked"})
+					, DMibErrorInstance("The application file 'Blocked' is where the update has a directory")
+				)
+			;
+			DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Old.txt"), ==, "Old");
+
+			{
+				DMibTestPath("Parent Of A File");
+
+				CFile::fs_WriteStringToFile(ApplicationDirectory / "Nested", "Application", false);
+				DMibExpectException
+					(
+						fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, ConflictSource, {"Old.txt"}, {"Nested/File.txt"})
+						, DMibErrorInstance("The application file 'Nested' is where the update has a directory")
+					)
+				;
+				DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Old.txt"), ==, "Old");
+			}
+
+			{
+				DMibTestPath("Old File Below A Link");
+
+				// Cleanup must preserve the tracked path below a link even when that path has the same file identity as the conflicting
+				// destination.
+				CFile::fs_CreateDirectory(ConflictSource / "Real/Conflict");
+				CFile::fs_WriteStringToFile(ConflictSource / "Real/Conflict/File.txt", "New", false);
+				CFile::fs_CreateDirectory(ApplicationDirectory / "Real");
+				CFile::fs_WriteStringToFile(ApplicationDirectory / "Real/Conflict", "Application", false);
+				CFile::fs_CreateSymbolicLink(ApplicationDirectory / "Real", ApplicationDirectory / "LinkToReal", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+
+				DMibExpectException
+					(
+						fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, ConflictSource, {"Old.txt", "LinkToReal/Conflict"}, {"Real/Conflict/File.txt"})
+						, DMibErrorInstance("The application file 'Real/Conflict' is where the update has a directory")
+					)
+				;
+				DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Old.txt"), ==, "Old");
+			}
+		}
+
+		{
+			DMibTestPath("Removed Entry Below An Application File");
+
+			CStr RemovedSource = RootDirectory / "RemovedSource";
+			CFile::fs_CreateDirectory(RemovedSource);
+			CFile::fs_WriteStringToFile(ApplicationDirectory / "Removed", "Application", false);
+
+			auto Installed = fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, RemovedSource, {}, {"Removed/File.txt"});
+			DMibExpect(Installed.f_GetLen(), ==, 0u);
+			DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Removed"), ==, "Application");
+		}
+
+		{
+			DMibTestPath("Staged Directory Replaced By Link");
+
+			CStr LinkSource = RootDirectory / "StagedLinkSource";
+			CFile::fs_CreateDirectory(LinkSource);
+			CFile::fs_CreateDirectory(OutsideDirectory / "Shared");
+			CFile::fs_WriteStringToFile(OutsideDirectory / "Shared/Other.txt", "Shared", false);
+			CFile::fs_CreateSymbolicLink(OutsideDirectory / "Shared", LinkSource / "Assets", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+
+			auto Installed = fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, LinkSource, {}, {"Assets", "Assets/Default.txt", "Assets/Other.txt"});
+			DMibExpect(Installed, ==, fg_CreateVector<CStr>("Assets"));
+			DMibExpectTrue(CFile::fs_FileExists(ApplicationDirectory / "Assets", EFileAttrib_Link));
+			DMibExpect(CFile::fs_ReadStringFromFile(OutsideDirectory / "Shared/Other.txt"), ==, "Shared");
+			DMibExpectFalse(CFile::fs_FileExists(OutsideDirectory / "Shared/Default.txt"));
+
+			{
+				DMibTestPath("Over An Old Directory With Application Files");
+
+				CStr OldDirectorySource = RootDirectory / "StagedLinkOverOldDirectorySource";
+				CFile::fs_CreateDirectory(OldDirectorySource);
+				CFile::fs_CreateSymbolicLink(OutsideDirectory / "Shared", OldDirectorySource / "Resources", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+				CFile::fs_CreateDirectory(ApplicationDirectory / "Resources");
+				CFile::fs_WriteStringToFile(ApplicationDirectory / "Resources/Default.txt", "Old", false);
+				CFile::fs_WriteStringToFile(ApplicationDirectory / "Resources/Cache", "Application", false);
+				CFile::fs_CreateDirectory(ApplicationDirectory / "Resources/Plugins");
+				CFile::fs_WriteStringToFile(ApplicationDirectory / "Resources/Plugins/Plugin.txt", "Old", false);
+				CFile::fs_WriteStringToFile(ApplicationDirectory / "Resources/Plugins/Cache", "Application", false);
+
+				// Package listings put directories after their children. Match that order when supplying the fixture's path list.
+				NContainer::TCVector<CStr> Files = {"Resources/Default.txt", "Resources/Plugins/Plugin.txt", "Resources/Plugins", "Resources"};
+				DMibExpectException
+					(
+						fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, OldDirectorySource, Files, Files)
+						, DMibErrorInstance("The application directory 'Resources' is where the update has a file")
+					)
+				;
+				DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Resources/Default.txt"), ==, "Old");
+
+				CFile::fs_DeleteFile(ApplicationDirectory / "Resources/Cache");
+
+				{
+					DMibTestPath("Nested");
+
+					DMibExpectException
+						(
+							fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, OldDirectorySource, Files, Files)
+							, DMibErrorInstance("The application directory 'Resources' is where the update has a file")
+						)
+					;
+					DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Resources/Plugins/Plugin.txt"), ==, "Old");
+				}
+
+				CFile::fs_DeleteFile(ApplicationDirectory / "Resources/Plugins/Cache");
+
+				DMibExpect(fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, OldDirectorySource, Files, Files), ==, fg_CreateVector<CStr>("Resources"));
+				DMibExpectTrue(CFile::fs_FileExists(ApplicationDirectory / "Resources", EFileAttrib_Link));
+				DMibExpect(CFile::fs_ReadStringFromFile(OutsideDirectory / "Shared/Other.txt"), ==, "Shared");
+			}
+		}
+
+		{
+			DMibTestPath("Old File Spelled Otherwise");
+
+			CStr CaseSource = RootDirectory / "CaseSource";
+			CFile::fs_CreateDirectory(CaseSource / "Settings");
+			CFile::fs_WriteStringToFile(CaseSource / "Settings/Default.json", "New", false);
+			CFile::fs_WriteStringToFile(ApplicationDirectory / "settings", "Old", false);
+
+			auto Installed = fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, CaseSource, {"settings"}, {"Settings/Default.json"});
+			DMibExpect(Installed.f_GetLen(), ==, 1u);
+			DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Settings/Default.json"), ==, "New");
+		}
+
+		{
+			DMibTestPath("Old File Spelled Otherwise Beyond ASCII");
+
+			CStr CaseSource = RootDirectory / "UnicodeCaseSource";
+			CFile::fs_CreateDirectory(CaseSource / "Åtgärder");
+			CFile::fs_WriteStringToFile(CaseSource / "Åtgärder/Default.json", "New", false);
+			CFile::fs_WriteStringToFile(ApplicationDirectory / "åtgärder", "Old", false);
+
+			auto Installed = fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, CaseSource, {"åtgärder"}, {"Åtgärder/Default.json"});
+			DMibExpect(Installed.f_GetLen(), ==, 1u);
+			DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Åtgärder/Default.json"), ==, "New");
+		}
+	};
+#endif
+}
+
+DMibTestRegister(CAppManager_Environment_Tests, Malterlib::Cloud);

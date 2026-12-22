@@ -16,4 +16,18 @@ namespace NMib::NCloud
 		)
 		-> COnScopeExitShared
 	;
+
+	bool fg_AppManager_HasLinkedParent(NStr::CStr const &_Directory, NStr::CStr const &_File);
+	bool fg_AppManager_IsInPrivateDirectory(NStr::CStr const &_File);
+	void fg_AppManager_DeleteApplicationFile(NStr::CStr const &_Directory, NStr::CStr const &_File);
+	void fg_AppManager_CreateApplicationDirectory(NStr::CStr const &_Directory, NStr::CStr const &_RelativeDirectory);
+	auto fg_AppManager_ReplaceApplicationFiles
+		(
+			NStr::CStr const &_Directory
+			, NStr::CStr const &_SourceDirectory
+			, NContainer::TCVector<NStr::CStr> const &_OldFiles
+			, NContainer::TCVector<NStr::CStr> const &_Files
+		)
+		-> NContainer::TCVector<NStr::CStr>
+	;
 }
