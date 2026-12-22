@@ -273,7 +273,7 @@ namespace NMib::NCloud
 			NContainer::TCSet<NStr::CStr> m_Platforms; /// Leave empty to subscribe to all platforms
 			NContainer::TCSet<NStr::CStr> m_Tags;      /// Leave empty to subscribe to all tags
 			NConcurrency::TCActorFunctorWithID<NConcurrency::TCFuture<CNewVersionNotifications::CResult> (CNewVersionNotifications _VersionInfo)> m_fOnNewVersions;
-			uint32 m_nInitial = 10;
+			uint32 m_nInitial = 10;                    /// Send up to this many matching versions per application and platform, newest first.
 		};
 
 		struct CChangeTags

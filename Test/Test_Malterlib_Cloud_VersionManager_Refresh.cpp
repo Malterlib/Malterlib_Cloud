@@ -903,6 +903,96 @@ void CVersionManager_Refresh_Tests::f_DoTests()
 			}
 		}
 
+		constexpr uint32 c_nHostVersions = 21;
+		constexpr uint32 c_nOtherVersions = 4;
+		constexpr uint32 c_nInitial = 3;
+
+		CStr HostPlatform = State.m_PackageInfo.m_VersionID.m_Platform;
+		CStr OtherPlatform = "Linux-riscv64";
+
+		auto fVersionID = [](CStr const &_Platform, uint32 _iVersion)
+			{
+				CVersionManager::CVersionIDAndPlatform VersionID;
+				VersionID.m_VersionID.m_Branch = "master";
+				VersionID.m_VersionID.m_Major = 1;
+				VersionID.m_VersionID.m_Minor = 0;
+				VersionID.m_VersionID.m_Revision = _iVersion;
+				VersionID.m_Platform = _Platform;
+
+				return VersionID;
+			}
+		;
+
+		{
+			DMibTestPath("InitialVersionsPerPlatform");
+
+			CVersionManager::CVersionInformation VersionInfo;
+			VersionInfo.m_Time = NTime::CTime::fs_NowUTC() - NTime::CTimeSpanConvert::fs_CreateDaySpan(1);
+			VersionInfo.m_Configuration = "Release";
+
+			for (uint32 iVersion = 0; iVersion < c_nOtherVersions; ++iVersion)
+			{
+				VersionInfo.m_Time += NTime::CTimeSpanConvert::fs_CreateSecondSpan(1);
+				co_await fg_CallSafe(fCreateVersionOnDisk, "PlatformsApp", fVersionID(OtherPlatform, iVersion), VersionInfo);
+			}
+
+			for (uint32 iVersion = 0; iVersion < c_nHostVersions; ++iVersion)
+			{
+				VersionInfo.m_Time += NTime::CTimeSpanConvert::fs_CreateSecondSpan(1);
+				co_await fg_CallSafe(fCreateVersionOnDisk, "PlatformsApp", fVersionID(HostPlatform, iVersion), VersionInfo);
+			}
+
+			auto RefreshResult = co_await fg_CallSafe(fRefreshVersions);
+			DMibExpect(RefreshResult.m_nAdded, ==, c_nOtherVersions + c_nHostVersions);
+
+			auto fInitialVersions = [pState = AppManagerTestHelper.m_pState](TCSet<CStr> _Platforms) -> TCFuture<TCSet<CVersionManager::CVersionIDAndPlatform>>
+				{
+					TCSharedPointer<TCSet<CVersionManager::CVersionIDAndPlatform>> pVersions = fg_Construct();
+
+					CVersionManager::CSubscribeToUpdates SubscribeParams;
+					SubscribeParams.m_Application = "PlatformsApp";
+					SubscribeParams.m_Platforms = _Platforms;
+					SubscribeParams.m_nInitial = c_nInitial;
+					SubscribeParams.m_fOnNewVersions = g_ActorFunctor / [pVersions]
+						(CVersionManager::CNewVersionNotifications _Notifications) -> TCFuture<CVersionManager::CNewVersionNotifications::CResult>
+						{
+							for (auto &Notification : _Notifications.m_NewVersions)
+								(*pVersions)[Notification.m_VersionIDAndPlatform];
+
+							co_return {};
+						}
+					;
+
+					auto SubscribeResult = co_await pState->m_VersionManager.f_CallActor(&CVersionManager::f_SubscribeToUpdates)
+						(fg_Move(SubscribeParams))
+						.f_Timeout(g_Timeout, "Timed out waiting for SubscribeToUpdates")
+					;
+
+					co_return *pVersions;
+				}
+			;
+
+			TCSet<CVersionManager::CVersionIDAndPlatform> HostVersions;
+			TCSet<CVersionManager::CVersionIDAndPlatform> OtherVersions;
+			for (uint32 iVersion = 1; iVersion <= c_nInitial; ++iVersion)
+			{
+				HostVersions[fVersionID(HostPlatform, c_nHostVersions - iVersion)];
+				OtherVersions[fVersionID(OtherPlatform, c_nOtherVersions - iVersion)];
+			}
+
+			auto BothVersions = HostVersions;
+			BothVersions += OtherVersions;
+
+			auto AllPlatformsResult = co_await fg_CallSafe(fInitialVersions, TCSet<CStr>{});
+			DMibExpect(AllPlatformsResult, ==, BothVersions);
+
+			auto BothPlatformsResult = co_await fg_CallSafe(fInitialVersions, TCSet<CStr>{HostPlatform, OtherPlatform});
+			DMibExpect(BothPlatformsResult, ==, BothVersions);
+
+			auto OtherPlatformResult = co_await fg_CallSafe(fInitialVersions, TCSet<CStr>{OtherPlatform});
+			DMibExpect(OtherPlatformResult, ==, OtherVersions);
+		}
+
 		co_return {};
 	};
 }

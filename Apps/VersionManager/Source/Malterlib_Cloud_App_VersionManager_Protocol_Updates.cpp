@@ -177,22 +177,35 @@ namespace NMib::NCloud::NVersionManager
 
 				TCVector<CVersionManager::CNewVersionNotification> NewVersionNotifications;
 				auto *pApplication = mp_Applications.f_FindEqual(_Application);
-				if (pSubscription && bHasPermissions && pApplication)
+				if (pSubscription && pSubscription->m_nInitial && bHasPermissions && pApplication)
 				{
-					umint nToSend = pSubscription->m_nInitial;
-					umint nVersions = pApplication->m_VersionsByTime.f_GetLen();
-					(void)nVersions;
+					// A single limit across platforms could exclude every build of a platform that receives fewer updates.
+					TCMap<CStr, umint> nSentPerPlatform;
+					umint nFullPlatforms = 0;
+					auto fAllPlatformsFull = [&]
+						{
+							return !pSubscription->m_Platforms.f_IsEmpty() && nFullPlatforms == pSubscription->m_Platforms.f_GetLen();
+						}
+					;
+
 					decltype(pApplication->m_VersionsByTime.f_GetIterator()) iVersion;
-					for (iVersion.f_StartBackward(pApplication->m_VersionsByTime); iVersion && nToSend; --iVersion)
+					for (iVersion.f_StartBackward(pApplication->m_VersionsByTime); iVersion && !fAllPlatformsFull(); --iVersion)
 					{
 						auto &Version = *iVersion;
 						if (!fp_VersionMatchesSubscription(*pSubscription, Version))
 							continue;
+
+						auto &nSent = nSentPerPlatform[Version.f_GetIdentifier().m_Platform];
+						if (nSent >= pSubscription->m_nInitial)
+							continue;
+
+						if (++nSent == pSubscription->m_nInitial)
+							++nFullPlatforms;
+
 						auto &NewVersionNotification = NewVersionNotifications.f_Insert();
 						NewVersionNotification.m_Application = pApplication->f_GetName();
 						NewVersionNotification.m_VersionIDAndPlatform = Version.f_GetIdentifier();
 						NewVersionNotification.m_VersionInfo = Version.m_VersionInfo;
-						--nToSend;
 					}
 				}
 
