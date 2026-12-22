@@ -801,16 +801,18 @@ void CAppManager_General_Tests::f_DoTests()
 			}
 		;
 
-		auto fWantVersionAfterPublishing = [&]
-			(CVersionManager::CVersionIDAndPlatform _VersionID, fp64 _SecondsBeforeInstalled, uint32 _RetrySequence = 0) -> TCUnsafeFuture<CAppManagerInterface::CVersionIDAndPlatform>
+		// Match the timestamp as well as the ID so an earlier build cannot satisfy the wait for a rebuild.
+		auto fWantVersionAfterPublishingAt = [&]
+			(CVersionManager::CVersionIDAndPlatform _VersionID, NTime::CTime _Time, uint32 _RetrySequence, CVersionManager::CStartUploadVersion::EFlag _Flags)
+			-> TCUnsafeFuture<CAppManagerInterface::CVersionIDAndPlatform>
 			{
 				CVersionManager::CVersionInformation VersionInfo;
-				VersionInfo.m_Time = InstalledTime - NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(_SecondsBeforeInstalled);
+				VersionInfo.m_Time = _Time;
 				VersionInfo.m_Configuration = "Release";
 				VersionInfo.m_RetrySequence = _RetrySequence;
 
 				auto &State = *AppManagerTestHelper.m_pState;
-				co_await State.m_VersionManagerHelper.f_Upload(State.m_VersionManager, "CopiedTimes", _VersionID, VersionInfo, State.m_TestAppArchive)
+				co_await State.m_VersionManagerHelper.f_Upload(State.m_VersionManager, "CopiedTimes", _VersionID, VersionInfo, State.m_TestAppArchive, _Flags)
 					.f_Timeout(gs_Timeout, "Timed out uploading version")
 				;
 
@@ -820,12 +822,26 @@ void CAppManager_General_Tests::f_DoTests()
 				{
 					umint Generation = pChanges->m_Generation;
 					auto Application = co_await fGetApplication();
-					if (Application.m_NewestUnconditionalVersion == _VersionID)
+					if (Application.m_NewestUnconditionalVersion == _VersionID && Application.m_NewestUnconditionalVersionInfo.m_Time == _Time)
 						co_return fg_Move(Application.m_WantVersion);
 
 					if (!co_await pChanges->f_WaitForChange(Generation, gs_Timeout - Stopwatch.f_GetTime()))
 						co_return DMibErrorInstance("Timed out waiting for AppManager to report version '{}'"_f << _VersionID);
 				}
+			}
+		;
+
+		auto fWantVersionAfterPublishing = [&]
+			(CVersionManager::CVersionIDAndPlatform _VersionID, fp64 _SecondsBeforeInstalled, uint32 _RetrySequence = 0) -> TCUnsafeFuture<CAppManagerInterface::CVersionIDAndPlatform>
+			{
+				co_return co_await fWantVersionAfterPublishingAt
+					(
+						_VersionID
+						, InstalledTime - NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(_SecondsBeforeInstalled)
+						, _RetrySequence
+						, CVersionManager::CStartUploadVersion::EFlag_None
+					)
+				;
 			}
 		;
 
@@ -846,6 +862,12 @@ void CAppManager_General_Tests::f_DoTests()
 			auto HigherVersionID = fVersionID("master", 1, 1);
 			auto WantVersion = co_await fWantVersionAfterPublishing(HigherVersionID, 30.0);
 			DMibExpect(WantVersion, ==, HigherVersionID);
+		}
+
+		{
+			DMibTestPath("Lower ID Published After Higher ID");
+			auto WantVersion = co_await fWantVersionAfterPublishing(fVersionID("master", 0, 9), 10.0);
+			DMibExpect(WantVersion, ==, fVersionID("master", 1, 1));
 		}
 
 		{
@@ -887,6 +909,25 @@ void CAppManager_General_Tests::f_DoTests()
 			auto Application = co_await fGetApplication();
 			DMibExpect(Application.m_Version, ==, RetriedVersionID);
 			DMibExpect(Application.m_VersionInfo.m_RetrySequence, ==, 2u);
+		}
+
+		{
+			DMibTestPath("Rebuild Of The Installed ID Before A Lower ID");
+
+			auto Application = co_await fGetApplication();
+			DMibAssertTrue(Application.m_VersionInfo.m_Time.f_IsValid());
+
+			auto fAfterInstalled = [&](fp64 _Seconds)
+				{
+					return Application.m_VersionInfo.m_Time + NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(_Seconds);
+				}
+			;
+
+			auto RebuildWantVersion = co_await fWantVersionAfterPublishingAt(Application.m_Version, fAfterInstalled(5.0), 3, CVersionManager::CStartUploadVersion::EFlag_ForceOverwrite);
+			DMibExpect(RebuildWantVersion, ==, Application.m_Version);
+
+			auto WantVersion = co_await fWantVersionAfterPublishingAt(fVersionID("master", 0, 8), fAfterInstalled(10.0), 0, CVersionManager::CStartUploadVersion::EFlag_None);
+			DMibExpect(WantVersion, ==, Application.m_Version);
 		}
 
 		{
@@ -1032,6 +1073,116 @@ void CAppManager_General_Tests::f_DoTests()
 			DMibExpect(After.m_Version, ==, Before.m_Version);
 			DMibExpectTrue(After.m_VersionInfo.m_Time.f_IsValid());
 			DMibExpect(After.m_VersionInfo.m_Time, !=, NTime::CTimeConvert::fs_FromUnixMilliseconds(0));
+		}
+
+		{
+			DMibTestPath("Downgrade To An Explicit Version");
+
+			auto OlderVersionID = fVersionID("master", 0, 9);
+			auto Before = co_await fGetApplication();
+			DMibAssert(Before.m_Version, !=, OlderVersionID);
+
+			CAppManagerInterface::CApplicationUpdate Update;
+			Update.m_Version = OlderVersionID.m_VersionID;
+			Update.m_Platform = OlderVersionID.m_Platform;
+			Update.m_bUpdateSettings = false;
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Update)("CopiedTimes", Update).f_Timeout(gs_Timeout, "Timed out updating application");
+
+			auto After = co_await fGetApplication();
+			DMibExpect(After.m_Version, ==, OlderVersionID);
+			DMibExpect(After.m_VersionInfo.m_Time, ==, InstalledTime - NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(10.0));
+		}
+
+		{
+			DMibTestPath("Pending Self-Update Of An Earlier AppManager");
+
+			CStr StateFile = AppManagerInfo.m_RootDirectory / "AppManagerState.json";
+			TCSharedPointer<CTestStateChanges> pStateChanges = fg_Construct();
+			co_await AppManagerTestHelper.f_SignalFileChanges(pStateChanges, "AppManagerState.json");
+
+			co_await AppManagerTestHelper.f_StopAppManager(AppManagerInfo.f_GetHostID());
+
+			CEJsonSorted Installed = co_await
+				(
+					g_Dispatch / [StateFile]() -> TCFuture<CEJsonSorted>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted State = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(StateFile));
+						auto &Application = State["Applications"]["CopiedTimes"];
+						CEJsonSorted InstalledBefore =
+							{
+								"Version"_= Application["LastInstalledVersion"]
+								, "Time"_= Application["LastInstalledVersionInfo"]["Time"].f_Date()
+							}
+						;
+
+						Application["LastInstalledVersionFinished"] = fg_TempCopy(Application["LastInstalledVersion"]);
+						Application["LastInstalledVersionFinished"]["Platform"] = "EarlierPlatform";
+						Application["LastInstalledVersionInfoFinished"]["Time"]
+							= Application["LastInstalledVersionInfo"]["Time"].f_Date() - NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(3600.0)
+						;
+
+						CEJsonSorted PendingSelfUpdate =
+							{
+								"Name"_= "CopiedTimes"
+								, "VersionID"_= Application["LastInstalledVersion"]
+								, "VersionTime"_= NTime::CTime()
+								, "VersionRetrySequence"_= 0
+								, "StartUpdateTime"_= NTime::CTime::fs_NowUTC()
+								, "UniqueUpdateID"_= "EarlierAppManager"
+							}
+						;
+						State["PendingSelfUpdateProcess"] = fg_Move(PendingSelfUpdate);
+
+						CFile::fs_WriteStringToFile(StateFile, State.f_ToString());
+						co_return fg_Move(InstalledBefore);
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out changing state")
+			;
+			CEJsonSorted InstalledVersion = Installed["Version"];
+			CEJsonSorted InstalledTime = Installed["Time"];
+			DMibAssertTrue(InstalledVersion.f_IsObject());
+
+			co_await AppManagerTestHelper.f_StartAppManager(AppManagerInfo.f_GetHostID());
+
+			NTime::CStopwatch Stopwatch(true);
+			bool bFinished = false;
+			while (!bFinished)
+			{
+				umint Generation = pStateChanges->m_Generation;
+				bFinished = co_await
+					(
+						g_Dispatch / [StateFile, InstalledVersion, InstalledTime]() -> TCFuture<bool>
+						{
+							co_await ECoroutineFlag_CaptureExceptions;
+
+							CEJsonSorted State = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(StateFile));
+							auto *pApplications = State.f_GetMember("Applications", EJsonType_Object);
+							auto *pApplication = pApplications ? pApplications->f_GetMember("CopiedTimes", EJsonType_Object) : nullptr;
+							if (!pApplication || State.f_GetMember("PendingSelfUpdateProcess"))
+								co_return false;
+
+							auto fIsInstalled = [&](CStr const &_Version, CStr const &_VersionInfo)
+								{
+									auto *pVersion = pApplication->f_GetMember(_Version);
+									auto *pVersionInfo = pApplication->f_GetMember(_VersionInfo, EJsonType_Object);
+									auto *pTime = pVersionInfo ? pVersionInfo->f_GetMember("Time") : nullptr;
+									return pVersion && *pVersion == InstalledVersion && pTime && *pTime == InstalledTime;
+								}
+							;
+
+							co_return fIsInstalled("LastInstalledVersion", "LastInstalledVersionInfo") && fIsInstalled("LastInstalledVersionFinished", "LastInstalledVersionInfoFinished");
+						}
+					)
+					.f_Timeout(gs_Timeout, "Timed out reading state")
+				;
+
+				if (!bFinished && !co_await pStateChanges->f_WaitForChange(Generation, gs_Timeout - Stopwatch.f_GetTime()))
+					break;
+			}
+			DMibExpectTrue(bFinished);
 		}
 
 		auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple

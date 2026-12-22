@@ -212,6 +212,275 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
 		}
 
+		{
+			DMibTestPath("Retry Of Update Stopped After File Replacement");
+
+			CStr TestDirectory = AppManagerTestHelper.f_RootDirectory() / "RetriedUpdate";
+			CStr ScriptPath = TestDirectory / "PostUpdate.sh";
+			CStr PreviousVersionsPath = TestDirectory / "PreviousVersions.txt";
+			CStr ErrorScriptPath = TestDirectory / "OnError.sh";
+			CStr ErrorScriptStartedPath = TestDirectory / "OnError.Started";
+			CStr ErrorScriptReleasePath = TestDirectory / "OnError.Release";
+			CStr ErrorScriptReleasedPath = TestDirectory / "OnError.Released";
+
+			TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+			co_await AppManagerTestHelper.f_SignalFileChanges(pChanges, "OnError.Started");
+
+			co_await
+				(
+					g_Dispatch / [TestDirectory, ScriptPath, PreviousVersionsPath, ErrorScriptPath, ErrorScriptStartedPath, ErrorScriptReleasePath, ErrorScriptReleasedPath]
+					() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						for (auto &Version : {CStr("1.0.0"), CStr("1.0.1")})
+						{
+							CStr PackageDirectory = TestDirectory / Version;
+
+							CEJsonSorted VersionInfo;
+							VersionInfo["Application"] = "RetriedUpdate";
+							VersionInfo["Version"] = "master/{}"_f << Version;
+							VersionInfo["Platform"] = "TestPlatform";
+
+							CFile::fs_CreateDirectory(PackageDirectory);
+							CFile::fs_WriteStringToFile(PackageDirectory / "RetriedUpdateVersionInfo.json", VersionInfo.f_ToString());
+						}
+
+						// Fail after replacement so the retry has to migrate from the previous successful version.
+						CFile::fs_WriteStringToFile
+							(
+								ScriptPath
+								, "#!/bin/bash\n"
+								"echo \"$MalterlibCloud_PreviousVersionID\" >> '{0}'\n"
+								"if [ \"$MalterlibCloud_VersionID\" == 'master/1.0.1' ] && [ ! -f '{0}.Failed' ]; then\n"
+								"	touch '{0}.Failed'\n"
+								"	exit 1\n"
+								"fi\n"_f
+								<< PreviousVersionsPath
+								, false
+							)
+						;
+
+						// The error script opens the FIFO for reading and writing so it can signal readiness before the test releases it.
+						CFile::fs_WriteStringToFile
+							(
+								ErrorScriptPath
+								, "#!/bin/bash\n"
+								"if [ -f '{0}' ]; then\n"
+								"	exit 0\n"
+								"fi\n"
+								"mkfifo '{1}'\n"
+								"exec 3<>'{1}'\n"
+								"touch '{2}'\n"
+								"read -t 600 -u 3 Line\n"_f
+								<< ErrorScriptReleasedPath
+								<< ErrorScriptReleasePath
+								<< ErrorScriptStartedPath
+								, false
+							)
+						;
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating packages")
+			;
+
+			TCSharedPointer<CStr> pNotifiedFailedVersion = fg_Construct();
+			TCSharedPointer<TCOptional<bool>> pAddNotifiedFailure = fg_Construct();
+			auto ChangeSubscription = co_await Interface.f_CallActor(&CAppManagerInterface::f_SubscribeChangeNotifications)
+				(
+					CAppManagerInterface::CSubscribeChangeNotifications
+					{
+						.m_fOnNotification = g_ActorFunctor / [pNotifiedFailedVersion, pAddNotifiedFailure, pChanges]
+						(CAppManagerInterface::COnChangeNotificationParams _Params) -> TCFuture<void>
+						{
+							for (auto &Change : _Params.m_Changes)
+							{
+								if (Change.m_Application != "RetriedUpdate" || !Change.m_Change.f_IsOfType<CAppManagerInterface::CApplicationChange_AddOrChangeInfo>())
+									continue;
+
+								auto &Info = Change.m_Change.f_GetAsType<CAppManagerInterface::CApplicationChange_AddOrChangeInfo>().m_Info;
+								*pNotifiedFailedVersion = CStr::fs_ToStr(Info.m_FailedVersion.m_VersionID);
+								if (!*pAddNotifiedFailure)
+									*pAddNotifiedFailure = Info.m_FailedVersion.f_IsValid();
+							}
+							pChanges->f_Changed();
+
+							co_return {};
+						}
+						, .m_bWaitForNotification = false
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out subscribing to application changes")
+			;
+
+			auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					,
+					{
+						"--application-add"
+						, "--from-file"
+						, TestDirectory / "1.0.0"
+						, "--name"
+						, "RetriedUpdate"
+						, "--update-script-post-update"
+						, ScriptPath
+						, "--update-script-on-error"
+						, ErrorScriptPath
+					}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+			DMibAssert(AddResult.m_ExitCode, ==, 0u);
+
+			{
+				DMibTestPath("Add Notifies No Failure");
+
+				co_await pChanges->f_WaitFor
+					(
+						"the change notification of the added application"
+						, g_Timeout
+						, [&]
+						{
+							return (bool)*pAddNotifiedFailure;
+						}
+					)
+				;
+
+				DMibAssertTrue((bool)*pAddNotifiedFailure);
+				DMibExpectFalse(**pAddNotifiedFailure);
+			}
+
+			auto fUpdate = [&]() -> TCUnsafeFuture<uint32>
+				{
+					auto Result = co_await AppManagerTestHelper.f_LaunchSimple
+						(
+							AppManagerInfo.m_RootDirectory / "AppManager"
+							, {"--application-update-from-file", "--name", "RetriedUpdate", TestDirectory / "1.0.1"}
+							, AppManagerInfo.m_RootDirectory
+						)
+						.f_Timeout(g_Timeout, "Timed out updating application")
+					;
+					co_return Result.m_ExitCode;
+				}
+			;
+
+			auto StoppedUpdate = fUpdate();
+
+			{
+				DMibTestPath("Failure Shown While The Error Script Runs");
+
+				NTime::CStopwatch Stopwatch{true};
+				bool bErrorScriptStarted = false;
+				while (true)
+				{
+					umint Generation = pChanges->m_Generation;
+					bErrorScriptStarted = co_await
+						(
+							g_Dispatch / [ErrorScriptStartedPath]()
+							{
+								return CFile::fs_FileExists(ErrorScriptStartedPath);
+							}
+						)
+					;
+					if (bErrorScriptStarted || !co_await pChanges->f_WaitForChange(Generation, g_Timeout - Stopwatch.f_GetTime()))
+						break;
+				}
+				DMibAssertTrue(bErrorScriptStarted);
+
+				CStr FailedVersion;
+				Stopwatch.f_Start();
+				while (true)
+				{
+					umint Generation = pChanges->m_Generation;
+					auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+					if (auto pInstalled = Installed.f_FindEqual("RetriedUpdate"))
+						FailedVersion = CStr::fs_ToStr(pInstalled->m_FailedVersion.m_VersionID);
+
+					if (FailedVersion == "master/1.0.1" || !co_await pChanges->f_WaitForChange(Generation, fp64(30.0) - Stopwatch.f_GetTime()))
+						break;
+				}
+				DMibExpect(FailedVersion, ==, "master/1.0.1");
+			}
+
+			// Bash can open the FIFO for reading and writing even if AppManager has stopped the reader. CFile attempts file locking.
+			auto ReleaseResult = co_await CProcessLaunchActor::fs_LaunchSimple
+				(
+					CProcessLaunchActor::CSimpleLaunch
+					(
+						CProcessLaunch::fs_GetBashPath()
+						, {"-c", "touch '{}' && echo 1<> '{}'"_f << ErrorScriptReleasedPath << ErrorScriptReleasePath}
+						, TestDirectory
+						, CProcessLaunchActor::ESimpleLaunchFlag_None
+					)
+				)
+				.f_Timeout(g_Timeout, "Timed out releasing the error script")
+			;
+			DMibAssert(ReleaseResult.m_ExitCode, ==, 0u);
+
+			uint32 StoppedUpdateExitCode = co_await fg_Move(StoppedUpdate);
+			DMibExpect(StoppedUpdateExitCode, !=, 0u);
+
+			{
+				auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+				auto pInstalled = Installed.f_FindEqual("RetriedUpdate");
+				DMibAssertTrue(pInstalled != nullptr);
+				DMibExpect(CStr::fs_ToStr(pInstalled->m_FailedVersion.m_VersionID), ==, "master/1.0.1");
+			}
+
+			{
+				DMibTestPath("Change Notification Of Failure");
+
+				co_await pChanges->f_WaitFor
+					(
+						"the change notification of the failure"
+						, g_Timeout
+						, [&]
+						{
+							return *pNotifiedFailedVersion == "master/1.0.1";
+						}
+					)
+				;
+
+				DMibExpect(*pNotifiedFailedVersion, ==, "master/1.0.1");
+			}
+
+			co_await ChangeSubscription->f_Destroy();
+
+			uint32 RetriedUpdateExitCode = co_await fUpdate();
+			DMibExpect(RetriedUpdateExitCode, ==, 0u);
+
+			CStr PreviousVersions = co_await
+				(
+					g_Dispatch / [PreviousVersionsPath]()
+					{
+						return CFile::fs_ReadStringFromFile(PreviousVersionsPath);
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out reading previous versions")
+			;
+			DMibExpect
+				(
+					PreviousVersions
+					, ==
+					, "master/1.0.0\n"
+					"master/1.0.0\n"
+				)
+			;
+
+			auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-remove", "RetriedUpdate"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing application")
+			;
+			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
+		}
+
 		co_return {};
 	};
 

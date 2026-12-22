@@ -118,7 +118,7 @@ namespace NMib::NCloud::NAppManager
 							}
 						}
 
-						fsp_UpdateApplicationFilePermissions(Directory, _pApplication, _pApplication->m_Files, pUniqueUserGroup, fOnInfo);
+						fsp_UpdateApplicationFilePermissions(Directory, _pApplication, _pApplication->m_Settings, _pApplication->m_Files, pUniqueUserGroup, fOnInfo);
 					}
 				}
 			)
@@ -154,6 +154,12 @@ namespace NMib::NCloud::NAppManager
 
 		auto &Application = *pApplication;
 
+		auto InProgressScope = co_await (fp_SetInProgressWithWait(pApplication, "ChangeApplicationSettings") % Auditor);
+		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
+
+		if (Application.m_bDeleted)
+			co_return Auditor.f_Exception("Application has been deleted, aborting");
+
 		co_await fp_ChangeSettings_FindChanges(pState);
 
 #ifdef DPlatformFamily_Windows
@@ -180,9 +186,6 @@ namespace NMib::NCloud::NAppManager
 			State.m_Params.m_fOnInfo("No settings were changed. To update file permissions run with --force");
 			co_return {};
 		}
-
-		auto InProgressScope = co_await (fp_SetInProgressWithWait(pApplication, "ChangeApplicationSettings") % Auditor);
-		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
 		if (!(State.m_ChangedSettings & EApplicationSetting_NeedUpdateSettings) && !State.m_Params.m_bForce)
 		{
@@ -398,7 +401,7 @@ namespace NMib::NCloud::NAppManager
 					[pApplication, NewSettings = State.m_NewSettings, fOnInfo = State.m_Params.m_fOnInfo, Directory = pApplication->f_GetDirectory(), pUniqueUserGroup = mp_pUniqueUserGroup]
 					{
 						fsp_CreateApplicationUserGroup(NewSettings, fOnInfo, Directory / ".home", pUniqueUserGroup);
-						fsp_UpdateApplicationFilePermissions(Directory, pApplication, pApplication->m_Files, pUniqueUserGroup, fOnInfo);
+						fsp_UpdateApplicationFilePermissions(Directory, pApplication, NewSettings, pApplication->m_Files, pUniqueUserGroup, fOnInfo);
 					}
 				)
 				+ fp_UpdateApplicationJson(pApplication)

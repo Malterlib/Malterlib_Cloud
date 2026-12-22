@@ -57,6 +57,8 @@ namespace NMib::NCloud::NAppManager
 		{
 			PendingSelfUpdate = fsp_PendingSelfUpdateFromRecord(*pPendingSelfUpdateProcess);
 
+			// Consume the pending record at startup. If another restart interrupts reporting, the installed build can still be selected as
+			// unfinished.
 			mp_State.m_StateDatabase.m_Data.f_RemoveMember("PendingSelfUpdateProcess");
 			bChangedDatabase = true;
 		}
@@ -241,12 +243,20 @@ namespace NMib::NCloud::NAppManager
 		return BackupJson;
 	}
 
-	void CAppManagerActor::fsp_ReadApplicationVersions(CEJsonSortedYaml &o_Json, CApplication &o_Application, CPendingSelfupdate const &_PendingSelfUpdate)
+	void CAppManagerActor::fsp_ReadApplicationVersions(CEJsonSortedYaml &o_Json, CApplication &o_Application, CPendingSelfupdate &o_PendingSelfUpdate)
 	{
 		if (auto pValue = o_Json.f_GetMember("LastInstalledVersion", EJsonType_Object))
 			o_Application.m_LastInstalledVersion = CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pValue);
 		if (auto pValue = o_Json.f_GetMember("LastInstalledVersionInfo", EJsonType_Object))
 			o_Application.m_LastInstalledVersionInfo = fg_VersionInfoFromJson(*pValue, o_Application.m_LastInstalledVersion);
+
+		if (o_PendingSelfUpdate.m_Name == o_Application.m_Name && (!o_PendingSelfUpdate.m_VersionID.f_IsValid() || !o_PendingSelfUpdate.m_VersionTime.f_IsValid()))
+		{
+			o_PendingSelfUpdate.m_VersionID = o_Application.m_LastInstalledVersion;
+			o_PendingSelfUpdate.m_VersionTime = o_Application.m_LastInstalledVersionInfo.m_Time;
+			o_PendingSelfUpdate.m_VersionRetrySequence = o_Application.m_LastInstalledVersionInfo.m_RetrySequence;
+			o_PendingSelfUpdate.m_bVersionFromInstalled = true;
+		}
 
 		if (auto pValue = o_Json.f_GetMember("LastInstalledVersionFinished", EJsonType_Object))
 			o_Application.m_LastInstalledVersionFinished = CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pValue);
@@ -280,6 +290,8 @@ namespace NMib::NCloud::NAppManager
 		else
 			o_Application.m_LastFailedInstalledVersionFailureStage = EUpdateStage::EUpdateStage_Failed;
 
+		fsp_ReadMigratedVersion(o_Json, o_Application, o_PendingSelfUpdate);
+
 		if
 		(
 			o_Application.m_LastTriedInstalledVersion != o_Application.m_LastInstalledVersionFinished
@@ -290,10 +302,10 @@ namespace NMib::NCloud::NAppManager
 			if
 			(
 				(
-					o_Application.m_Name != _PendingSelfUpdate.m_Name
-					|| o_Application.m_LastTriedInstalledVersion != _PendingSelfUpdate.m_VersionID
-					|| o_Application.m_LastTriedInstalledVersionInfo.m_Time != _PendingSelfUpdate.m_VersionTime
-					|| o_Application.m_LastTriedInstalledVersionInfo.m_RetrySequence != _PendingSelfUpdate.m_VersionRetrySequence
+					o_Application.m_Name != o_PendingSelfUpdate.m_Name
+					|| o_Application.m_LastTriedInstalledVersion != o_PendingSelfUpdate.m_VersionID
+					|| o_Application.m_LastTriedInstalledVersionInfo.m_Time != o_PendingSelfUpdate.m_VersionTime
+					|| o_Application.m_LastTriedInstalledVersionInfo.m_RetrySequence != o_PendingSelfUpdate.m_VersionRetrySequence
 				)
 				&& (o_Application.m_LastFailedInstalledVersionFailureStage > EUpdateStage::EUpdateStage_DownloadVersion)
 			)
@@ -303,6 +315,43 @@ namespace NMib::NCloud::NAppManager
 				o_Application.m_LastFailedInstalledVersionRetrySequence = o_Application.m_LastTriedInstalledVersionInfo.m_RetrySequence;
 			}
 		}
+	}
+
+	void CAppManagerActor::fsp_ReadMigratedVersion(CEJsonSortedYaml &o_Json, CApplication &o_Application, CPendingSelfupdate const &_PendingSelfUpdate)
+	{
+		// Infer migration state for legacy records. They can describe installed files whose migration failed.
+		bool bFailureOfInstalledVersion
+			= o_Application.m_LastTriedInstalledVersion == o_Application.m_LastInstalledVersion
+			&& o_Application.m_LastTriedInstalledVersionInfo.m_Time == o_Application.m_LastInstalledVersionInfo.m_Time
+			&& o_Application.m_LastTriedInstalledVersionInfo.m_RetrySequence == o_Application.m_LastInstalledVersionInfo.m_RetrySequence
+		;
+		bool bPendingSelfUpdateOfInstalledVersion
+			= _PendingSelfUpdate.m_Name == o_Application.m_Name
+			&& _PendingSelfUpdate.m_VersionID == o_Application.m_LastInstalledVersion
+			&& _PendingSelfUpdate.m_VersionTime == o_Application.m_LastInstalledVersionInfo.m_Time
+		;
+		bool bInstalledVersionMigrated
+			= !bFailureOfInstalledVersion
+			|| bPendingSelfUpdateOfInstalledVersion
+			|| o_Application.m_LastFailedInstalledVersionFailureStage < EUpdateStage::EUpdateStage_SaveApplicationState
+			||
+			(
+				o_Application.m_LastFailedInstalledVersionFailureStage >= EUpdateStage::EUpdateStage_StartNewApp
+				&& o_Application.m_LastFailedInstalledVersionFailureStage <= EUpdateStage::EUpdateStage_Finished
+			)
+		;
+
+		// An older AppManager can update the installed files after a rollback without updating the saved migration version. A subsequent
+		// script can therefore receive an earlier migration version.
+		if (auto pValue = o_Json.f_GetMember("LastMigratedVersion", EJsonType_Object))
+			o_Application.m_LastMigratedVersion = CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pValue);
+		else
+			o_Application.m_LastMigratedVersion = bInstalledVersionMigrated ? o_Application.m_LastInstalledVersion : o_Application.m_LastInstalledVersionFinished;
+
+		if (auto pValue = o_Json.f_GetMember("LastMigratedVersionInfo", EJsonType_Object))
+			o_Application.m_LastMigratedVersionInfo = fg_VersionInfoFromJson(*pValue, o_Application.m_LastMigratedVersion);
+		else
+			o_Application.m_LastMigratedVersionInfo = bInstalledVersionMigrated ? o_Application.m_LastInstalledVersionInfo : o_Application.m_LastInstalledVersionInfoFinished;
 	}
 
 	void CAppManagerActor::fsp_ReadApplicationState(CEJsonSortedYaml &o_Json, CApplication &o_Application)
@@ -384,6 +433,8 @@ namespace NMib::NCloud::NAppManager
 		ApplicationJson["LastInstalledVersionInfo"] = Application.m_LastInstalledVersionInfo.f_ToJson<CEJsonSortedYaml>();
 		ApplicationJson["LastInstalledVersionFinished"] = Application.m_LastInstalledVersionFinished.f_ToJson<CEJsonSortedYaml>();
 		ApplicationJson["LastInstalledVersionInfoFinished"] = Application.m_LastInstalledVersionInfoFinished.f_ToJson<CEJsonSortedYaml>();
+		ApplicationJson["LastMigratedVersion"] = Application.m_LastMigratedVersion.f_ToJson<CEJsonSortedYaml>();
+		ApplicationJson["LastMigratedVersionInfo"] = Application.m_LastMigratedVersionInfo.f_ToJson<CEJsonSortedYaml>();
 		ApplicationJson["LastTriedInstalledVersion"] = Application.m_LastTriedInstalledVersion.f_ToJson<CEJsonSortedYaml>();
 		ApplicationJson["LastTriedInstalledVersionInfo"] = Application.m_LastTriedInstalledVersionInfo.f_ToJson<CEJsonSortedYaml>();
 		ApplicationJson["LastTriedInstalledVersionError"] = Application.m_LastTriedInstalledVersionError;

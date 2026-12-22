@@ -63,7 +63,7 @@ namespace NMib::NCloud::NAppManager
 							fOnInfo(Output.f_TrimRight());
 					}
 
-					fsp_UpdateApplicationFilePermissions(Directory, pApplication, pApplication->m_Files, pUniqueUserGroup, fOnInfo);
+					fsp_UpdateApplicationFilePermissions(Directory, pApplication, pApplication->m_Settings, pApplication->m_Files, pUniqueUserGroup, fOnInfo);
 
 					return Files;
 				}

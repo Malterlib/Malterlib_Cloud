@@ -27,14 +27,49 @@ namespace NMib::NCloud::NAppManager
 		OutApplication.m_Version = _Application.m_LastInstalledVersion;
 		OutApplication.m_VersionInfo = _Application.m_LastInstalledVersionInfo;
 
+		// Keep a running attempt out of the failure field until it records a failure.
+		auto fUpdateRunning = [&](TCWeakPointer<CUpdateApplicationState> const &_pUpdateWeak)
+			{
+				auto pUpdate = _pUpdateWeak.f_Lock();
+				return pUpdate && pUpdate->m_pApplication.f_Get() == &_Application && pUpdate->m_bSetLastTried && !pUpdate->m_bFailureRecorded;
+			}
+		;
+
+		bool bUpdateRunning = false;
+		if (fUpdateRunning(mp_pPendingSelfUpdate))
+		{
+			auto pPending = mp_pPendingSelfUpdate.f_Lock();
+			bUpdateRunning
+				= !pPending->m_bSuperseded
+				&& pPending->m_VersionID == _Application.m_LastTriedInstalledVersion
+				&& pPending->m_VersionTime == _Application.m_LastTriedInstalledVersionInfo.m_Time
+				&& pPending->m_VersionRetrySequence == _Application.m_LastTriedInstalledVersionInfo.m_RetrySequence
+			;
+		}
+
+		if (auto *pPending = mp_State.m_StateDatabase.m_Data.f_GetMember("PendingSelfUpdateProcess"))
+		{
+			if (auto *pName = pPending->f_GetMember("Name"); pName && pName->f_IsString() && pName->f_String() == _Application.m_Name)
+				bUpdateRunning = true;
+		}
+		for (auto &pUpdateWeak : mp_RunningUpdates)
+		{
+			if (fUpdateRunning(pUpdateWeak))
+			{
+				bUpdateRunning = true;
+				break;
+			}
+		}
+
 		if
 		(
-			fp_VersionIsNewer
+			!bUpdateRunning
+			&& fp_VersionIsNewer
 			(
 				_Application.m_LastTriedInstalledVersion
 				, _Application.m_LastTriedInstalledVersionInfo
-				, OutApplication.m_Version
-				, OutApplication.m_VersionInfo
+				, _Application.m_LastInstalledVersionFinished
+				, _Application.m_LastInstalledVersionInfoFinished
 				, _Application.m_Settings.m_UpdateTags
 				, _Application.m_Settings.m_UpdateBranches
 			)

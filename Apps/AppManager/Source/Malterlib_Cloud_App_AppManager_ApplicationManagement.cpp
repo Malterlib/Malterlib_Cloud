@@ -227,14 +227,14 @@ namespace NMib::NCloud::NAppManager
 		(
 			CStr const &_ApplicationDir
 			, TCSharedPointer<CApplication> const &_pApplication
+			, CApplicationSettings const &_Settings
 			, TCVector<CStr> const &_Files
 			, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 			, TCFunction<void (CStr const &_Info)> const &_fLogInfo
 		)
 	{
-		auto &Settings = _pApplication->m_Settings;
-		auto User = _pUniqueUserGroup->f_GetUser(Settings.m_RunAsUser);
-		auto Group = _pUniqueUserGroup->f_GetGroup(Settings.m_RunAsGroup);
+		auto User = _pUniqueUserGroup->f_GetUser(_Settings.m_RunAsUser);
+		auto Group = _pUniqueUserGroup->f_GetGroup(_Settings.m_RunAsGroup);
 		auto fSetOwners = [&](CStr &&_Directory)
 			{
 				while (_Directory.f_GetLen() >= _ApplicationDir.f_GetLen())

@@ -141,10 +141,12 @@ namespace NMib::NCloud::NAppManager
 		auto InProgressScope = pApplication->f_SetInProgress("Add Application");
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
-		fp_OnApplicationAdded(pApplication);
-
 		pApplication->m_LastInstalledVersionFinished = pApplication->m_LastInstalledVersion;
 		pApplication->m_LastInstalledVersionInfoFinished = pApplication->m_LastInstalledVersionInfo;
+		pApplication->m_LastMigratedVersion = pApplication->m_LastInstalledVersion;
+		pApplication->m_LastMigratedVersionInfo = pApplication->m_LastInstalledVersionInfo;
+
+		fp_OnApplicationAdded(pApplication);
 
 		co_await (fp_UpdateApplicationJson(pApplication) % "Failed to save state" % Auditor);
 

@@ -225,6 +225,17 @@ namespace NMib::NCloud::NAppManager
 		if (Application.m_bDeleted)
 			co_return DMibErrorInstance("Application has been deleted, aborting");
 
+		// A mirror can serve the same build with a lower retry sequence than the offer that selected it. Keep the higher sequence when
+		// recording a failure.
+		if (VersionInfo.m_Time == State.m_VersionTime)
+			VersionInfo.m_RetrySequence = fg_Max(VersionInfo.m_RetrySequence, State.m_VersionRetrySequence);
+
+		if (auto *pVersionManagerApplication = mp_VersionManagerApplications.f_FindEqual(Application.m_Settings.m_VersionManagerApplication))
+			VersionInfo.m_RetrySequence = fg_Max(VersionInfo.m_RetrySequence, fsp_HighestOfferedRetrySequence(*pVersionManagerApplication, State.m_VersionID, VersionInfo.m_Time));
+
+		if (State.m_VersionID == Application.m_LastTriedInstalledVersion && VersionInfo.m_Time == Application.m_LastTriedInstalledVersionInfo.m_Time)
+			VersionInfo.m_RetrySequence = fg_Max(VersionInfo.m_RetrySequence, Application.m_LastTriedInstalledVersionInfo.m_RetrySequence);
+
 		State.m_pVersionInfo = fg_Construct(VersionInfo);
 
 		if (State.m_bDryRun)
@@ -233,10 +244,21 @@ namespace NMib::NCloud::NAppManager
 		if (State.m_bUpdateSettings)
 			co_await fp_UpdateApplication_MakeNewSettings(_pState);
 
+		// Record the downloaded timestamp so completion compares the build actually applied. An explicit version request can fail before
+		// that timestamp is available.
+		State.m_VersionTime = VersionInfo.m_Time;
+		State.m_VersionRetrySequence = VersionInfo.m_RetrySequence;
+
+		// Recording the attempt sends no application change, so change subscribers see it with the next one, at the latest when the
+		// attempt saves its state or fails.
 		State.m_bSetLastTried = true;
 		Application.m_LastTriedInstalledVersion = State.m_VersionID;
 		Application.m_LastTriedInstalledVersionInfo = VersionInfo;
 		Application.m_LastTriedInstalledVersionError.f_Clear();
+
+		// The result of a self-update that startup finishes must not replace the result of this attempt, also after this attempt ends.
+		if (auto pPending = mp_pPendingSelfUpdate.f_Lock(); pPending && pPending->m_pApplication.f_Get() == &Application)
+			pPending->m_bSuperseded = true;
 
 		State.m_fUpdateVersionInfo = [pApplication = State.m_pApplication, VersionID = State.m_VersionID, VersionInfo]
 			{

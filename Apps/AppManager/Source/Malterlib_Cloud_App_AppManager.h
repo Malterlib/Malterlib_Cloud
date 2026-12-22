@@ -205,6 +205,9 @@ namespace NMib::NCloud::NAppManager
 			CVersionManager::CVersionIDAndPlatform m_LastInstalledVersionFinished;
 			CVersionManager::CVersionInformation m_LastInstalledVersionInfoFinished;
 
+			CVersionManager::CVersionIDAndPlatform m_LastMigratedVersion; /// Supplies the previous version for scripts after a migration or initial install.
+			CVersionManager::CVersionInformation m_LastMigratedVersionInfo;
+
 			CVersionManager::CVersionIDAndPlatform m_LastTriedInstalledVersion;
 			CVersionManager::CVersionInformation m_LastTriedInstalledVersionInfo;
 			CStr m_LastTriedInstalledVersionError;
@@ -555,7 +558,10 @@ namespace NMib::NCloud::NAppManager
 			bool m_bCancel = false;
 			bool m_bCancelOnAppManagerStop = false;
 			bool m_bSetLastTried = false;
+			bool m_bPendingSelfUpdate = false; /// Reports a self-update that a previous AppManager process installed.
+			bool m_bSuperseded = false;
 			bool m_bBypassCoordination = false;
+			bool m_bFailureRecorded = false;   /// The failure is visible in application info while the error script still runs.
 		};
 
 		struct CSelectedUpdateVersion
@@ -604,6 +610,12 @@ namespace NMib::NCloud::NAppManager
 			EApplicationSetting m_ChangedSettings = EApplicationSetting_None;
 		};
 
+		struct CInstalledVersion
+		{
+			CVersionManager::CVersionIDAndPlatform m_Version;
+			CVersionManager::CVersionInformation m_Info;
+		};
+
 		struct CUpdateScriptLaunch
 		{
 			CStr m_Description;
@@ -648,6 +660,7 @@ namespace NMib::NCloud::NAppManager
 			CVersionManager::CVersionIDAndPlatform m_VersionID;
 			CTime m_VersionTime;
 			uint32 m_VersionRetrySequence = 0;
+			bool m_bVersionFromInstalled = false;
 		};
 
 		enum class ERebootResult : uint32
@@ -701,7 +714,8 @@ namespace NMib::NCloud::NAppManager
 		static void fsp_ReadApplicationSettings(CEJsonSortedYaml &o_Json, CApplicationSettings &o_Settings);
 		static void fsp_ReadBackupSettings(CEJsonSortedYaml &o_Json, CApplicationSettings &o_Settings);
 		static auto fsp_BackupSettingsToJson(CApplicationSettings const &_Settings) -> CEJsonSortedYaml;
-		static void fsp_ReadApplicationVersions(CEJsonSortedYaml &o_Json, CApplication &o_Application, CPendingSelfupdate const &_PendingSelfUpdate);
+		static void fsp_ReadApplicationVersions(CEJsonSortedYaml &o_Json, CApplication &o_Application, CPendingSelfupdate &o_PendingSelfUpdate);
+		static void fsp_ReadMigratedVersion(CEJsonSortedYaml &o_Json, CApplication &o_Application, CPendingSelfupdate const &_PendingSelfUpdate);
 		static void fsp_ReadApplicationState(CEJsonSortedYaml &o_Json, CApplication &o_Application);
 		void fp_ReadKnownRemoteApplications();
 		void fp_InitApplications();
@@ -753,6 +767,7 @@ namespace NMib::NCloud::NAppManager
 			(
 				CStr const &_ApplicationDir
 				, TCSharedPointer<CApplication> const &_pApplication
+				, CApplicationSettings const &_Settings
 				, TCVector<CStr> const &_Files
 				, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 				, TCFunction<void (CStr const &_Info)> const &_fLogInfo
@@ -949,6 +964,10 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_SendMissedUpdateNotifications(CStr _SubscriptionID, uint64 _LastSeenNotification);
 		TCFuture<void> fp_SendUpdateNotification(CStr _SubscriptionID, CAppManagerInterface::CUpdateNotification _Notification, bool _bSequence);
 
+		bool fp_IsOtherUpdateRunning(CUpdateApplicationState const &_State);
+		bool fp_IsRemovedSelfUpdateSource(CUpdateApplicationState const &_State);
+		bool fp_RecordSupersededSelfUpdateFinished(CUpdateApplicationState const &_State, EUpdateStage _Stage, CInstalledVersion const &_Installed);
+		bool fp_IsOtherAttemptRecorded(CUpdateApplicationState const &_State);
 		TCFuture<void> fp_CoordinateUpdateStage(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, CAppManagerInterface::CUpdateNotification _Notification);
 		void fp_RecordFailedUpdate(TCSharedPointerSupportWeak<CUpdateApplicationState> const &_pState, CStr const &_Message);
 
@@ -1111,6 +1130,7 @@ namespace NMib::NCloud::NAppManager
 		uint64 mp_AppStageChangeSequence = 0;
 
 		TCSet<TCWeakPointer<CUpdateApplicationState>> mp_RunningUpdates;
+		TCWeakPointer<CUpdateApplicationState> mp_pPendingSelfUpdate; /// Non-owning reference so application info can report a self-update that startup is finishing.
 
 		TCPromise<void> mp_CancelRunningUpdatesOnStopAppManagerPromise;
 

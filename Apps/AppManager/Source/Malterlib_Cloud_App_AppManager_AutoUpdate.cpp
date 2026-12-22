@@ -185,41 +185,89 @@ namespace NMib::NCloud::NAppManager
 		if (_Flags & EFindVersionFlag_ForAdd)
 			return VersionID;
 
+		// File replacement updates the installed build before the update finishes. Allow the same build to be selected again until it
+		// finishes.
+		bool bCurrentFinished = _pApplication->m_LastInstalledVersionFinished == CurrentVersionID && _pApplication->m_LastInstalledVersionInfoFinished.m_Time == CurrentVersionInfo.m_Time;
+
+		// Copying a local package can reset its file times. A higher version ID on the installed branch can therefore have an earlier timestamp.
+		auto fIsHigherOnSameBranch = [&](CVersionManager::CVersionIDAndPlatform const &_VersionID)
+			{
+				return _VersionID.m_VersionID.m_Branch == CurrentVersionID.m_VersionID.m_Branch && _VersionID.m_VersionID > CurrentVersionID.m_VersionID;
+			}
+		;
+
+		CStr NotNewerError;
 		if
 		(
 			VersionID.m_VersionID.m_Branch == CurrentVersionID.m_VersionID.m_Branch
-			&& (VersionID < CurrentVersionID || (VersionID == CurrentVersionID && o_VersionInfo.m_Time == CurrentVersionInfo.m_Time))
+			&& (VersionID < CurrentVersionID || (VersionID == CurrentVersionID && o_VersionInfo.m_Time == CurrentVersionInfo.m_Time && bCurrentFinished))
 		)
 		{
 			if (_RequiredTags.f_IsEmpty())
-				o_Error = "No newer version in the same branch as the currently installed version was found";
+				NotNewerError = "No newer version in the same branch as the currently installed version was found";
 			else
-				o_Error = "No newer version with the required tags and in the same branch as the currently installed version was found";
-			return {};
+				NotNewerError = "No newer version with the required tags and in the same branch as the currently installed version was found";
+		}
+		else if (CurrentVersionID.f_IsValid() && !fIsHigherOnSameBranch(VersionID) && o_VersionInfo.m_Time < CurrentVersionInfo.m_Time)
+			NotNewerError = fg_Format("The selected version {} was older than the currently installed version", VersionID);
+
+		if (!NotNewerError.f_IsEmpty())
+		{
+			// Scan older cached offers for a higher ID on the installed branch, an eligible rebuild or the unfinished installed build. The
+			// fallback stays on the installed branch, and the installed build matches only on the installed platform.
+			auto fIsEligibleInstalledID = [&](CVersionManager::CVersionIDAndPlatform const &_VersionID, CVersionManager::CVersionInformation const &_VersionInfo)
+				{
+					if (_VersionID != CurrentVersionID)
+						return false;
+
+					if (_VersionInfo.m_Time == CurrentVersionInfo.m_Time)
+						return !bCurrentFinished;
+
+					return _VersionInfo.m_Time > CurrentVersionInfo.m_Time;
+				}
+			;
+
+			VersionID = {};
+			for (--iVersion; iVersion; --iVersion)
+			{
+				auto &RemoteVersion = *iVersion;
+
+				if (RemoteVersion.f_GetVersionID().m_Platform != _Platform)
+					continue;
+
+				if (!fIsHigherOnSameBranch(RemoteVersion.f_GetVersionID()) && !fIsEligibleInstalledID(RemoteVersion.f_GetVersionID(), RemoteVersion.m_VersionInfo))
+					continue;
+
+				if (!fg_MatchesBranchesAndTags(RemoteVersion.f_GetVersionID(), RemoteVersion.m_VersionInfo, _AllowedBranches, _RequiredTags))
+					continue;
+
+				VersionID = RemoteVersion.f_GetVersionID();
+				o_VersionInfo = RemoteVersion.m_VersionInfo;
+				break;
+			}
+
+			if (!VersionID.f_IsValid())
+			{
+				o_Error = fg_Move(NotNewerError);
+				return {};
+			}
 		}
 
-		// The builds of a branch are published in version order, so a failed version is the highest one available and a higher ID with an older
-		// timestamp is not passed over. A failed version holds automatic updates until a newer build is published.
+		o_VersionInfo.m_RetrySequence = fsp_HighestOfferedRetrySequence(*pVersionManagerApp, VersionID, o_VersionInfo.m_Time);
+
+		// A recorded failure after download blocks automatic retries of that build unless its retry sequence increases. A failed manual
+		// download or an interrupted retry can leave the earlier failure in effect.
 		if
 		(
 			!(_Flags & EFindVersionFlag_RetryFailed)
 			&& _pApplication->m_LastTriedInstalledVersion.f_IsValid()
 			&& VersionID == _pApplication->m_LastTriedInstalledVersion
 			&& o_VersionInfo.m_Time == _pApplication->m_LastTriedInstalledVersionInfo.m_Time
-			&& o_VersionInfo.m_RetrySequence == _pApplication->m_LastTriedInstalledVersionInfo.m_RetrySequence
+			&& o_VersionInfo.m_RetrySequence <= _pApplication->m_LastTriedInstalledVersionInfo.m_RetrySequence // A mirror can offer a lower one
 			&& LastFailedInstalledVersionFailureStage > EUpdateStage::EUpdateStage_DownloadVersion
 		)
 		{
 			o_Error = "Already tried and failed to install this version";
-			return {};
-		}
-
-		// Copying a local package can reset its file times. A higher version ID on the installed branch can therefore have an earlier timestamp.
-		bool bHigherOnSameBranch = VersionID.m_VersionID.m_Branch == CurrentVersionID.m_VersionID.m_Branch && VersionID.m_VersionID > CurrentVersionID.m_VersionID;
-
-		if (!bHigherOnSameBranch && CurrentVersionID.f_IsValid() && o_VersionInfo.m_Time < CurrentVersionInfo.m_Time)
-		{
-			o_Error = fg_Format("The selected version {} was older than the currently installed version", VersionID);
 			return {};
 		}
 

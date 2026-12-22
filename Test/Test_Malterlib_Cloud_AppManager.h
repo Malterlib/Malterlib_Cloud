@@ -22,6 +22,8 @@
 #include <Mib/Cloud/App/AppManager>
 #include <Mib/Cloud/App/CloudManager>
 #include <Mib/Cloud/App/VersionManager>
+#include <Mib/File/ChangeNotificationActor>
+#include <Mib/Concurrency/LogError>
 
 using namespace NMib;
 using namespace NMib::NConcurrency;
@@ -122,6 +124,8 @@ namespace NMib::NCloud
 			TCVector<COnScopeExitShared> m_InProcessLaunchScopes;
 
 			TCActor<CDistributedAppLogForwarder> m_LogForwarder;
+			TCActor<CFileChangeNotificationActor> m_FileChangeNotificationActor;
+			TCVector<CActorSubscription> m_FileChangeSubscriptions;
 
 			umint m_nAppManagers = 0;
 			fp64 m_Timeout = 60.0;
@@ -147,6 +151,7 @@ namespace NMib::NCloud
 		TCFuture<void> f_StartCloudManager();
 		TCFuture<void> f_StopAppManager(CStr _HostID);
 		TCFuture<void> f_StartAppManager(CStr _HostID);
+		TCFuture<void> f_SignalFileChanges(TCSharedPointer<CTestStateChanges> _pChanges, CStr _FileName);
 		TCFuture<void> f_Destroy();
 		CStr f_RootDirectory();
 

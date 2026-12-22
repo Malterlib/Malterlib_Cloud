@@ -244,14 +244,17 @@ namespace NMib::NCloud::NAppManager
 				Environment[fPrefixName("Configuration")] = "{}"_f << _pVersionInformation->m_Configuration;
 				Environment[fPrefixName("Tags")] = "{vs,vb}"_f << _pVersionInformation->m_Tags;
 				Environment[fPrefixName("RetrySequence")] = "{}"_f << _pVersionInformation->m_RetrySequence;
-				Environment[fPrefixName("ExtraInfo")] = _pVersionInformation->m_ExtraInfo.f_ToString(nullptr);
+				Environment[fPrefixName("ExtraInfo")] = _pVersionInformation->m_ExtraInfo.f_IsValid() ? _pVersionInformation->m_ExtraInfo.f_ToString(nullptr) : CStr("{}");
 				Environment[fPrefixName("NumFiles")] = "{}"_f << _pVersionInformation->m_nFiles;
 				Environment[fPrefixName("NumBytes")] = "{}"_f << _pVersionInformation->m_nBytes;
 			}
 		;
 
-		fAddVersionInformation("", _VersionID, _pVersionInformation);
-		fAddVersionInformation("Previous", _PreviousVersionID, &_PreviousVersionInformation);
+		{
+			auto CaptureScope = co_await (g_CaptureExceptions % "Failed to encode version metadata for the update script");
+			fAddVersionInformation("", _VersionID, _pVersionInformation);
+			fAddVersionInformation("Previous", _PreviousVersionID, &_PreviousVersionInformation);
+		}
 
 		if (_pVersionInformation)
 		{
