@@ -38,6 +38,36 @@ namespace NMib::NCloud::NAppManager
 		fp_UpdateApplicationDependencies();
 	}
 
+#ifdef DPlatformFamily_Linux
+	auto CAppManagerActor::fp_GetEncryptionScriptEnvironment(CApplication const &_Application, EEncryptOperation _Operation, bool _bForceOverwrite) -> TCMap<CStr, CStr>
+	{
+		CStr UniqueName = CHash_SHA256::fs_DigestFromData(mp_State.m_RootDirectory.f_GetStr(), mp_State.m_RootDirectory.f_GetLen()).f_GetString().f_Left(8);
+
+		CStr DeviceName;
+		if (mp_State.m_ConfigDatabase.m_Data.f_GetMemberValue("UniqueEncriptionDeviceName", true).f_Boolean())
+			DeviceName = "enc_{}_{}"_f << UniqueName << _Application.m_Name.f_LowerCase();
+		else
+			DeviceName = "enc_{}"_f << _Application.m_Name.f_LowerCase();
+
+		CStr ZPoolName;
+		if (mp_State.m_ConfigDatabase.m_Data.f_GetMemberValue("UniqueZPoolName", false).f_Boolean())
+			ZPoolName = "zpool_{}_{}"_f << UniqueName << _Application.m_Name.f_LowerCase();
+		else
+			ZPoolName = "zpool_{}"_f << _Application.m_Name.f_LowerCase();
+
+		TCMap<CStr, CStr> Environment;
+		Environment["MibCloudApp_EncryptionStorage"] = _Application.m_Settings.m_EncryptionStorage;
+		Environment["MibCloudApp_EncryptionFileSystem"] = _Application.m_Settings.m_EncryptionFileSystem;
+		Environment["MibCloudApp_DeviceName"] = DeviceName;
+		Environment["MibCloudApp_ZPoolName"] = ZPoolName;
+		Environment["MibCloudApp_MountPoint"] = _Application.f_GetDirectory();
+		if (_Operation == EEncryptOperation_Setup && _bForceOverwrite)
+			Environment["MibCloudApp_ForceOverwrite"] = "1";
+
+		return Environment;
+	}
+#endif
+
 	TCFuture<void> CAppManagerActor::fp_ChangeEncryption(TCSharedPointer<CApplication> _pApplication, EEncryptOperation _Operation, bool _bForceOverwrite)
 	{
 		auto pEncryptionApplication = _pApplication;
@@ -81,29 +111,6 @@ namespace NMib::NCloud::NAppManager
 			Key = co_await KeyManagerInfo.m_Actor.f_CallActor(&CKeyManager::f_RequestKey)(pEncryptionApplication->m_Name, c_KeyBits / 8);
 		}
 
-		CStr UniqueName = CHash_SHA256::fs_DigestFromData(mp_State.m_RootDirectory.f_GetStr(), mp_State.m_RootDirectory.f_GetLen()).f_GetString().f_Left(8);
-
-		CStr DeviceName;
-		if (mp_State.m_ConfigDatabase.m_Data.f_GetMemberValue("UniqueEncriptionDeviceName", true).f_Boolean())
-			DeviceName = "enc_{}_{}"_f << UniqueName << pEncryptionApplication->m_Name.f_LowerCase();
-		else
-			DeviceName = "enc_{}"_f << pEncryptionApplication->m_Name.f_LowerCase();
-
-		CStr ZPoolName;
-		if (mp_State.m_ConfigDatabase.m_Data.f_GetMemberValue("UniqueZPoolName", false).f_Boolean())
-			ZPoolName = "zpool_{}_{}"_f << UniqueName << pEncryptionApplication->m_Name.f_LowerCase();
-		else
-			ZPoolName = "zpool_{}"_f << pEncryptionApplication->m_Name.f_LowerCase();
-
-		TCMap<CStr, CStr> Environment;
-		Environment["MibCloudApp_EncryptionStorage"] = pEncryptionApplication->m_Settings.m_EncryptionStorage;
-		Environment["MibCloudApp_EncryptionFileSystem"] = pEncryptionApplication->m_Settings.m_EncryptionFileSystem;
-		Environment["MibCloudApp_DeviceName"] = DeviceName;
-		Environment["MibCloudApp_ZPoolName"] = ZPoolName;
-		Environment["MibCloudApp_MountPoint"] = pEncryptionApplication->f_GetDirectory();
-		if (_Operation == EEncryptOperation_Setup && _bForceOverwrite)
-			Environment["MibCloudApp_ForceOverwrite"] = "1";
-
 		ch8 const *pScript = nullptr;
 		ch8 const *pDesc = nullptr;
 
@@ -130,7 +137,7 @@ namespace NMib::NCloud::NAppManager
 				(
 					pScript
 					, pDesc
-					, fg_Move(Environment)
+					, fp_GetEncryptionScriptEnvironment(*pEncryptionApplication, _Operation, _bForceOverwrite)
 					, [Key](NMib::NStr::CStr const &_Output, TCActor<CProcessLaunchActor> const &_LaunchActor)
 					{
 						if (_Output == "PROVIDE KEY")

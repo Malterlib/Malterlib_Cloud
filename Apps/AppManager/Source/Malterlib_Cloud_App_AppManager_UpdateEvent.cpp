@@ -214,78 +214,12 @@ namespace NMib::NCloud::NAppManager
 		Notification.m_UpdateID = _pState->m_UniqueUpdateID;
 		Notification.m_bCoordinateWait = true;
 
-		{
-			auto &Application = *_pState->m_pApplication;
-
-			if (_Stage != Application.m_WantUpdateStage)
-			{
-				Application.m_WantUpdateStage = _Stage;
-				if (_Stage == EUpdateStage::EUpdateStage_SyncStart)
-					Application.m_UpdateStartSequence = ++mp_AppStageChangeSequence;
-				fp_OnAppUpdateInfoChange(_pState->m_pApplication);
-			}
-
-			if (_Stage == EUpdateStage::EUpdateStage_SyncStart)
-			{
-				co_await fp_SendUpdateNotifications(Notification);
-				co_await fp_Coordination_WaitForOurAppsTurnToUpdate(_pState);
-			}
-
-			auto UpdateType = Application.f_GetUpdateType(_pState->m_bBypassCoordination);
-			switch (UpdateType)
-			{
-			case EDistributedAppUpdateType_AllAtOnce:
-			case EDistributedAppUpdateType_OneAtATime:
-				{
-					if (_Stage == EUpdateStage::EUpdateStage_None)
-					{
-						co_await fp_SendUpdateNotifications(Notification);
-						co_await fp_Coordination_WaitForAllToReachWantUpdateStage
-							(
-								_pState
-								, EUpdateStage::EUpdateStage_None
-								, 10.0 * 60.0
-								, EWaitStageFlag_IgnoreFailed | EWaitStageFlag_DisallowInProgressStates
-								, TCFunctionMutable<bool ()>{}
-							)
-						;
-					}
-					else if (_Stage == EUpdateStage::EUpdateStage_StopOldApp)
-					{
-						co_await fp_SendUpdateNotifications(Notification);
-						if (UpdateType == EDistributedAppUpdateType_OneAtATime)
-							co_await fp_Coordination_OneAtATime_WaitForOurTurnToUpdate(_pState);
-						else
-						{
-							co_await fp_Coordination_WaitForAllToReachWantUpdateStage
-								(
-									_pState
-									, EUpdateStage::EUpdateStage_StopOldApp
-									, 30.0 * 60.0
-									, EWaitStageFlag_None
-									, TCFunctionMutable<bool ()>{}
-								)
-							;
-						}
-					}
-					break;
-				}
-			case EDistributedAppUpdateType_Independent:
-				{
-					break;
-				}
-			default:
-				{
-					DNeverGetHere;
-					break;
-				}
-			}
-		}
-
-		bool bUpdatedAppInfo = false;
+		co_await fp_CoordinateUpdateStage(_pState, Notification);
 
 		Notification.m_bCoordinateWait = false;
 		co_await fp_SendUpdateNotifications(Notification);
+
+		bool bUpdatedAppInfo = false;
 
 		if (_Stage != Application.m_UpdateStage)
 		{
@@ -300,24 +234,11 @@ namespace NMib::NCloud::NAppManager
 			else if (_Stage == EUpdateStage::EUpdateStage_Failed)
 			{
 				bUpdatedAppInfo = true;
-				if (Application.m_LastFailedInstalledVersionFailureStage != Application.m_UpdateStage)
-					Application.m_LastFailedInstalledVersionFailureStage = Application.m_UpdateStage;
-				if (Application.m_UpdateStage > EUpdateStage::EUpdateStage_DownloadVersion)
-				{
-					Application.m_LastFailedInstalledVersion = _pState->m_VersionID;
-					Application.m_LastFailedInstalledVersionTime = _pState->m_VersionTime;
-					Application.m_LastFailedInstalledVersionRetrySequence = _pState->m_VersionRetrySequence;
-				}
-				if (!_pState->m_bSetLastTried)
-				{
-					Application.m_LastTriedInstalledVersion = _pState->m_VersionID;
-					Application.m_LastTriedInstalledVersionInfo.m_Time = _pState->m_VersionTime;
-					Application.m_LastTriedInstalledVersionInfo.m_RetrySequence = _pState->m_VersionRetrySequence;
-				}
-				Application.m_LastTriedInstalledVersionError = _Message;
 
+				fp_RecordFailedUpdate(_pState, _Message);
 				fp_SendAppChange_AddedOrChanged(*_pState->m_pApplication);
 			}
+
 			Application.m_UpdateStage = _Stage;
 			fp_OnAppUpdateInfoChange(_pState->m_pApplication);
 		}
@@ -326,5 +247,98 @@ namespace NMib::NCloud::NAppManager
 			co_await fp_UpdateApplicationJson(_pState->m_pApplication);
 
 		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::fp_CoordinateUpdateStage(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, CAppManagerInterface::CUpdateNotification _Notification)
+	{
+		EUpdateStage Stage = _Notification.m_Stage;
+		auto &Application = *_pState->m_pApplication;
+
+		if (Stage != Application.m_WantUpdateStage)
+		{
+			Application.m_WantUpdateStage = Stage;
+			if (Stage == EUpdateStage::EUpdateStage_SyncStart)
+				Application.m_UpdateStartSequence = ++mp_AppStageChangeSequence;
+			fp_OnAppUpdateInfoChange(_pState->m_pApplication);
+		}
+
+		if (Stage == EUpdateStage::EUpdateStage_SyncStart)
+		{
+			co_await fp_SendUpdateNotifications(_Notification);
+			co_await fp_Coordination_WaitForOurAppsTurnToUpdate(_pState);
+		}
+
+		auto UpdateType = Application.f_GetUpdateType(_pState->m_bBypassCoordination);
+		switch (UpdateType)
+		{
+		case EDistributedAppUpdateType_AllAtOnce:
+		case EDistributedAppUpdateType_OneAtATime:
+			{
+				if (Stage == EUpdateStage::EUpdateStage_None)
+				{
+					co_await fp_SendUpdateNotifications(_Notification);
+					co_await fp_Coordination_WaitForAllToReachWantUpdateStage
+						(
+							_pState
+							, EUpdateStage::EUpdateStage_None
+							, 10.0 * 60.0
+							, EWaitStageFlag_IgnoreFailed | EWaitStageFlag_DisallowInProgressStates
+							, TCFunctionMutable<bool ()>{}
+						)
+					;
+				}
+				else if (Stage == EUpdateStage::EUpdateStage_StopOldApp)
+				{
+					co_await fp_SendUpdateNotifications(_Notification);
+					if (UpdateType == EDistributedAppUpdateType_OneAtATime)
+						co_await fp_Coordination_OneAtATime_WaitForOurTurnToUpdate(_pState);
+					else
+					{
+						co_await fp_Coordination_WaitForAllToReachWantUpdateStage
+							(
+								_pState
+								, EUpdateStage::EUpdateStage_StopOldApp
+								, 30.0 * 60.0
+								, EWaitStageFlag_None
+								, TCFunctionMutable<bool ()>{}
+							)
+						;
+					}
+				}
+				break;
+			}
+		case EDistributedAppUpdateType_Independent:
+			{
+				break;
+			}
+		default:
+			{
+				DNeverGetHere;
+				break;
+			}
+		}
+
+		co_return {};
+	}
+
+	void CAppManagerActor::fp_RecordFailedUpdate(TCSharedPointerSupportWeak<CUpdateApplicationState> const &_pState, CStr const &_Message)
+	{
+		auto &Application = *_pState->m_pApplication;
+
+		if (Application.m_LastFailedInstalledVersionFailureStage != Application.m_UpdateStage)
+			Application.m_LastFailedInstalledVersionFailureStage = Application.m_UpdateStage;
+		if (Application.m_UpdateStage > EUpdateStage::EUpdateStage_DownloadVersion)
+		{
+			Application.m_LastFailedInstalledVersion = _pState->m_VersionID;
+			Application.m_LastFailedInstalledVersionTime = _pState->m_VersionTime;
+			Application.m_LastFailedInstalledVersionRetrySequence = _pState->m_VersionRetrySequence;
+		}
+		if (!_pState->m_bSetLastTried)
+		{
+			Application.m_LastTriedInstalledVersion = _pState->m_VersionID;
+			Application.m_LastTriedInstalledVersionInfo.m_Time = _pState->m_VersionTime;
+			Application.m_LastTriedInstalledVersionInfo.m_RetrySequence = _pState->m_VersionRetrySequence;
+		}
+		Application.m_LastTriedInstalledVersionError = _Message;
 	}
 }

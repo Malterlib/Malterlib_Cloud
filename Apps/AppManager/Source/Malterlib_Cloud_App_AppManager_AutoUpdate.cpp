@@ -61,6 +61,59 @@ namespace NMib::NCloud::NAppManager
 		return true;
 	}
 
+	namespace
+	{
+		auto fg_MatchesBranchesAndTags
+			(
+				CVersionManager::CVersionIDAndPlatform const &_VersionID
+				, CVersionManager::CVersionInformation const &_VersionInfo
+				, TCSet<CStr> const &_AllowedBranches
+				, TCSet<CStr> const &_RequiredTags
+			)
+			-> bool
+		{
+			if (!_AllowedBranches.f_IsEmpty() && !_AllowedBranches.f_FindEqual(_VersionID.m_VersionID.m_Branch))
+			{
+				bool bBranchAllowed = false;
+				for (auto &AllowedBranch : _AllowedBranches)
+				{
+					if (NStr::fg_StrMatchWildcard(_VersionID.m_VersionID.m_Branch.f_GetStr(), AllowedBranch.f_GetStr()) == EMatchWildcardResult_WholeStringMatchedAndPatternExhausted)
+					{
+						bBranchAllowed = true;
+						break;
+					}
+				}
+				if (!bBranchAllowed)
+					return false;
+			}
+
+			for (auto &RequiredTag : _RequiredTags)
+			{
+				if (!_VersionInfo.m_Tags.f_FindEqual(RequiredTag))
+					return false;
+			}
+
+			return true;
+		}
+
+		CStr fg_NoVersionFoundError(bool _bForAdd, bool _bRequiredTags, bool _bAllowedBranches)
+		{
+			if (!_bForAdd)
+			{
+				if (_bRequiredTags)
+					return "No version with the required tags and in the same branch as the currently installed version was found";
+
+				return "No version in the same branch as the currently installed version was found";
+			}
+
+			CStr Error = _bRequiredTags ? "No version with the required tags found for application" : "No version found for application";
+			if (_bAllowedBranches)
+				Error += " in the allowed branches";
+
+			return Error;
+		}
+	}
+
 	auto CAppManagerActor::fp_FindVersion
 		(
 			TCSharedPointer<CApplication> const &_pApplication
@@ -109,35 +162,9 @@ namespace NMib::NCloud::NAppManager
 				}
 			}
 
-			if (!_AllowedBranches.f_IsEmpty() && !_AllowedBranches.f_FindEqual(RemoteVersion.f_GetVersionID().m_VersionID.m_Branch))
-			{
-				bool bBranchAllowed = false;
-				for (auto &AllowedBranch : _AllowedBranches)
-				{
-					if
-					(
-						NStr::fg_StrMatchWildcard(RemoteVersion.f_GetVersionID().m_VersionID.m_Branch.f_GetStr(), AllowedBranch.f_GetStr())
-						== EMatchWildcardResult_WholeStringMatchedAndPatternExhausted
-					)
-					{
-						bBranchAllowed = true;
-						break;
-					}
-				}
-				if (!bBranchAllowed)
-					continue;
-			}
-			bool bFoundAllTags = true;
-			for (auto &RequiredTag : _RequiredTags)
-			{
-				if (!RemoteVersion.m_VersionInfo.m_Tags.f_FindEqual(RequiredTag))
-				{
-					bFoundAllTags = false;
-					break;
-				}
-			}
-			if (!bFoundAllTags)
+			if (!fg_MatchesBranchesAndTags(RemoteVersion.f_GetVersionID(), RemoteVersion.m_VersionInfo, _AllowedBranches, _RequiredTags))
 				continue;
+
 			VersionID = RemoteVersion.f_GetVersionID();
 			o_VersionInfo = RemoteVersion.m_VersionInfo;
 			break;
@@ -145,30 +172,7 @@ namespace NMib::NCloud::NAppManager
 
 		if (!VersionID.f_IsValid())
 		{
-			if (_Flags & EFindVersionFlag_ForAdd)
-			{
-				if (_AllowedBranches.f_IsEmpty())
-				{
-					if (_RequiredTags.f_IsEmpty())
-						o_Error = "No version found for application";
-					else
-						o_Error = "No version with the required tags found for application";
-				}
-				else
-				{
-					if (_RequiredTags.f_IsEmpty())
-						o_Error = "No version found for application in the allowed branches";
-					else
-						o_Error = "No version with the required tags found for application in the allowed branches";
-				}
-			}
-			else
-			{
-				if (_RequiredTags.f_IsEmpty())
-					o_Error = "No version in the same branch as the currently installed version was found";
-				else
-					o_Error = "No version with the required tags and in the same branch as the currently installed version was found";
-			}
+			o_Error = fg_NoVersionFoundError((_Flags & EFindVersionFlag_ForAdd) != 0, !_RequiredTags.f_IsEmpty(), !_AllowedBranches.f_IsEmpty());
 			return {};
 		}
 

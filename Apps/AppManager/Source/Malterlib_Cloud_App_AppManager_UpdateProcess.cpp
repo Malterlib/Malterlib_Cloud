@@ -63,22 +63,41 @@ namespace NMib::NCloud::NAppManager
 		;
 	}
 
-	TCFuture<void> CAppManagerActor::fp_UpdateApplication_DeferToNextRestart(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CCanDestroyTracker> _pCanDestroy)
+	CEJsonSortedYaml CAppManagerActor::fsp_PendingSelfUpdateRecord(CUpdateApplicationState const &_State)
 	{
-		auto &Application = *_pState->m_pApplication;
-
 		CEJsonSorted PendingSelfUpdate =
 			{
-				"Name"_= Application.m_Name
-				, "VersionID"_= _pState->m_VersionID.f_ToJson()
-				, "VersionTime"_= _pState->m_VersionTime
-				, "VersionRetrySequence"_= _pState->m_VersionRetrySequence
-				, "StartUpdateTime"_= _pState->m_StartUpdateTime
-				, "UniqueUpdateID"_= _pState->m_UniqueUpdateID
+				"Name"_= _State.m_pApplication->m_Name
+				, "VersionID"_= _State.m_VersionID.f_ToJson()
+				, "VersionTime"_= _State.m_VersionTime
+				, "VersionRetrySequence"_= _State.m_VersionRetrySequence
+				, "StartUpdateTime"_= _State.m_StartUpdateTime
+				, "UniqueUpdateID"_= _State.m_UniqueUpdateID
 			}
 		;
 
-		mp_State.m_StateDatabase.m_Data["PendingSelfUpdateProcess"] = CEJsonSortedYaml::fs_FromCompatible(fg_Move(PendingSelfUpdate));
+		return CEJsonSortedYaml::fs_FromCompatible(fg_Move(PendingSelfUpdate));
+	}
+
+	// The record must contain the application name, version ID, version time and retry sequence. Older state files can omit the start time and update ID.
+	auto CAppManagerActor::fsp_PendingSelfUpdateFromRecord(CEJsonSortedYaml const &_Record) -> CPendingSelfupdate
+	{
+		CPendingSelfupdate PendingSelfUpdate;
+		PendingSelfUpdate.m_Name = _Record["Name"].f_String();
+		PendingSelfUpdate.m_VersionID = CVersionManager::CVersionIDAndPlatform::fs_FromJson(_Record["VersionID"]);
+		PendingSelfUpdate.m_VersionTime = _Record["VersionTime"].f_Date();
+		PendingSelfUpdate.m_VersionRetrySequence = _Record["VersionRetrySequence"].f_Integer();
+		if (auto *pValue = _Record.f_GetMember("StartUpdateTime"))
+			PendingSelfUpdate.m_StartUpdateTime = pValue->f_Date();
+		if (auto *pValue = _Record.f_GetMember("UniqueUpdateID"))
+			PendingSelfUpdate.m_UniqueUpdateID = pValue->f_String();
+
+		return PendingSelfUpdate;
+	}
+
+	TCFuture<void> CAppManagerActor::fp_UpdateApplication_DeferToNextRestart(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CCanDestroyTracker> _pCanDestroy)
+	{
+		mp_State.m_StateDatabase.m_Data["PendingSelfUpdateProcess"] = fsp_PendingSelfUpdateRecord(*_pState);
 
 		co_await (fp_SaveStateDatabase() % "Failed save state database");
 		co_return {};
@@ -126,101 +145,6 @@ namespace NMib::NCloud::NAppManager
 		else
 			co_await (fp_UpdateApplication_PostLaunch(_pState) % "Failed post launch");
 
-		co_return {};
-	}
-
-	TCFuture<void> CAppManagerActor::fp_UpdateApplication_DownloadVersion(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState)
-	{
-		auto &State = *_pState;
-
-		if (auto pException = State.f_CheckAbort())
-			co_return pException;
-
-		if (!State.m_SourcePath.f_IsEmpty())
-			co_return {}; // Already specified
-
-		State.m_fOnInfo(fg_Format("Downloading version '{}' from version managers", State.m_VersionID));
-
-		co_await fp_OnUpdateEvent(_pState, EUpdateStage::EUpdateStage_DownloadVersion, {});
-
-		if (auto pException = State.f_CheckAbort())
-			co_return pException;
-
-		CStr DownloadDirectoryRoot = State.m_pApplication->f_GetDirectory() / "TempVersionDownload";
-		CStr DownloadDirectory = DownloadDirectoryRoot / fg_FastRandomID();
-		State.m_SourcePath = DownloadDirectory;
-		State.m_AllowSourceExist[DownloadDirectoryRoot];
-
-		State.m_DownloadDirectoryCleanup = g_BlockingActorSubscription / [DownloadDirectoryRoot]
-			{
-				try
-				{
-					if (CFile::fs_FileExists(DownloadDirectoryRoot))
-						CFile::fs_DeleteDirectoryRecursive(DownloadDirectoryRoot);
-				}
-				catch (CExceptionFile const &_Exception)
-				{
-					[[maybe_unused]] auto &Exception = _Exception;
-					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up version download: {}", Exception);
-				}
-			}
-		;
-
-		CVersionManager::CVersionInformation VersionInfo = co_await fp_DownloadApplication
-			(
-				State.m_pApplication->m_Settings.m_VersionManagerApplication
-				, State.m_VersionID
-				, DownloadDirectory
-			)
-		;
-
-		auto &Application = *State.m_pApplication;
-
-		if (Application.m_bDeleted)
-			co_return DMibErrorInstance("Application has been deleted, aborting");
-
-		State.m_fOnInfo(fg_Format("Application downloaded, unpacking"));
-		State.m_pVersionInfo = fg_Construct(VersionInfo);
-
-		for (auto &Tag : State.m_RequiredTags)
-		{
-			if (!VersionInfo.m_Tags.f_FindEqual(Tag))
-				co_return DMibErrorInstance(fg_Format("Missing required tag: '{}'", Tag));
-		}
-
-		if (State.m_bDryRun)
-			co_return {};
-
-		if (State.m_bUpdateSettings)
-		{
-			CApplicationSettings NewSettings = Application.m_Settings;
-			EApplicationSetting NewChangedSettings = EApplicationSetting_None;
-
-			{
-				auto CaptureScope = co_await (g_CaptureExceptions % "Failed to get settings from version info");
-				NewSettings.f_FromVersionInfo(VersionInfo, NewChangedSettings);
-			}
-
-			CStr Error;
-			if (!NewSettings.f_Validate(Error))
-				co_return DMibErrorInstance(fg_Format("Updating settings resulted in invalid settings: {}", Error));
-
-			State.m_pNewSettings = fg_Construct(NewSettings);
-		}
-
-		State.m_bSetLastTried = true;
-		Application.m_LastTriedInstalledVersion = State.m_VersionID;
-		Application.m_LastTriedInstalledVersionInfo = VersionInfo;
-		Application.m_LastTriedInstalledVersionError.f_Clear();
-
-		State.m_fUpdateVersionInfo = [pApplication = State.m_pApplication, VersionID = State.m_VersionID, VersionInfo]
-			{
-				pApplication->m_LastInstalledVersion = VersionID;
-				pApplication->m_LastInstalledVersionInfo = VersionInfo;
-			}
-		;
-
-		co_await fp_UpdateApplicationJson(State.m_pApplication);
 		co_return {};
 	}
 

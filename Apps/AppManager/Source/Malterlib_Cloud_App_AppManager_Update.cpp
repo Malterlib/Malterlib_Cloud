@@ -115,6 +115,144 @@ namespace NMib::NCloud::NAppManager
 		co_return _pCommandLine->f_AddAsyncResult(Result);
 	}
 
+	TCFuture<void> CAppManagerActor::fp_UpdateApplication_CheckPermissions(CStr _Name, CCallingHostInfo _CallingHostInfo, CDistributedAppAuditor _Auditor)
+	{
+		NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> Permissions;
+
+		Permissions["Command"] = {{"AppManager/CommandAll", "AppManager/Command/ApplicationUpdate"}};
+		Permissions["App"] = {CPermissionQuery{"AppManager/AppAll", fg_Format("AppManager/App/{}", _Name)}.f_Description("Access application {} in AppManager"_f << _Name)};
+
+		auto HasPermissions = co_await
+			(
+				mp_Permissions.f_HasPermissions("Update application in AppManager", Permissions, _CallingHostInfo) % "Permission denied updating application" % _Auditor
+			)
+		;
+
+		if (!HasPermissions["Command"])
+			co_return _Auditor.f_AccessDenied("(Application update, command)", Permissions["Command"]);
+
+		if (!HasPermissions["App"])
+			co_return _Auditor.f_AccessDenied("(Application update, app name)", Permissions["App"]);
+
+		co_return {};
+	}
+
+	auto CAppManagerActor::fp_UpdateApplication_SelectVersion
+		(
+			TCSharedPointer<CApplication> _pApplication
+			, CAppManagerInterface::CApplicationUpdate _Update
+			, CVersionManager::CVersionInformation _VersionInfo
+			, CDistributedAppAuditor _Auditor
+		)
+		-> TCFuture<CSelectedUpdateVersion>
+	{
+		CSelectedUpdateVersion Version;
+
+		CStr Platform = _pApplication->m_LastInstalledVersion.m_Platform;
+		if (_Update.m_Platform)
+			Platform = *_Update.m_Platform;
+
+		if (!CVersionManager::fs_IsValidPlatform(Platform))
+			co_return _Auditor.f_Exception("Invalid version platform format");
+
+		auto RequiredTags = _pApplication->m_Settings.m_UpdateTags;
+		auto AllowedBranches = _pApplication->m_Settings.m_UpdateBranches;
+
+		if (_Update.m_RequireTags)
+		{
+			for (auto &Tag : *_Update.m_RequireTags)
+			{
+				if (!CVersionManager::fs_IsValidTag(Tag))
+					co_return _Auditor.f_Exception(fg_Format("'{}' is not a valid tag", Tag));
+			}
+			RequiredTags = *_Update.m_RequireTags;
+		}
+
+		if (AllowedBranches.f_IsEmpty())
+			AllowedBranches = fg_CreateSet(_pApplication->m_LastInstalledVersion.m_VersionID.m_Branch);
+
+		if (_Update.m_Version)
+		{
+			Version.m_VersionID.m_Platform = Platform;
+			if (!_Update.m_Version->f_IsValid())
+				co_return _Auditor.f_Exception(fg_Format("Invalid version: {}", *_Update.m_Version));
+			Version.m_VersionID.m_VersionID = *_Update.m_Version;
+			Version.m_VersionInfo = _VersionInfo;
+		}
+		else
+		{
+			CStr Error;
+			bool bVersionsChanged = false;
+			CVersionManager::CVersionIDAndPlatform NewestUnconditionalVersion;
+			CVersionManager::CVersionInformation NewestUnconditionalVersionInfo;
+
+			Version.m_VersionID = fp_FindVersion
+				(
+					_pApplication
+					, RequiredTags
+					, AllowedBranches
+					, Platform
+					, Error
+					, EFindVersionFlag_RetryFailed
+					, Version.m_VersionInfo
+					, NewestUnconditionalVersion
+					, NewestUnconditionalVersionInfo
+					, bVersionsChanged
+				)
+			;
+
+			if (!Version.m_VersionID.f_IsValid())
+				co_return _Auditor.f_Exception(Error);
+
+			if (Version.m_VersionID != _pApplication->m_WantVersion || Version.m_VersionInfo != _pApplication->m_WantVersionInfo)
+			{
+				bVersionsChanged = true;
+				_pApplication->m_WantVersion = Version.m_VersionID;
+				_pApplication->m_WantVersionInfo = Version.m_VersionInfo;
+			}
+
+			if (bVersionsChanged)
+			{
+				_pApplication->m_NewestUnconditionalVersion = NewestUnconditionalVersion;
+				_pApplication->m_NewestUnconditionalVersionInfo = NewestUnconditionalVersionInfo;
+
+				fp_SendAppChange_AddedOrChanged(*_pApplication);
+
+				co_await fp_UpdateApplicationJson(_pApplication);
+			}
+		}
+
+		co_return fg_Move(Version);
+	}
+
+	TCFuture<void> CAppManagerActor::fp_UpdateApplication_RunErrorScript(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, CStr _Error)
+	{
+		auto &State = *_pState;
+
+		if (!State.m_pApplication->m_bDeleted && State.m_bUnencrypted)
+		{
+			auto ScriptResult = co_await fp_RunUpdateScript
+				(
+					State.m_pApplication
+					, EUpdateScript_OnError
+					, _Error
+					, State.m_VersionID
+					, State.m_pVersionInfo.f_Get()
+					, State.m_LastInstalledVersion
+					, State.m_LastInstalledVersionInfo
+					, State.m_pStopwatch->f_GetTime()
+				)
+				.f_Wrap()
+			;
+			if (!ScriptResult)
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Error script failed: {}", ScriptResult.f_GetExceptionStr());
+		}
+		else
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Skipped error script: bDeleted {}   bUnencrypted {}", State.m_pApplication->m_bDeleted, State.m_bUnencrypted);
+
+		co_return {};
+	}
+
 	auto CAppManagerActor::fp_UpdateApplication
 		(
 			CStr _Name
@@ -130,24 +268,7 @@ namespace NMib::NCloud::NAppManager
 		auto Auditor = f_Auditor();
 
 		if (_bCheckPermissions)
-		{
-			NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> Permissions;
-
-			Permissions["Command"] = {{"AppManager/CommandAll", "AppManager/Command/ApplicationUpdate"}};
-			Permissions["App"] = {CPermissionQuery{"AppManager/AppAll", fg_Format("AppManager/App/{}", _Name)}.f_Description("Access application {} in AppManager"_f << _Name)};
-
-			auto HasPermissions = co_await
-				(
-					mp_Permissions.f_HasPermissions("Update application in AppManager", Permissions, _CallingHostInfo) % "Permission denied updating application" % Auditor
-				)
-			;
-
-			if (!HasPermissions["Command"])
-				co_return Auditor.f_AccessDenied("(Application update, command)", Permissions["Command"]);
-
-			if (!HasPermissions["App"])
-				co_return Auditor.f_AccessDenied("(Application update, app name)", Permissions["App"]);
-		}
+			co_await fp_UpdateApplication_CheckPermissions(_Name, _CallingHostInfo, Auditor);
 
 		auto pOldApplication = mp_Applications.f_FindEqual(_Name);
 		if (!pOldApplication)
@@ -158,103 +279,15 @@ namespace NMib::NCloud::NAppManager
 		auto InProgressScope = co_await (fp_SetInProgressWithWait(pApplication, "UpdateApplication") % Auditor);
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
-		bool bDownloadVersion = true;
-		bool bUpdateSettings = false;
-		bool bDryRun = false;
-		CStr Package;
-		CStr Platform = pApplication->m_LastInstalledVersion.m_Platform;
-		TCSet<CStr> RequiredTags;
-		CAppManagerInterface::CVersionIDAndPlatform VersionID;
-		CAppManagerInterface::CVersionInformation VersionInfo;
+		CSelectedUpdateVersion Version;
+		if (_FromFileName.f_IsEmpty())
+			Version = co_await fp_UpdateApplication_SelectVersion(pApplication, _Update, _VersionInfo, Auditor);
 
-		if (!_FromFileName.f_IsEmpty())
-			bDownloadVersion = false;
-		else
+		if (Version.m_VersionID.f_IsValid() && !Version.m_VersionInfo.m_Time.f_IsValid())
 		{
-			bDryRun = _Update.m_bDryRun;
-			bUpdateSettings = _Update.m_bUpdateSettings;
-			if (_Update.m_Platform)
-				Platform = *_Update.m_Platform;
-
-			if (!CVersionManager::fs_IsValidPlatform(Platform))
-				co_return Auditor.f_Exception("Invalid version platform format");
-
-			auto RequiredTags = pApplication->m_Settings.m_UpdateTags;
-			auto AllowedBranches = pApplication->m_Settings.m_UpdateBranches;
-
-			if (_Update.m_RequireTags)
-			{
-				for (auto &Tag : *_Update.m_RequireTags)
-				{
-					if (!CVersionManager::fs_IsValidTag(Tag))
-						co_return Auditor.f_Exception(fg_Format("'{}' is not a valid tag", Tag));
-				}
-				RequiredTags = *_Update.m_RequireTags;
-			}
-
-			if (AllowedBranches.f_IsEmpty())
-				AllowedBranches = fg_CreateSet(pApplication->m_LastInstalledVersion.m_VersionID.m_Branch);
-
-			if (_Update.m_Version)
-			{
-				CStr ErrorStr;
-				VersionID.m_Platform = Platform;
-				if (!_Update.m_Version->f_IsValid())
-					co_return Auditor.f_Exception(fg_Format("Invalid version: {}", *_Update.m_Version));
-				VersionID.m_VersionID = *_Update.m_Version;
-				VersionInfo = _VersionInfo;
-			}
-			else
-			{
-				CStr Error;
-				bool bVersionsChanged = false;
-				CVersionManager::CVersionIDAndPlatform NewestUnconditionalVersion;
-				CVersionManager::CVersionInformation NewestUnconditionalVersionInfo;
-
-				VersionID = fp_FindVersion
-					(
-						pApplication
-						, RequiredTags
-						, AllowedBranches
-						, Platform
-						, Error
-						, EFindVersionFlag_RetryFailed
-						, VersionInfo
-						, NewestUnconditionalVersion
-						, NewestUnconditionalVersionInfo
-						, bVersionsChanged
-					)
-				;
-
-				if (!VersionID.f_IsValid())
-					co_return Auditor.f_Exception(Error);
-
-				if (VersionID != pApplication->m_WantVersion || VersionInfo != pApplication->m_WantVersionInfo)
-				{
-					bVersionsChanged = true;
-					pApplication->m_WantVersion = VersionID;
-					pApplication->m_WantVersionInfo = VersionInfo;
-				}
-
-				if (bVersionsChanged)
-				{
-					pApplication->m_NewestUnconditionalVersion = NewestUnconditionalVersion;
-					pApplication->m_NewestUnconditionalVersionInfo = NewestUnconditionalVersionInfo;
-
-					fp_SendAppChange_AddedOrChanged(*pApplication);
-
-					co_await fp_UpdateApplicationJson(pApplication);
-				}
-			}
-		}
-
-		if (VersionID.f_IsValid() && !VersionInfo.m_Time.f_IsValid())
-		{
-			if (pApplication->m_LastInstalledVersionFinished == VersionID)
+			if (pApplication->m_LastInstalledVersionFinished == Version.m_VersionID)
 				co_return Auditor.f_Exception("This version is already installed");
 		}
-
-		TCSharedPointer<NTime::CStopwatch> pStopwatch = fg_Construct(true);
 
 		TCSharedPointerSupportWeak<CUpdateApplicationState> pState = fg_Construct();
 		pState->m_pApplication = pApplication;
@@ -262,18 +295,16 @@ namespace NMib::NCloud::NAppManager
 		pState->m_UniqueUpdateID = fg_RandomID();
 		pState->m_LastInstalledVersion = pApplication->m_LastInstalledVersion;
 		pState->m_LastInstalledVersionInfo = pApplication->m_LastInstalledVersionInfo;
-		pState->m_VersionID = VersionID;
-		pState->m_VersionTime = VersionInfo.m_Time;
-		pState->m_VersionRetrySequence = VersionInfo.m_RetrySequence;
-		pState->m_RequiredTags = RequiredTags;
-		pState->m_bDryRun = bDryRun;
+		pState->m_VersionID = Version.m_VersionID;
+		pState->m_VersionTime = Version.m_VersionInfo.m_Time;
+		pState->m_VersionRetrySequence = Version.m_VersionInfo.m_RetrySequence;
+		pState->m_bDryRun = _FromFileName.f_IsEmpty() && _Update.m_bDryRun;
 		pState->m_bBypassCoordination = _Update.m_bBypassCoordination;
 		pState->m_Auditor = Auditor;
-		pState->m_bUpdateSettings = bUpdateSettings;
-		pState->m_pStopwatch = pStopwatch;
+		pState->m_bUpdateSettings = _FromFileName.f_IsEmpty() && _Update.m_bUpdateSettings;
+		pState->m_pStopwatch = fg_Construct(true);
 		pState->m_StartUpdateTime = NTime::CTime::fs_NowUTC();
-		if (!bDownloadVersion)
-			pState->m_SourcePath = _FromFileName;
+		pState->m_SourcePath = _FromFileName;
 
 		mp_RunningUpdates[pState];
 
@@ -306,39 +337,7 @@ namespace NMib::NCloud::NAppManager
 		if (Error.f_Find("AppManager stopped") >= 0 && pState->m_pApplication->m_UpdateStage <= EUpdateStage::EUpdateStage_SyncStart)
 			co_return Auditor.f_Exception("Reschedule update after next restart");
 
-		auto [EventResult, ScriptResult] = co_await
-			(
-				(
-					fp_OnUpdateEvent(pState, EUpdateStage::EUpdateStage_Failed, Error)
-					+ self / [=, this, bUnencrypted = pState->m_bUnencrypted]() -> TCFuture<void>
-					{
-						if (!pApplication->m_bDeleted && bUnencrypted)
-						{
-							auto ScriptResult = co_await fp_RunUpdateScript
-								(
-									pApplication
-									, EUpdateScript_OnError
-									, Error
-									, VersionID
-									, pState->m_pVersionInfo.f_Get()
-									, pState->m_LastInstalledVersion
-									, pState->m_LastInstalledVersionInfo
-									, pStopwatch->f_GetTime()
-								)
-								.f_Wrap()
-							;
-							if (!ScriptResult)
-								DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Error script failed: {}", ScriptResult.f_GetExceptionStr());
-						}
-						else
-							DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Skipped error script: bDeleted {}   bUnencrypted {}", pApplication->m_bDeleted, bUnencrypted);
-
-						co_return {};
-					}
-				)
-				.f_Wrap()
-			)
-		;
+		auto [EventResult, ScriptResult] = co_await ((fp_OnUpdateEvent(pState, EUpdateStage::EUpdateStage_Failed, Error) + fp_UpdateApplication_RunErrorScript(pState, Error)).f_Wrap());
 
 		fg_Move(EventResult) > fg_LogError("Malterlib/Cloud/AppManager", "Error sending failed event notification");
 		fg_Move(ScriptResult) > fg_LogError("Malterlib/Cloud/AppManager", "Error running error script");

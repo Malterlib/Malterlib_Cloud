@@ -4,49 +4,6 @@
 #include <Mib/Encoding/JsonShortcuts>
 #include "Malterlib_Cloud_App_AppManager.h"
 
-namespace
-{
-	struct CInProcessRegistry
-	{
-		TCFunction<TCActor<CDistributedAppActor> ()> f_GetFactory(CStr const &_ExecutablePath);
-
-		CMutual m_Lock;
-		TCMap<CStr, TCFunction<TCActor<CDistributedAppActor> ()>> m_Factories;
-	};
-
-	TCFunction<TCActor<CDistributedAppActor> ()> CInProcessRegistry::f_GetFactory(CStr const &_ExecutablePath)
-	{
-		DMibLock(m_Lock);
-
-		if (auto pFactory = m_Factories.f_FindEqual(_ExecutablePath))
-			return *pFactory;
-
-		return nullptr;
-	}
-
-	TCAggregate<CInProcessRegistry> g_InProcessRegistry = {DAggregateInit};
-}
-
-namespace NMib::NCloud
-{
-	COnScopeExitShared fg_AppManager_RegisterInProcessFactory(CStr const &_ExecutablePath, TCFunction<TCActor<CDistributedAppActor> ()> &&_fDistributedAppFactory)
-	{
-		auto &Registry = *g_InProcessRegistry;
-
-		DMibLock(Registry.m_Lock);
-		Registry.m_Factories[_ExecutablePath] = fg_Move(_fDistributedAppFactory);
-
-		return g_OnScopeExitShared / [_ExecutablePath]
-			{
-				auto &Registry = *g_InProcessRegistry;
-
-				DMibLock(Registry.m_Lock);
-				Registry.m_Factories.f_Remove(_ExecutablePath);
-			}
-		;
-	}
-}
-
 namespace NMib::NCloud::NAppManager
 {
 	void CAppManagerActor::fp_ScheduleRelaunchApp(TCSharedPointer<CApplication> const &_pApplication)
@@ -65,6 +22,17 @@ namespace NMib::NCloud::NAppManager
 				}
 			)
 		;
+	}
+
+	// Advance the sequence before destroying the old registration so its cleanup cannot clear a newer registration.
+	void CAppManagerActor::fp_DiscardPreviousAppInterface(CApplication &_Application)
+	{
+		if (!_Application.m_AppInterface)
+			return;
+
+		++_Application.m_AppInterfaceAssignSequence;
+		_Application.m_AppInterface.f_Destroy().f_DiscardResult();
+		_Application.m_AppInterface.f_Clear();
 	}
 
 	auto CAppManagerActor::fp_LaunchAppInternal(TCSharedPointer<CApplication> _pApplication, bool _bOpenEncryption) -> TCFuture<CAppLaunchResult>
@@ -86,12 +54,7 @@ namespace NMib::NCloud::NAppManager
 		_pApplication->m_bLaunching = true;
 		_pApplication->m_bStopped = false;
 		_pApplication->m_bDistributedStartupFinished = false;
-		struct CState
-		{
-			COnScopeExitShared m_Cleanup;
-		};
-
-		TCSharedPointer<CState> pState = fg_Construct();
+		TCSharedPointer<CLaunchState> pState = fg_Construct();
 		pState->m_Cleanup = fg_OnScopeExitShared
 			(
 				[_pApplication]
@@ -113,9 +76,7 @@ namespace NMib::NCloud::NAppManager
 			auto Result = co_await (fp_ChangeEncryption(_pApplication, EEncryptOperation_Open, false) % "Failed to open encryption").f_Wrap();
 			if (!Result)
 			{
-				fp_AppLaunchStateChanged(_pApplication, Result.f_GetExceptionStr(), CAppManagerInterface::EStatusSeverity_Error);
-				if (!_pApplication->m_bStopped && !_pApplication->m_bDeleted)
-					fp_ScheduleRelaunchApp(_pApplication);
+				fp_OnLaunchFailed(_pApplication, Result.f_GetExceptionStr());
 
 				co_return Result.f_GetException();
 			}
@@ -124,26 +85,7 @@ namespace NMib::NCloud::NAppManager
 		auto &Application = *_pApplication;
 
 		if (Application.m_Settings.m_bSelfUpdateSource)
-		{
-			CAppLaunchResult Result;
-			if (_pApplication->m_bJustUpdated)
-			{
-				_pApplication->m_bJustUpdated = false;
-
-				fp_AppLaunchStateChanged(_pApplication, "Self update source - running self update", CAppManagerInterface::EStatusSeverity_Warning);
-				Result.m_bQuitManager = co_await fp_SelfUpdate(_pApplication);
-				if (Result.m_bQuitManager)
-					fp_AppLaunchStateChanged(_pApplication, "Self update source - restarting self", CAppManagerInterface::EStatusSeverity_Warning);
-				else
-					fp_AppLaunchStateChanged(_pApplication, "Ready", CAppManagerInterface::EStatusSeverity_None);
-			}
-			else
-				fp_AppLaunchStateChanged(_pApplication, "Ready", CAppManagerInterface::EStatusSeverity_None);
-
-			_pApplication->m_bLaunched = true;
-
-			co_return fg_Move(Result);
-		}
+			co_return co_await fp_LaunchSelfUpdateSource(_pApplication);
 
 		if (Application.m_Settings.m_Executable.f_IsEmpty())
 		{
@@ -167,450 +109,22 @@ namespace NMib::NCloud::NAppManager
 		if (Application.m_Settings.m_bBackupEnabled && !Application.m_BackupClient)
 			fp_ApplicationStartBackup(_pApplication);
 
-		CStr ApplicationDirectory = Application.f_GetDirectory();
+		fp_DiscardPreviousAppInterface(Application);
 
-		// The registration of a previous launch outlives its process until the host identifies with a new execution ID, which fails the calls
-		// made through it. The new launch waits for its own registration, and the assign sequence keeps the old one's loss from clearing it.
-		if (Application.m_AppInterface)
-		{
-			++Application.m_AppInterfaceAssignSequence;
-			Application.m_AppInterface.f_Destroy().f_DiscardResult();
-			Application.m_AppInterface.f_Clear();
-		}
-
+		// Move the last reference to the launch state into the launch function. If cleanup runs after the function returns, it can clear an interface
+		// the application registered in the meantime. Shutdown needs that interface to call the application's pre-stop hook.
 		if (Application.m_Settings.m_bLaunchInProcess)
-		{
-			auto fFactory = (*g_InProcessRegistry).f_GetFactory(ApplicationDirectory / Application.m_Settings.m_Executable);
+			co_return co_await fp_LaunchInProcess(_pApplication, fg_Move(pState));
 
-			if (!fFactory)
-			{
-				CStr Error = "Could not find app in the in process registry for path: {}"_f << ApplicationDirectory / Application.m_Settings.m_Executable;
-				fp_AppLaunchStateChanged(_pApplication, Error, CAppManagerInterface::EStatusSeverity_Error);
-				if (!_pApplication->m_bStopped && !_pApplication->m_bDeleted)
-					fp_ScheduleRelaunchApp(_pApplication);
+		co_return co_await fp_LaunchProcess(_pApplication, fg_Move(pState));
+	}
 
-				co_return DMibErrorInstance(Error);
-			}
+	void CAppManagerActor::fp_OnLaunchFailed(TCSharedPointer<CApplication> const &_pApplication, CStr const &_Error)
+	{
+		fp_AppLaunchStateChanged(_pApplication, _Error, CAppManagerInterface::EStatusSeverity_Error);
 
-			Application.m_ProcessLaunch = fg_ConstructActor<CDistributedAppInProcessActor>
-				(
-					mp_State.m_LocalAddress
-					, mp_State.m_TrustManager
-					, g_ActorFunctor / [_pApplication, this](CStr _HostID, CCallingHostInfo _HostInfo, CByteVector _Certificate) -> TCFuture<void>
-					{
-						if (_pApplication->m_bDeleted)
-							co_return DMibErrorInstance("Application deleted");
-
-						if (_pApplication->m_AssociatedHostID != _HostID)
-						{
-							_pApplication->m_AssociatedHostID = _HostID;
-							fp_SendAppChange_AddedOrChanged(*_pApplication);
-						}
-
-						auto Result = co_await fp_UpdateApplicationJson(_pApplication).f_Wrap();
-
-						if (!Result)
-						{
-							DMibLogWithCategory
-								(
-									Malterlib/Cloud/AppManager
-									, Info
-									, "Failed to update application JSON when granting connection ticket for '{}': {}"
-									, _pApplication->m_Name
-									, Result.f_GetExceptionStr()
-								)
-							;
-							co_return DMibErrorInstance("Failed to update application JSON, see AppManager log for details");
-						}
-
-						co_return {};
-					}
-					, Application.m_Name
-					, false
-				)
-			;
-
-			auto HostID = co_await Application.m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>()
-				(&CDistributedAppInProcessActor::f_Launch, ApplicationDirectory, fg_Move(fFactory), fg_TempCopy(Application.m_Settings.m_ExecutableParameters))
-				.f_Wrap()
-			;
-
-			if (!HostID)
-			{
-				fp_AppLaunchStateChanged(_pApplication, fg_Format("Failed launch: {}", HostID.f_GetExceptionStr()), CAppManagerInterface::EStatusSeverity_Error);
-
-				if (!_pApplication->m_bStopped)
-					fp_ScheduleRelaunchApp(_pApplication);
-
-				co_return HostID.f_GetException();
-			}
-
-			if (_pApplication->m_bDeleted)
-				co_return DMibErrorInstance("Application deleted");
-
-			if (!_pApplication->m_AppInterface)
-			{
-				auto Result = co_await _pApplication->m_OnRegisterDistributedApp.f_Insert()
-					.f_Future()
-					.f_Timeout(60.0 * 60.0, "Timed out waiting for application to register (1 hour)")
-					.f_Wrap()
-				;
-
-				if (_pApplication->m_bDeleted)
-					co_return {};
-
-				if (!Result)
-				{
-					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Launched app '{}' failed to register: {}", _pApplication->m_Name, Result.f_GetExceptionStr());
-					fp_AppLaunchStateChanged(_pApplication, "Launched (app register failed: '{}')"_f << Result.f_GetExceptionStr(), CAppManagerInterface::EStatusSeverity_Error);
-
-					co_return {Result.f_GetExceptionStr()};
-				}
-			}
-
-			if (!_pApplication->m_AppInterface)
-				co_return DMibErrorInstance("Internal error: No app interface");
-
-			fp_AppLaunchStateChanged(_pApplication, "Launched (waiting for app to fully start)", CAppManagerInterface::EStatusSeverity_Warning);
-
-			auto StartResult = co_await _pApplication->m_AppInterface.f_CallActor(&CDistributedAppInterfaceClient::f_GetAppStartResult)()
-				.f_Timeout(60.0 * 60.0, "Timed out waiting for application start result (1 hour)")
-				.f_Wrap()
-			;
-
-			if (_pApplication->m_bDeleted)
-				co_return {};
-
-			if (_pApplication->m_bLaunching)
-				_pApplication->m_bDistributedStartupFinished = true;
-
-			pState->m_Cleanup.f_Clear();
-			if (StartResult)
-			{
-				for (auto &OnStartedDistributedApp : _pApplication->m_OnStartedDistributedApp)
-					OnStartedDistributedApp.f_SetResult();
-				_pApplication->m_OnStartedDistributedApp.f_Clear();
-
-				fp_AppLaunchStateChanged(_pApplication, "Launched", CAppManagerInterface::EStatusSeverity_None);
-			}
-			else
-			{
-				DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Launched app '{}' failed to start up: {}", _pApplication->m_Name, StartResult.f_GetExceptionStr());
-				fp_AppLaunchStateChanged(_pApplication, "Launched (app startup failed: '{}')"_f << StartResult.f_GetExceptionStr(), CAppManagerInterface::EStatusSeverity_Error);
-
-				co_return {StartResult.f_GetExceptionStr()};
-			}
-
-			co_return {};
-		}
-		else
-		{
-			TCPromiseFuturePair<CAppLaunchResult> LaunchPromise;
-			CProcessLaunchActor::CLaunch Launch = CProcessLaunchParams::fs_LaunchExecutable
-				(
-					ApplicationDirectory / Application.m_Settings.m_Executable
-					, Application.m_Settings.m_ExecutableParameters
-					, ApplicationDirectory
-					, [this, _pApplication, pState, LaunchPromise = LaunchPromise.m_Promise, ApplicationDirectory](CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
-					{
-						if (_pApplication->m_bDeleted)
-							return;
-
-						switch (_State.f_GetTypeID())
-						{
-						case NProcess::EProcessLaunchState_Launched:
-							{
-								if (_pApplication->m_Settings.m_bDistributedApp)
-								{
-									fp_AppLaunchStateChanged(_pApplication, "Launched (waiting for distributed app register)", CAppManagerInterface::EStatusSeverity_Warning);
-
-									TCPromiseFuturePair<void> RegisterPromise;
-
-									if (_pApplication->m_AppInterface)
-										RegisterPromise.m_Promise.f_SetResult();
-									else
-									{
-										_pApplication->m_OnRegisterDistributedApp.f_Insert().f_Future().f_Timeout(60.0 * 60.0, "Timed out waiting for application to register (1 hour)")
-											> fg_Move(RegisterPromise.m_Promise)
-										;
-									}
-
-									fg_Move(RegisterPromise.m_Future) > [this, pState, LaunchPromise, _pApplication](TCAsyncResult<void> &&_Result)
-										{
-											if (_pApplication->m_bDeleted)
-												return;
-
-											if (!_Result)
-											{
-												DMibLogWithCategory
-													(
-														Malterlib/Cloud/AppManager
-														, Error
-														, "Launched app '{}' failed to register: {}"
-														, _pApplication->m_Name
-														, _Result.f_GetExceptionStr()
-													)
-												;
-												fp_AppLaunchStateChanged
-													(
-														_pApplication
-														, "Launched (app register failed: '{}')"_f << _Result.f_GetExceptionStr()
-														, CAppManagerInterface::EStatusSeverity_Error
-													)
-												;
-
-												if (!LaunchPromise.f_IsSet())
-													LaunchPromise.f_SetResult(CAppLaunchResult{_Result.f_GetExceptionStr()});
-												return;
-											}
-
-											fp_AppLaunchStateChanged(_pApplication, "Launched (waiting for app to fully start)", CAppManagerInterface::EStatusSeverity_Warning);
-											DMibFastCheck(!!_pApplication->m_AppInterface);
-											_pApplication->m_AppInterface.f_CallActor(&CDistributedAppInterfaceClient::f_GetAppStartResult)()
-												.f_Timeout(60.0 * 60.0, "Timed out waiting for application start result (1 hour)")
-												> [this, pState, LaunchPromise, _pApplication](TCAsyncResult<void> &&_Result)
-												{
-													if (_pApplication->m_bLaunching)
-														_pApplication->m_bDistributedStartupFinished = true;
-
-													pState->m_Cleanup.f_Clear();
-													if (_Result)
-													{
-														for (auto &OnStartedDistributedApp : _pApplication->m_OnStartedDistributedApp)
-															OnStartedDistributedApp.f_SetResult();
-														_pApplication->m_OnStartedDistributedApp.f_Clear();
-
-														fp_AppLaunchStateChanged(_pApplication, "Launched", CAppManagerInterface::EStatusSeverity_None);
-														if (!LaunchPromise.f_IsSet())
-															LaunchPromise.f_SetResult(CAppLaunchResult{});
-													}
-													else
-													{
-														DMibLogWithCategory
-															(
-																Malterlib/Cloud/AppManager
-																, Error
-																, "Launched app '{}' failed to start up: {}"
-																, _pApplication->m_Name
-																, _Result.f_GetExceptionStr()
-															)
-														;
-														fp_AppLaunchStateChanged
-															(
-																_pApplication
-																, "Launched (app startup failed: '{}')"_f << _Result.f_GetExceptionStr()
-																, CAppManagerInterface::EStatusSeverity_Error
-															)
-														;
-
-														if (!LaunchPromise.f_IsSet())
-															LaunchPromise.f_SetResult(CAppLaunchResult{_Result.f_GetExceptionStr()});
-													}
-												}
-											;
-										}
-									;
-									return;
-								}
-								pState->m_Cleanup.f_Clear();
-								fp_AppLaunchStateChanged(_pApplication, "Launched", CAppManagerInterface::EStatusSeverity_None);
-								if (!LaunchPromise.f_IsSet())
-									LaunchPromise.f_SetResult(CAppLaunchResult{});
-							}
-							break;
-						case NProcess::EProcessLaunchState_LaunchFailed:
-							{
-								auto &LaunchError = _State.f_Get<NProcess::EProcessLaunchState_LaunchFailed>();
-								if (!_pApplication->m_bStopped)
-									fp_ScheduleRelaunchApp(_pApplication);
-
-								fp_AppLaunchStateChanged(_pApplication, fg_Format("Failed launch: {}", LaunchError), CAppManagerInterface::EStatusSeverity_Error);
-								pState->m_Cleanup.f_Clear();
-								if (!LaunchPromise.f_IsSet())
-									LaunchPromise.f_SetException(DMibErrorInstance(LaunchError));
-							}
-							break;
-						case NProcess::EProcessLaunchState_Exited:
-							{
-								auto ExitStatus = _State.f_Get<NProcess::EProcessLaunchState_Exited>();
-
-								CStr RelaunchInfo;
-								if (!_pApplication->m_bStopped)
-								{
-									RelaunchInfo = "Waiting to retry launching. ";
-									_pApplication->m_AppInterface.f_Clear();
-								}
-
-								if (ExitStatus)
-								{
-									fp_AppLaunchStateChanged
-										(
-											_pApplication
-											, fg_Format("{}Exited with {}. {}. {}.", RelaunchInfo, ExitStatus, _pApplication->m_LastStdErr, _pApplication->m_LastError)
-											, _pApplication->m_bStopped ? CAppManagerInterface::EStatusSeverity_Warning : CAppManagerInterface::EStatusSeverity_Error
-										)
-									;
-								}
-								else
-								{
-									fp_AppLaunchStateChanged
-										(
-											_pApplication
-											, fg_Format("{}Exited with {}", RelaunchInfo, ExitStatus)
-											, _pApplication->m_bStopped ? CAppManagerInterface::EStatusSeverity_Warning : CAppManagerInterface::EStatusSeverity_Error
-										)
-									;
-								}
-
-								if (!LaunchPromise.f_IsSet())
-								{
-									LaunchPromise.f_SetException
-										(
-											DMibErrorInstance
-											(
-												fg_Format
-												(
-													"{} exited with '{}' before fully launched:\n{}"
-													, ApplicationDirectory / _pApplication->m_Settings.m_Executable
-													, ExitStatus
-													, _pApplication->m_LastStdErr
-												)
-											)
-										)
-									;
-								}
-
-								pState->m_Cleanup.f_Clear();
-
-								for (auto &Promise : _pApplication->m_OnRegisterDistributedApp)
-									Promise.f_SetException(DMibErrorInstance("Application exited"));
-
-								for (auto &Promise : _pApplication->m_OnStartedDistributedApp)
-									Promise.f_SetException(DMibErrorInstance("Application exited"));
-
-								_pApplication->m_OnRegisterDistributedApp.f_Clear();
-								_pApplication->m_OnStartedDistributedApp.f_Clear();
-
-								if (!_pApplication->m_bStopped)
-									fp_ScheduleRelaunchApp(_pApplication);
-							}
-							break;
-						}
-					}
-				)
-			;
-
-			Launch.m_ToLog = CProcessLaunchActor::ELogFlag_All;
-			if (mp_bLogLaunchesToStdErr)
-				Launch.m_ToLog |= CProcessLaunchActor::ELogFlag_All | CProcessLaunchActor::ELogFlag_AdditionallyOutputToStdErr;
-			Launch.m_LogName = _pApplication->m_Name;
-
-			auto &LaunchParams = Launch.m_Params;
-
-			LaunchParams.m_fOnOutput = [_pApplication](EProcessLaunchOutputType _OutputType, NMib::NStr::CStr const &_Output)
-				{
-					if (_Output.f_IsEmpty())
-						return;
-					if (_OutputType == EProcessLaunchOutputType_StdErr)
-						_pApplication->m_LastStdErr = _Output.f_TrimRight();
-					else if (_OutputType != EProcessLaunchOutputType_StdOut)
-						_pApplication->m_LastError = _Output.f_TrimRight();
-				}
-			;
-
-			LaunchParams.m_RunAsUser = fp_GetRunAsUser(Application.m_Settings);
-#ifdef DPlatformFamily_Windows
-			LaunchParams.m_RunAsUserPassword = Application.m_Settings.m_RunAsUserPassword;
-#endif
-			LaunchParams.m_RunAsGroup = fp_GetRunAsGroup(Application.m_Settings);
-			LaunchParams.m_Environment["HOME"] = ApplicationDirectory + "/.home";
-			LaunchParams.m_Environment["TMPDIR"] = ApplicationDirectory + "/.tmp";
-#ifdef DPlatformFamily_Windows
-			LaunchParams.m_Environment["TMP"] = ApplicationDirectory + "/.tmp";
-			LaunchParams.m_Environment["TEMP"] = ApplicationDirectory + "/.tmp";
-#endif
-			LaunchParams.m_bMergeEnvironment = true;
-			LaunchParams.m_bCreateNewProcessGroup = true;
-			LaunchParams.m_bShowLaunched = false;
-
-			Application.m_LaunchID = fg_RandomID();
-			Application.m_ProcessLaunch = fg_ConstructActor<CDistributedAppInterfaceLaunchActor>
-				(
-					mp_State.m_LocalAddress
-					, mp_State.m_TrustManager
-					, g_ActorFunctor / [_pApplication, this](CStr _HostID, CCallingHostInfo _HostInfo, CByteVector _Certificate) -> TCFuture<void>
-					{
-						if (_pApplication->m_bDeleted)
-							co_return DMibErrorInstance("Application deleted");
-
-						_pApplication->m_AssociatedHostID = _HostID;
-
-						if (_pApplication->m_AssociatedHostID != _HostID)
-						{
-							_pApplication->m_AssociatedHostID = _HostID;
-							fp_SendAppChange_AddedOrChanged(*_pApplication);
-						}
-
-						auto Result = co_await fp_UpdateApplicationJson(_pApplication).f_Wrap();
-
-						if (!Result)
-						{
-							DMibLogWithCategory
-								(
-									Malterlib/Cloud/AppManager
-									, Info
-									, "Failed to update application JSON when granting connection ticket for '{}': {}"
-									, _pApplication->m_Name
-									, Result.f_GetExceptionStr()
-								)
-							;
-							co_return DMibErrorInstance("Failed to update application JSON, see AppManager log for details");
-						}
-
-						co_return {};
-					}
-					, g_ActorFunctor / [this, _pApplication, pState, LaunchPromise = LaunchPromise.m_Promise](NStr::CStr _Error) -> TCFuture<void>
-					{
-						if (!_pApplication->m_Settings.m_bDistributedApp || _pApplication->m_AppInterface)
-							co_return {};
-
-						DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Launched app '{}' failed to start up before registering: {}", _pApplication->m_Name, _Error);
-
-						fp_AppLaunchStateChanged(_pApplication, "Launched (app startup failed: '{}')"_f << _Error, CAppManagerInterface::EStatusSeverity_Error);
-
-						if (!LaunchPromise.f_IsSet())
-							LaunchPromise.f_SetResult(CAppLaunchResult{_Error});
-
-						pState->m_Cleanup.f_Clear();
-
-						co_return {};
-					}
-					, Application.m_Name
-					, Application.m_LaunchID
-					, false
-				)
-			;
-
-			auto LaunchSubscription = co_await Application.m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInterfaceLaunchActor>>()
-				(&CProcessLaunchActor::f_Launch, Launch, fg_ThisActor(this))
-				.f_Wrap()
-			;
-
-			if (_pApplication->m_bDeleted)
-				co_return DMibErrorInstance("Application deleted");
-
-			if (!LaunchSubscription)
-			{
-				pState->m_Cleanup.f_Clear();
-				DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to launch app '{}': {}", _pApplication->m_Name, LaunchSubscription.f_GetExceptionStr());
-				fp_ScheduleRelaunchApp(_pApplication);
-				co_return LaunchSubscription.f_GetException();
-			}
-
-			_pApplication->m_ProcessLaunchSubscription = fg_Move(*LaunchSubscription);
-
-			co_return co_await fg_Move(LaunchPromise.m_Future);
-		}
+		if (!_pApplication->m_bStopped && !_pApplication->m_bDeleted)
+			fp_ScheduleRelaunchApp(_pApplication);
 	}
 
 	auto CAppManagerActor::fp_LaunchApp(TCSharedPointer<CApplication> _pApplication, bool _bOpenEncryption) -> TCFuture<CAppLaunchResult>
