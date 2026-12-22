@@ -81,7 +81,8 @@ namespace NMib::NCloud::NAppManager
 
 		co_await
 			(
-				g_Dispatch(BlockingActorCheckout) / [=, Directory = _pApplication->f_GetDirectory(), pUniqueUserGroup = mp_pUniqueUserGroup]() mutable
+				g_Dispatch(BlockingActorCheckout)
+				/ [=, Directory = _pApplication->f_GetDirectory(), pUniqueUserGroup = mp_pUniqueUserGroup, VersionInfo = _pApplication->m_LastInstalledVersionInfo]() mutable
 				{
 					if (_OldVersion < 0x101)
 					{
@@ -118,7 +119,18 @@ namespace NMib::NCloud::NAppManager
 							}
 						}
 
-						fsp_UpdateApplicationFilePermissions(Directory, _pApplication, _pApplication->m_Settings, _pApplication->m_Files, pUniqueUserGroup, fOnInfo);
+						fsp_UpdateApplicationFilePermissions
+							(
+								Directory
+								, _pApplication
+								, _pApplication->m_Settings
+								, VersionInfo
+								, _pApplication->m_Files
+								, pUniqueUserGroup
+								, fOnInfo
+								, EApplicationSetting_None
+							)
+						;
 					}
 				}
 			)
@@ -398,10 +410,32 @@ namespace NMib::NCloud::NAppManager
 			(
 				(
 					g_Dispatch(BlockingActorCheckout) /
-					[pApplication, NewSettings = State.m_NewSettings, fOnInfo = State.m_Params.m_fOnInfo, Directory = pApplication->f_GetDirectory(), pUniqueUserGroup = mp_pUniqueUserGroup]
+					[
+						pApplication
+						, NewSettings = State.m_NewSettings
+						, ChangedSettings = State.m_ChangedSettings
+						, bForce = State.m_Params.m_bForce
+						, fOnInfo = State.m_Params.m_fOnInfo
+						, Directory = pApplication->f_GetDirectory()
+						, pUniqueUserGroup = mp_pUniqueUserGroup
+						, VersionInfo = pApplication->m_LastInstalledVersionInfo
+					]
 					{
+						// After a crash between file replacement and the state save, VersionInfo still describes the previous files; packages are
+						// trusted, so granting the previous version's low-port executables to the new files is accepted.
 						fsp_CreateApplicationUserGroup(NewSettings, fOnInfo, Directory / ".home", pUniqueUserGroup);
-						fsp_UpdateApplicationFilePermissions(Directory, pApplication, NewSettings, pApplication->m_Files, pUniqueUserGroup, fOnInfo);
+						fsp_UpdateApplicationFilePermissions
+							(
+								Directory
+								, pApplication
+								, NewSettings
+								, VersionInfo
+								, pApplication->m_Files
+								, pUniqueUserGroup
+								, fOnInfo
+								, bForce ? EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup : ChangedSettings & (EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup)
+							)
+						;
 					}
 				)
 				+ fp_UpdateApplicationJson(pApplication)

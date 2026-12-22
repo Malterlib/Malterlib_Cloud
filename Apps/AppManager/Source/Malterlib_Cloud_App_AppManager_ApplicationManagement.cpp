@@ -223,39 +223,72 @@ namespace NMib::NCloud::NAppManager
 		}
 	}
 
+	// _FilesVersionInfo is the version info of the files in _ApplicationDir, which names the low port executables.
+	// _ReassignFileOwners selects with EApplicationSetting_RunAsUser and EApplicationSetting_RunAsGroup the parts of the account of _Settings
+	// that the regular files and the package directories of _Files get, for entries that an install or update brings, a changed account or a
+	// forced update of the permissions; otherwise those entries keep the owners an administrator can have given them.
 	void CAppManagerActor::fsp_UpdateApplicationFilePermissions
 		(
 			CStr const &_ApplicationDir
 			, TCSharedPointer<CApplication> const &_pApplication
 			, CApplicationSettings const &_Settings
+			, CVersionManager::CVersionInformation const &_FilesVersionInfo
 			, TCVector<CStr> const &_Files
 			, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 			, TCFunction<void (CStr const &_Info)> const &_fLogInfo
+			, EApplicationSetting _ReassignFileOwners
 		)
 	{
-		auto User = _pUniqueUserGroup->f_GetUser(_Settings.m_RunAsUser);
-		auto Group = _pUniqueUserGroup->f_GetGroup(_Settings.m_RunAsGroup);
-		auto fSetOwners = [&](CStr &&_Directory)
-			{
-				while (_Directory.f_GetLen() >= _ApplicationDir.f_GetLen())
-				{
-					if (!User.f_IsEmpty())
-						CFile::fs_SetOwner(_Directory, User);
-					if (!Group.f_IsEmpty())
-						CFile::fs_SetGroup(_Directory, Group);
-					_Directory = CFile::fs_GetPath(_Directory);
-				}
-			}
-		;
-		for (auto &File : _Files)
+		CStr LinkDirectory = _Settings.m_ParentApplication.f_IsEmpty() ? _ApplicationDir : CFile::fs_GetPath(_ApplicationDir);
+
+		// Home and temporary directories can point to storage managed by an administrator. Preserve those links and leave ownership of
+		// their targets to the administrator. The parent account can also control a linked child directory.
+		bool bLinkedChild = LinkDirectory != _ApplicationDir && CFile::fs_FileExists(_ApplicationDir, EFileAttrib_Link);
+		TCSet<CStr> Directories;
+		for (auto pDirectory : {".home", ".tmp"})
 		{
-			CStr SourcePath = fg_Format("{}/{}", _ApplicationDir, File);
-			if (CFile::fs_FileExists(SourcePath, EFileAttrib_File | EFileAttrib_Link))
-				fSetOwners(CFile::fs_GetPath(SourcePath));
+			if (CFile::fs_FileExists(_ApplicationDir / pDirectory, EFileAttrib_Link))
+				continue;
+
+			if (bLinkedChild)
+				CFile::fs_CreateDirectory(_ApplicationDir / pDirectory);
+			else
+				fg_AppManager_CreateApplicationDirectory(_ApplicationDir, pDirectory);
+
+			Directories[pDirectory];
 		}
 
+		CStr User = _pUniqueUserGroup->f_GetUser(_Settings.m_RunAsUser);
+		CStr Group = _pUniqueUserGroup->f_GetGroup(_Settings.m_RunAsGroup);
+		CStr ReassignUser = (_ReassignFileOwners & EApplicationSetting_RunAsUser) != EApplicationSetting_None ? User : CStr();
+		CStr ReassignGroup = (_ReassignFileOwners & EApplicationSetting_RunAsGroup) != EApplicationSetting_None ? Group : CStr();
+		bool bReassign = !ReassignUser.f_IsEmpty() || !ReassignGroup.f_IsEmpty();
+
+		TCSet<CStr> ReassignedEntries;
+		for (auto &File : _Files)
+		{
+			// Assign the requested account to newly unpacked directories and retained package entries when ownership is being reassigned.
+			// Real parent directories can need ownership changes even when the package does not list them.
+			if (CFile::fs_FileExists(_ApplicationDir / File, EFileAttrib_Link))
+				Directories[CFile::fs_GetPath(File)];
+			else if (CFile::fs_FileExists(_ApplicationDir / File, EFileAttrib_File))
+			{
+				Directories[CFile::fs_GetPath(File)];
+				if (bReassign && !fg_AppManager_HasLinkedParent(_ApplicationDir, File) && fg_AppManager_ApplicationFileNeedsOwners(_ApplicationDir / File, ReassignUser, ReassignGroup))
+					ReassignedEntries[File];
+			}
+			else if (bReassign && CFile::fs_FileExists(_ApplicationDir / File, EFileAttrib_Directory))
+				ReassignedEntries[File];
+		}
+
+		fg_AppManager_SetApplicationDirectoryOwners(LinkDirectory, _ApplicationDir, Directories, User, Group);
+		if (!ReassignedEntries.f_IsEmpty())
+			fg_AppManager_SetApplicationDirectoryOwners(LinkDirectory, _ApplicationDir, ReassignedEntries, ReassignUser, ReassignGroup);
+
 #ifdef DPlatformFamily_Linux
-		if (auto pLowPortExetutables = _pApplication->m_LastTriedInstalledVersionInfo.m_ExtraInfo.f_GetMember("LowPortExecutables", EJsonType_Array))
+		// Changing an executable's owner clears its capabilities. Grant cap_net_bind_service to eligible executables in the installed version's list.
+		// A restart between reassignment and the grant can leave the capability unset.
+		if (auto pLowPortExetutables = _FilesVersionInfo.m_ExtraInfo.f_GetMember("LowPortExecutables", EJsonType_Array))
 		{
 			for (auto &Executable : pLowPortExetutables->f_Array())
 			{
@@ -265,8 +298,11 @@ namespace NMib::NCloud::NAppManager
 				CStr ExecutablePath = _ApplicationDir / Executable.f_String();
 				try
 				{
-					if (CFile::fs_FileExists(ExecutablePath))
-						CProcessLaunch::fs_LaunchTool("setcap", {"cap_net_bind_service=ep", ExecutablePath});
+					ExecutablePath = fg_AppManager_LowPortExecutablePath(_ApplicationDir, Executable.f_String());
+					if (ExecutablePath.f_IsEmpty())
+						continue;
+
+					CProcessLaunch::fs_LaunchTool("setcap", {"cap_net_bind_service=ep", ExecutablePath});
 					_fLogInfo("Setup low port executable support: setcap cap_net_bind_service=ep {}"_f << ExecutablePath);
 				}
 				catch (CException const &_Exception)
@@ -276,11 +312,6 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 #endif
-
-		CFile::fs_CreateDirectory(_ApplicationDir + "/.home");
-		CFile::fs_CreateDirectory(_ApplicationDir + "/.tmp");
-		fSetOwners(_ApplicationDir + "/.home");
-		fSetOwners(_ApplicationDir + "/.tmp");
 
 		CFile::fs_SetAttributes(_ApplicationDir, gc_RootAttributes);
 	}

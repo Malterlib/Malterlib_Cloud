@@ -768,9 +768,11 @@ namespace NMib::NCloud::NAppManager
 				CStr const &_ApplicationDir
 				, TCSharedPointer<CApplication> const &_pApplication
 				, CApplicationSettings const &_Settings
+				, CVersionManager::CVersionInformation const &_FilesVersionInfo
 				, TCVector<CStr> const &_Files
 				, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 				, TCFunction<void (CStr const &_Info)> const &_fLogInfo
+				, EApplicationSetting _ReassignFileOwners
 			)
 		;
 		TCFuture<void> fp_UpdateAppManagerApplicationVersion(TCSharedPointer<CApplication> _pApplication, uint32 _OldVersion);

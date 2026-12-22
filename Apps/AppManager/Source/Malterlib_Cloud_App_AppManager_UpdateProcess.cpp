@@ -399,11 +399,23 @@ namespace NMib::NCloud::NAppManager
 						, Files = fg_Move(InstalledFiles)
 						, pApplication = State.m_pApplication
 						, Settings = State.m_pNewSettings ? *State.m_pNewSettings : State.m_pApplication->m_Settings
+						, VersionInfo = State.m_pApplication->m_LastTriedInstalledVersionInfo
 						, pUniqueUserGroup = mp_pUniqueUserGroup
 						, fOnInfo = State.m_fOnInfo
 					]
 					{
-						fsp_UpdateApplicationFilePermissions(OutputDirectory, pApplication, Settings, Files, pUniqueUserGroup, fOnInfo);
+						fsp_UpdateApplicationFilePermissions
+							(
+								OutputDirectory
+								, pApplication
+								, Settings
+								, VersionInfo
+								, Files
+								, pUniqueUserGroup
+								, fOnInfo
+								, EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup
+							)
+						;
 					}
 				)
 			;

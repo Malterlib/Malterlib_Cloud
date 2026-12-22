@@ -3,6 +3,18 @@
 
 #include "Malterlib_Cloud_App_AppManager.h"
 
+#include <Mib/File/FileBeneath>
+
+#ifdef DPlatformFamily_Windows
+#	include <Windows.h>
+#	include <Mib/Core/PlatformSpecific/WindowsError>
+#	include <Mib/Core/PlatformSpecific/WindowsFilePath>
+#else
+#	include <Mib/Core/PlatformSpecific/PosixErrNo>
+#	include <stdlib.h>
+#	include <sys/stat.h>
+#endif
+
 namespace NMib::NCloud
 {
 	bool fg_AppManager_HasLinkedParent(NStr::CStr const &_Directory, NStr::CStr const &_File)
@@ -88,6 +100,174 @@ namespace NMib::NCloud
 			if (!CFile::fs_FileExists(Path, EFileAttrib_Directory))
 				CFile::fs_CreateDirectory(Path);
 		}
+	}
+
+	// Empty ownership names preserve the corresponding owner or group. If a child application's directory is a link, change the link itself.
+	void fg_AppManager_SetApplicationDirectoryOwners
+		(
+			NStr::CStr const &_LinkDirectory
+			, NStr::CStr const &_Directory
+			, NContainer::TCSet<NStr::CStr> const &_RelativeDirectories
+			, NStr::CStr const &_User
+			, NStr::CStr const &_Group
+		)
+	{
+		using namespace NMib::NStr;
+		using namespace NMib::NFile;
+
+		if (_User.f_IsEmpty() && _Group.f_IsEmpty())
+			return;
+
+		CStr Prefix;
+		if (_Directory != _LinkDirectory)
+		{
+			if (!_Directory.f_StartsWith(_LinkDirectory + "/"))
+				DMibError("The application directory '{}' is not in '{}'"_f << _Directory << _LinkDirectory);
+
+			Prefix = _Directory.f_Extract(_LinkDirectory.f_GetLen() + 1);
+		}
+
+#ifdef DPlatformFamily_Windows
+		CStr const &Directory = _LinkDirectory;
+#else
+		// Keep realpath resolution because a linked component can affect how a later .. resolves.
+		CStr Directory;
+		{
+			ch8 *pResolved = realpath(_LinkDirectory.f_GetStr(), nullptr);
+			if (!pResolved)
+				DMibError(NMib::NPlatform::fg_FormatErrno(CStr::CFormat("realpath('{}') when resolving the application directory") << _LinkDirectory, errno));
+
+			Directory = pResolved;
+			free(pResolved);
+		}
+#endif
+
+		NContainer::TCSet<CStr> Directories;
+		Directories[Prefix];
+		for (auto &RelativeDirectory : _RelativeDirectories)
+		{
+			CStr Relative = Prefix;
+			if (!RelativeDirectory.f_IsEmpty())
+				Relative = Prefix.f_IsEmpty() ? RelativeDirectory : CStr(Prefix / RelativeDirectory);
+
+			// Continue up the path to include real parents even if a descendant is linked.
+			bool bLinked = true;
+			for (CStr Path = Relative; Path != Prefix && !Path.f_IsEmpty(); Path = CFile::fs_GetPath(Path))
+			{
+				if (bLinked)
+					bLinked = fg_AppManager_HasLinkedParent(Directory, Path + "/");
+
+				if (!bLinked)
+					Directories[Path];
+			}
+		}
+
+		for (auto &Path : Directories)
+		{
+#ifdef DPlatformFamily_Windows
+			// CFileBeneath has no implementation for Windows. The application directory itself can be a link that the administrator made. The owner
+			// of another link could replace it, so links below keep their owner.
+			if (Path.f_IsEmpty())
+			{
+				if (!_User.f_IsEmpty())
+					CFile::fs_SetOwner(Directory, _User);
+				if (!_Group.f_IsEmpty())
+					CFile::fs_SetGroup(Directory, _Group);
+			}
+			else if (CStr FullPath = Directory / Path; !CFile::fs_FileExists(FullPath, EFileAttrib_Link))
+			{
+				if (!_User.f_IsEmpty())
+					CFile::fs_SetOwnerOnLink(FullPath, _User);
+				if (!_Group.f_IsEmpty())
+					CFile::fs_SetGroupOnLink(FullPath, _Group);
+			}
+#else
+			CFileBeneath::fs_SetOwnerAndGroup(Directory, Path, _User, _Group);
+#endif
+		}
+	}
+
+	namespace
+	{
+		// Returns zero if the path is not a regular file.
+		umint fg_GetHardLinks(NStr::CStr const &_Path)
+		{
+			using namespace NMib::NStr;
+
+#ifdef DPlatformFamily_Windows
+			HANDLE pFile = CreateFileW
+				(
+					NMib::NFile::NPlatform::fg_ConvertToWindowsPathLocal(_Path)
+					, FILE_READ_ATTRIBUTES
+					, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+					, nullptr
+					, OPEN_EXISTING
+					, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
+					, nullptr
+				)
+			;
+			BY_HANDLE_FILE_INFORMATION Information;
+			bool bRead = pFile != INVALID_HANDLE_VALUE && GetFileInformationByHandle(pFile, &Information);
+			DWORD Error = bRead ? ERROR_SUCCESS : GetLastError();
+			if (pFile != INVALID_HANDLE_VALUE)
+				CloseHandle(pFile);
+
+			if (!bRead)
+				DMibError("Could not read the number of hard links of application file '{}': {}"_f << _Path << NMib::NPlatform::fg_Win32_GetLastErrorStr(Error));
+
+			return (Information.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ? 0 : Information.nNumberOfLinks;
+#else
+			struct stat Stat;
+			if (::lstat(_Path.f_GetStr(), &Stat) != 0)
+				DMibError(NMib::NPlatform::fg_FormatErrno(CStr::CFormat("lstat('{}') when checking the owner of an application file") << _Path, errno));
+
+			return S_ISREG(Stat.st_mode) ? Stat.st_nlink : 0;
+#endif
+		}
+	}
+
+	// Skip files whose ownership already matches or whose other hard links can lie outside the application. On Linux, an ownership change
+	// can clear capabilities.
+	bool fg_AppManager_ApplicationFileNeedsOwners(NStr::CStr const &_Path, NStr::CStr const &_User, NStr::CStr const &_Group)
+	{
+		using namespace NMib::NStr;
+		using namespace NMib::NFile;
+
+		umint nHardLinks = fg_GetHardLinks(_Path);
+		if (!nHardLinks)
+			return false;
+
+		bool bChangeUser = !_User.f_IsEmpty() && CFile::fs_GetOwnerOnLink(_Path) != _User;
+		bool bChangeGroup = !_Group.f_IsEmpty() && CFile::fs_GetGroupOnLink(_Path) != _Group;
+		if (!bChangeUser && !bChangeGroup)
+			return false;
+
+		if (nHardLinks > 1)
+		{
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Keeping ownership of application file '{}' because it has multiple hard links", _Path);
+			return false;
+		}
+
+		return true;
+	}
+
+	// Return an empty path if the executable is missing or if it or a directory component below the supplied root is a link at lookup time.
+	NStr::CStr fg_AppManager_LowPortExecutablePath(NStr::CStr const &_Directory, NStr::CStr const &_Executable)
+	{
+		using namespace NMib::NStr;
+		using namespace NMib::NFile;
+
+		CStr Path = _Directory / _Executable;
+		if (fg_AppManager_HasLinkedParent(_Directory, _Executable) || CFile::fs_FileExists(Path, EFileAttrib_Link))
+		{
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Skipping capabilities for low-port executable '{}' because it or a parent directory is a link", Path);
+			return {};
+		}
+
+		if (!CFile::fs_FileExists(Path, EFileAttrib_File))
+			return {};
+
+		return Path;
 	}
 
 	namespace
