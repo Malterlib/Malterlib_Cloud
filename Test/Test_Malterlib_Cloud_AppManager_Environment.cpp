@@ -97,6 +97,183 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
 		}
 
+#ifndef DPlatformFamily_Windows
+		{
+			DMibTestPath("Add Keeps The Mode Of Private Package Files And Directories");
+
+			CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / "PrivateDirectoryPackage";
+			CStr ApplicationDirectory = AppManagerInfo.m_RootDirectory / "App/PrivateDirectory";
+			constexpr EFileAttrib c_Private = EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute;
+			constexpr EFileAttrib c_PrivateFile = EFileAttrib_UserRead | EFileAttrib_UserWrite;
+			constexpr EFileAttrib c_PublicFile = EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_GroupRead | EFileAttrib_EveryoneRead;
+			constexpr EFileAttrib c_ReadOnlyFile = EFileAttrib_UserRead | EFileAttrib_GroupRead | EFileAttrib_EveryoneRead;
+			constexpr EFileAttrib c_PublicDirectory = c_Private | EFileAttrib_GroupRead | EFileAttrib_GroupExecute | EFileAttrib_EveryoneRead | EFileAttrib_EveryoneExecute;
+			constexpr EFileAttrib c_SharedDirectory = c_PublicDirectory | EFileAttrib_GroupWrite | EFileAttrib_EveryoneWrite;
+			constexpr EFileAttrib c_ReadOnlyDirectory
+				= EFileAttrib_UserRead | EFileAttrib_UserExecute | EFileAttrib_GroupRead | EFileAttrib_GroupExecute | EFileAttrib_EveryoneRead | EFileAttrib_EveryoneExecute
+			;
+
+			// Start with identical contents and broader permissions so the forced install must correct modes even when bytes match.
+			co_await
+				(
+					g_Dispatch / [PackageDirectory, ApplicationDirectory]
+					{
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "PrivateDirectory";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = "TestPlatform";
+
+						CFile::fs_CreateDirectory(PackageDirectory / "Private");
+						CFile::fs_WriteStringToFile(PackageDirectory / "PrivateDirectoryVersionInfo.json", VersionInfo.f_ToString());
+						CFile::fs_WriteStringToFile(PackageDirectory / "Private/Secret.txt", "Secret");
+						CFile::fs_WriteStringToFile(PackageDirectory / "Config.ini", "Secret");
+						CFile::fs_SetAttributes(PackageDirectory / "Private/Secret.txt", EFileAttrib_UnixAttributesValid | c_PrivateFile);
+						CFile::fs_SetAttributes(PackageDirectory / "Config.ini", EFileAttrib_UnixAttributesValid | c_PrivateFile);
+						CFile::fs_SetAttributes(PackageDirectory / "Private", EFileAttrib_UnixAttributesValid | c_Private);
+
+						CFile::fs_CreateDirectory(ApplicationDirectory / "Private");
+						CFile::fs_SetAttributes(ApplicationDirectory / "Private", EFileAttrib_UnixAttributesValid | c_PublicDirectory);
+						CFile::fs_WriteStringToFile(ApplicationDirectory / "Config.ini", "Secret");
+						CFile::fs_SetAttributes(ApplicationDirectory / "Config.ini", EFileAttrib_UnixAttributesValid | c_PublicFile);
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating package")
+			;
+
+			auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", PackageDirectory, "--name", "PrivateDirectory", "--force-install"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+			DMibAssert(AddResult.m_ExitCode, ==, 0u);
+
+			auto Attributes = co_await
+				(
+					g_Dispatch / [ApplicationDirectory]
+					{
+						return fg_CreateVector<EFileAttrib>
+							(
+								CFile::fs_GetAttributes(ApplicationDirectory / "Private") & EFileAttrib_AllUnixPermissions
+								, CFile::fs_GetAttributes(ApplicationDirectory / "Private/Secret.txt") & EFileAttrib_AllUnixPermissions
+								, CFile::fs_GetAttributes(ApplicationDirectory / "Config.ini") & EFileAttrib_AllUnixPermissions
+							)
+						;
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out reading application files")
+			;
+			DMibExpect(Attributes[0], ==, c_Private);
+			DMibExpect(Attributes[1], ==, c_PrivateFile);
+			DMibExpect(Attributes[2], ==, c_PrivateFile);
+
+			auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-remove", "PrivateDirectory"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing application")
+			;
+			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
+
+			{
+				DMibTestPath("Archive");
+
+				// Include a hard link and a directory without owner write access to verify extraction and move preserve the files. A
+				// retained .home link also tests that staging cleanup leaves the package link's target intact.
+				CStr PackageArchive = AppManagerTestHelper.f_RootDirectory() / "PrivateDirectoryPackage.tar";
+				auto BlockingActorCheckout = fg_BlockingActor();
+				co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [PackageDirectory, PackageArchive, ApplicationDirectory, BsdTar = AppManagerInfo.m_RootDirectory / "bin/bsdtar"]
+						{
+							CFile::fs_CreateHardLink(PackageDirectory / "Private/Secret.txt", PackageDirectory / "Private/Alias.txt");
+							CFile::fs_CreateDirectory(PackageDirectory / "ReadOnly");
+							CFile::fs_WriteStringToFile(PackageDirectory / "ReadOnly/Data.txt", "Data");
+							CFile::fs_SetAttributes(PackageDirectory / "ReadOnly", EFileAttrib_UnixAttributesValid | c_ReadOnlyDirectory);
+							CFile::fs_WriteStringToFile(PackageDirectory / "ReadOnly.ini", "ReadOnly");
+							CFile::fs_SetAttributes(PackageDirectory / "ReadOnly.ini", EFileAttrib_UnixAttributesValid | c_ReadOnlyFile);
+							CFile::fs_CreateDirectory(PackageDirectory / ".home/config");
+							CFile::fs_CreateSymbolicLink("../../ReadOnly.ini", PackageDirectory / ".home/config/ReadOnly.ini", EFileAttrib_File, ESymbolicLinkFlag_None);
+							CFile::fs_CreateDirectory(PackageDirectory / ".home/shared");
+							CFile::fs_SetAttributes(PackageDirectory / ".home/shared", EFileAttrib_UnixAttributesValid | c_SharedDirectory);
+							CProcessLaunch::fs_LaunchTool(BsdTar, {"-cf", PackageArchive, "-C", PackageDirectory, "."});
+							CFile::fs_SetAttributes(PackageDirectory / "ReadOnly", EFileAttrib_UnixAttributesValid | c_PublicDirectory);
+
+							CFile::fs_CreateDirectory(ApplicationDirectory / ".home");
+							CFile::fs_CreateSymbolicLink("../Private", ApplicationDirectory / ".home/config", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+							CFile::fs_CreateDirectory(ApplicationDirectory / "Private");
+							CFile::fs_SetAttributes(ApplicationDirectory / "Private", EFileAttrib_UnixAttributesValid | c_PublicDirectory);
+							CFile::fs_WriteStringToFile(ApplicationDirectory / "Config.ini", "Secret");
+							CFile::fs_SetAttributes(ApplicationDirectory / "Config.ini", EFileAttrib_UnixAttributesValid | c_PublicFile);
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out creating archive package")
+				;
+
+				auto ArchiveAddResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-add", "--from-file", PackageArchive, "--name", "PrivateDirectory", "--force-install"}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out adding application")
+				;
+				DMibAssert(ArchiveAddResult.m_ExitCode, ==, 0u);
+
+				auto [ArchiveAttributes, bKeptConfigLink, bHardLinked, ReadOnlyData] = co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [ApplicationDirectory]() -> TCTuple<TCVector<EFileAttrib>, bool, bool, CStr>
+						{
+							return
+								{
+									fg_CreateVector<EFileAttrib>
+									(
+										CFile::fs_GetAttributes(ApplicationDirectory / "Private") & EFileAttrib_AllUnixPermissions
+										, CFile::fs_GetAttributes(ApplicationDirectory / "Private/Secret.txt") & EFileAttrib_AllUnixPermissions
+										, CFile::fs_GetAttributes(ApplicationDirectory / "Config.ini") & EFileAttrib_AllUnixPermissions
+										, CFile::fs_GetAttributes(ApplicationDirectory / "ReadOnly") & EFileAttrib_AllUnixPermissions
+										, CFile::fs_GetAttributes(ApplicationDirectory / "ReadOnly.ini") & EFileAttrib_AllUnixPermissions
+										, CFile::fs_GetAttributes(ApplicationDirectory / ".home/shared") & EFileAttrib_AllUnixPermissions
+									)
+									, CFile::fs_FileExists(ApplicationDirectory / ".home/config", EFileAttrib_Link)
+									, CFile::fs_GetUniqueIdentifier(ApplicationDirectory / "Private/Secret.txt") == CFile::fs_GetUniqueIdentifier(ApplicationDirectory / "Private/Alias.txt")
+									, CFile::fs_ReadStringFromFile(ApplicationDirectory / "ReadOnly/Data.txt")
+								}
+							;
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out reading application files")
+				;
+				DMibExpect(ArchiveAttributes[0], ==, c_Private);
+				DMibExpect(ArchiveAttributes[1], ==, c_PrivateFile);
+				DMibExpect(ArchiveAttributes[2], ==, c_PrivateFile);
+				DMibExpect(ArchiveAttributes[3], ==, c_PublicDirectory);
+				DMibExpect(ArchiveAttributes[4], ==, c_ReadOnlyFile);
+
+				// Archive extraction can apply the umask when running without root.
+				if (geteuid() == 0)
+					DMibExpect(ArchiveAttributes[5], ==, c_SharedDirectory);
+				DMibExpectTrue(bKeptConfigLink);
+				DMibExpectTrue(bHardLinked);
+				DMibExpect(ReadOnlyData, ==, "Data");
+
+				auto ArchiveRemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-remove", "PrivateDirectory"}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out removing application")
+				;
+				DMibExpect(ArchiveRemoveResult.m_ExitCode, ==, 0u);
+			}
+		}
+#endif
+
 		{
 			DMibTestPath("Update Deletes Files Of Previous Update");
 
@@ -185,6 +362,11 @@ void CAppManager_Environment_Tests::f_DoTests()
 						g_Dispatch / [VersionInfoFile = PackagesDirectory / "1.0.2/UpdatedFilesVersionInfo.json", InstalledTime]
 						{
 							CFile::fs_SetWriteTime(VersionInfoFile, InstalledTime + NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(60.0));
+
+#ifndef DPlatformFamily_Windows
+							// Include a dangling link to exercise metadata reads when a package link's target is unavailable.
+							CFile::fs_CreateSymbolicLink("/MalterlibTestMissingTarget", CFile::fs_GetPath(VersionInfoFile) / "MissingTarget", EFileAttrib_File, ESymbolicLinkFlag_None);
+#endif
 						}
 					)
 					.f_Timeout(g_Timeout, "Timed out changing package time")
@@ -215,6 +397,180 @@ void CAppManager_Environment_Tests::f_DoTests()
 				.f_Timeout(g_Timeout, "Timed out removing application")
 			;
 			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
+
+			{
+				DMibTestPath("Forced Install Keeps The Home Directory From Updates");
+
+				// The removal kept the files of the application, also those in its home directory
+				CStr KeptData = ApplicationDirectory / ".home/Data.txt";
+
+				// A package file whose name starts like the home directory is a package file of its own
+				CStr PackageFile = ".home.toml";
+				co_await
+					(
+						g_Dispatch / [KeptData, PackageFilePath = PackagesDirectory / "1.0.1" / PackageFile, ApplicationDirectory]
+						{
+							CFile::fs_CreateDirectory(CFile::fs_GetPath(KeptData));
+							CFile::fs_WriteStringToFile(KeptData, "Kept");
+							CFile::fs_WriteStringToFile(PackageFilePath, "Only in 1.0.1");
+
+#ifndef DPlatformFamily_Windows
+							CFile::fs_CreateSymbolicLink("Data.txt", CFile::fs_GetPath(PackageFilePath) / "Selected", EFileAttrib_File, ESymbolicLinkFlag_None);
+							CFile::fs_WriteStringToFile(ApplicationDirectory / "Kept.txt", "Kept");
+							CFile::fs_CreateSymbolicLink("Kept.txt", ApplicationDirectory / "Selected", EFileAttrib_File, ESymbolicLinkFlag_None);
+#endif
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out creating application files")
+				;
+
+				auto ForcedAddResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-add", "--from-file", PackagesDirectory / "1.0.1", "--name", "UpdatedFiles", "--force-install"}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out adding application")
+				;
+				DMibAssert(ForcedAddResult.m_ExitCode, ==, 0u);
+
+				auto [bPackageFileInstalled, SelectedTarget] = co_await
+					(
+						g_Dispatch / [PackageFilePath = ApplicationDirectory / PackageFile, ApplicationDirectory]
+						{
+							CStr SelectedTarget;
+#ifndef DPlatformFamily_Windows
+							SelectedTarget = CFile::fs_ResolveSymbolicLink(ApplicationDirectory / "Selected");
+#endif
+							return fg_Tuple(CFile::fs_FileExists(PackageFilePath), SelectedTarget);
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out reading application files")
+				;
+				DMibExpectTrue(bPackageFileInstalled);
+#ifndef DPlatformFamily_Windows
+				DMibExpect(SelectedTarget, ==, "Data.txt");
+#endif
+
+				auto UpdateResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-update-from-file", "--name", "UpdatedFiles", PackagesDirectory / "1.0.2"}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out updating application")
+				;
+				DMibAssert(UpdateResult.m_ExitCode, ==, 0u);
+
+				auto [bDataKept, bExtraExists, bPackageFileExists] = co_await
+					(
+						g_Dispatch / [KeptData, ApplicationDirectory, PackageFile]()
+						{
+							return fg_Tuple
+								(
+									CFile::fs_FileExists(KeptData)
+									, CFile::fs_FileExists(ApplicationDirectory / "Extra.txt")
+									, CFile::fs_FileExists(ApplicationDirectory / PackageFile)
+								)
+							;
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out reading application files")
+				;
+				DMibExpectTrue(bDataKept);
+				DMibExpectFalse(bExtraExists);
+				DMibExpectFalse(bPackageFileExists);
+
+				auto ForcedRemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						, {"--application-remove", "UpdatedFiles"}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out removing application")
+				;
+				DMibExpect(ForcedRemoveResult.m_ExitCode, ==, 0u);
+			}
+
+			{
+				DMibTestPath("Forced Install Keeps Retained Files In A Directory The Package Replaces");
+
+				// Every fixture conflicts with the nonempty Config directory. The fixture with an Assets conflict also checks that preflight
+				// leaves the separate Assets file intact.
+				CStr KeptFile = ApplicationDirectory / "Config/Local.conf";
+				CStr KeptAssets = ApplicationDirectory / "Assets";
+				TCVector<CStr> Packages = {PackagesDirectory / "ConfigFile", PackagesDirectory / "ConfigFileAndAssetsDirectory"};
+#ifndef DPlatformFamily_Windows
+				Packages.f_Insert(PackagesDirectory / "ConfigLink");
+#endif
+
+				co_await
+					(
+						g_Dispatch / [KeptFile, KeptAssets, PackagesDirectory]
+						{
+							CFile::fs_CreateDirectory(CFile::fs_GetPath(KeptFile));
+							CFile::fs_WriteStringToFile(KeptFile, "Kept");
+							CFile::fs_WriteStringToFile(KeptAssets, "Kept");
+
+							CEJsonSorted VersionInfo;
+							VersionInfo["Application"] = "UpdatedFiles";
+							VersionInfo["Version"] = "master/1.0.3";
+							VersionInfo["Platform"] = "TestPlatform";
+
+							CFile::fs_CreateDirectory(PackagesDirectory / "ConfigFile");
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigFile/UpdatedFilesVersionInfo.json", VersionInfo.f_ToString());
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigFile/Config", "Package");
+
+							CFile::fs_CreateDirectory(PackagesDirectory / "ConfigFileAndAssetsDirectory/Assets");
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigFileAndAssetsDirectory/UpdatedFilesVersionInfo.json", VersionInfo.f_ToString());
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigFileAndAssetsDirectory/Config", "Package");
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigFileAndAssetsDirectory/Assets/Image.txt", "Package");
+
+#ifndef DPlatformFamily_Windows
+							CFile::fs_CreateDirectory(PackagesDirectory / "ConfigLink/Defaults");
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigLink/UpdatedFilesVersionInfo.json", VersionInfo.f_ToString());
+							CFile::fs_WriteStringToFile(PackagesDirectory / "ConfigLink/Defaults/Local.conf", "Package");
+							CFile::fs_CreateSymbolicLink("Defaults", PackagesDirectory / "ConfigLink/Config", EFileAttrib_Directory, ESymbolicLinkFlag_None);
+#endif
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out creating packages")
+				;
+
+				for (auto &Package : Packages)
+				{
+					DMibTestPath(CFile::fs_GetFile(Package));
+
+					auto ForcedAddResult = co_await AppManagerTestHelper.f_LaunchSimple
+						(
+							AppManagerInfo.m_RootDirectory / "AppManager"
+							, {"--application-add", "--from-file", Package, "--name", "UpdatedFiles", "--force-install"}
+							, AppManagerInfo.m_RootDirectory
+						)
+						.f_Timeout(g_Timeout, "Timed out adding application")
+					;
+					DMibExpect(ForcedAddResult.m_ExitCode, !=, 0u);
+					DMibExpectTrue(ForcedAddResult.f_GetCombinedOut().f_Find("where a directory with files exists") >= 0);
+
+					auto KeptContents = co_await
+						(
+							g_Dispatch / [KeptFile, KeptAssets]() -> CStr
+							{
+								CStr Contents;
+								for (auto &Path : {KeptFile, KeptAssets})
+								{
+									if (CFile::fs_FileExists(Path, EFileAttrib_File))
+										Contents += CFile::fs_ReadStringFromFile(Path);
+								}
+
+								return Contents;
+							}
+						)
+						.f_Timeout(g_Timeout, "Timed out reading application files")
+					;
+					DMibExpect(KeptContents, ==, "KeptKept");
+				}
+			}
 		}
 
 		{
@@ -485,6 +841,50 @@ void CAppManager_Environment_Tests::f_DoTests()
 			;
 			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
 		}
+
+#ifndef DPlatformFamily_Windows
+		{
+			DMibTestPath("Linked Non-Executable");
+
+			CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / "LinkedNonExecutable";
+
+			co_await
+				(
+					g_Dispatch / [PackageDirectory, HostPlatform = AppManagerTestHelper.m_pState->m_PackageInfo.m_VersionID.m_Platform]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "LinkedNonExecutable";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = HostPlatform;
+
+						CFile::fs_CreateDirectory(PackageDirectory);
+						CFile::fs_WriteStringToFile(PackageDirectory / "LinkedNonExecutableVersionInfo.json", VersionInfo.f_ToString());
+						CFile::fs_WriteStringToFile(PackageDirectory / "Data.txt", "Not executable");
+						CFile::fs_CreateSymbolicLink("Data.txt", PackageDirectory / "Executable", EFileAttrib_File, ESymbolicLinkFlag_None);
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating package")
+			;
+
+			auto Result = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", PackageDirectory, "--name", "LinkedNonExecutable", "--executable", "Executable"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+
+			DMibExpect(Result.m_ExitCode, !=, 0u);
+			DMibExpectTrue(Result.f_GetCombinedOut().f_Find("does not exist or does not have the executable flag set") >= 0);
+
+			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			DMibExpectTrue(Installed.f_FindEqual("LinkedNonExecutable") == nullptr);
+		}
+#endif
 
 		{
 			DMibTestPath("Concurrent Adds Of One Name");

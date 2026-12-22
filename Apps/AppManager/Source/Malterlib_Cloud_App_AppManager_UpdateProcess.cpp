@@ -256,55 +256,62 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		auto BlockingActorCheckout = fg_BlockingActor();
+		auto Settings = State.m_pNewSettings ? *State.m_pNewSettings : State.m_pApplication->m_Settings;
 
-		State.m_Files = co_await
-			(
-				g_Dispatch(BlockingActorCheckout) /
-				[
-					=
-					, Settings = State.m_pNewSettings ? *State.m_pNewSettings : State.m_pApplication->m_Settings
-					, OutputDirectory = State.m_pApplication->f_GetDirectory()
-					, ApplicationName = State.m_pApplication->m_Name
-					, fOnInfo = State.m_fOnInfo
-					, AllowSourceExist = State.m_AllowSourceExist
-					, SourcePath = State.m_SourcePath
-					, pUniqueUserGroup = mp_pUniqueUserGroup
-					, RootDirectory = mp_State.m_RootDirectory
-				]
-				() mutable
-				{
-					fsp_CreateApplicationUserGroup(Settings, fOnInfo, OutputDirectory / ".home", pUniqueUserGroup);
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
 
-					if (CFile::fs_FileExists(SourcePath, EFileAttrib_Directory))
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [=, OutputDirectory = State.m_pApplication->f_GetDirectory(), fOnInfo = State.m_fOnInfo, pUniqueUserGroup = mp_pUniqueUserGroup]()
 					{
-						auto Files = CFile::fs_FindFiles(SourcePath + "/*");
-						if (Files.f_GetLen() == 1 && (Files[0].f_EndsWith(".tar.gz") || Files[0].f_EndsWith(".tar.zst") || Files[0].f_EndsWith(".tar")))
-							SourcePath = Files[0];
-					}
+						fsp_CreateApplicationUserGroup(Settings, fOnInfo, OutputDirectory / ".home", pUniqueUserGroup);
 
-					// Cleanup any old crash version
-					try
-					{
-						if (CFile::fs_FileExists(TemporaryDirectoryRoot))
-							CFile::fs_DeleteDirectoryRecursive(TemporaryDirectoryRoot);
-						if (CFile::fs_FileExists(BuggyTemporaryDirectoryRoot))
-							CFile::fs_DeleteDirectoryRecursive(BuggyTemporaryDirectoryRoot);
+						try
+						{
+							if (CFile::fs_FileExists(TemporaryDirectoryRoot))
+								CFile::fs_DeleteDirectoryRecursive(TemporaryDirectoryRoot);
+							if (CFile::fs_FileExists(BuggyTemporaryDirectoryRoot))
+								CFile::fs_DeleteDirectoryRecursive(BuggyTemporaryDirectoryRoot);
+						}
+						catch (CExceptionFile const &_Exception)
+						{
+							[[maybe_unused]] auto &Exception = _Exception;
+							DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up old temp unpack: {}", Exception);
+						}
 					}
-					catch (CExceptionFile const &_Exception)
-					{
-						[[maybe_unused]] auto &Exception = _Exception;
-						DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up old temp unpack: {}", Exception);
-					}
+				)
+			;
+		}
 
-					TCVector<CStr> Files;
-					CStr Output = fsp_UnpackApplication(RootDirectory, SourcePath, TemporaryDirectory, ApplicationName, Settings, Files, AllowSourceExist, false, pUniqueUserGroup);
-					if (!Output.f_IsEmpty())
-						fOnInfo(Output);
-					return Files;
-				}
-			)
-		;
+		if (auto pException = State.f_CheckAbort())
+			co_return pException;
+
+		CStr UnpackSource = co_await fp_PreparePackageSource(State.m_SourcePath, TemporaryDirectory, State.m_pApplication->m_Name, State.m_fOnInfo);
+
+		if (auto pException = State.f_CheckAbort())
+			co_return pException;
+
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			State.m_Files = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [=, AllowSourceExist = State.m_AllowSourceExist, pUniqueUserGroup = mp_pUniqueUserGroup, pAbort = mp_pAbortFileReplacements]()
+					{
+						CPackageInstaller::COptions Options;
+						Options.m_Source = UnpackSource;
+						Options.m_Destination = TemporaryDirectory;
+						Options.m_Settings = Settings;
+						Options.m_AllowExist = AllowSourceExist;
+						Options.m_pUniqueUserGroup = pUniqueUserGroup;
+						Options.m_pAbort = pAbort;
+
+						return CPackageInstaller(fg_Move(Options)).f_Install();
+					}
+				)
+			;
+		}
 
 		co_return {};
 	}

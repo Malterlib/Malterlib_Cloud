@@ -139,6 +139,7 @@ namespace NMib::NCloud::NAppManager
 		Cleanup->f_Clear();
 
 		auto InProgressScope = pApplication->f_SetInProgress("Add Application");
+
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
 		pApplication->m_LastInstalledVersionFinished = pApplication->m_LastInstalledVersion;
@@ -364,7 +365,7 @@ namespace NMib::NCloud::NAppManager
 		auto &Auditor = State.m_Auditor;
 		auto pApplication = State.m_pApplication;
 
-		// Shutdown refuses version downloads and ends the read of a package archive, so an add that installs a package is refused during shutdown
+		// Shutdown refuses version downloads and aborts the extraction of a package, so an add that installs a package is refused during shutdown
 		// before it sets up encryption that the refusal would leave mounted. Shutdown also closes only the encrypted storage of the applications it
 		// collected when it began, so an add that sets up encrypted storage is refused too.
 		if (mp_State.m_bStoppingApp && (!State.m_bNullApplication || !pApplication->m_Settings.m_EncryptionStorage.f_IsEmpty()))

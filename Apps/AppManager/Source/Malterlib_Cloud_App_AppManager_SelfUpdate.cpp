@@ -47,6 +47,7 @@ namespace NMib::NCloud::NAppManager
 						{
 							SourceDir / "TempVersion"
 							, SourceDir / "TempVersionDownload"
+							, SourceDir / mcp_pArchiveUnpackDirectory
 							, SourceDir / ".tmp"
 							, SourceDir / ".home"
 						}

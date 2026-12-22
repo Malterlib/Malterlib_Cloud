@@ -21,16 +21,22 @@ namespace NMib::NCloud::NAppManager
 		return {};
 	}
 
-	static constexpr EFileAttrib gc_RootAttributes
-		= EFileAttrib_UnixAttributesValid
-		| EFileAttrib_UserRead
-		| EFileAttrib_UserWrite
-		| EFileAttrib_UserExecute
-		| EFileAttrib_GroupRead
-		| EFileAttrib_GroupExecute
-		| EFileAttrib_EveryoneRead
-		| EFileAttrib_EveryoneExecute
-	;
+	void CAppManagerActor::fsp_SetApplicationDirectoryAttributes(CStr const &_Directory)
+	{
+		CFile::fs_SetAttributes
+			(
+				_Directory
+				, EFileAttrib_UnixAttributesValid
+				| EFileAttrib_UserRead
+				| EFileAttrib_UserWrite
+				| EFileAttrib_UserExecute
+				| EFileAttrib_GroupRead
+				| EFileAttrib_GroupExecute
+				| EFileAttrib_EveryoneRead
+				| EFileAttrib_EveryoneExecute
+			)
+		;
+	}
 
 	void CAppManagerActor::fsp_UpdateAttributes(CStr const &_File)
 	{
@@ -48,132 +54,6 @@ namespace NMib::NCloud::NAppManager
 				| (CurrentAttributes & EFileAttrib_EveryoneExecute)
 			)
 		;
-	}
-
-	auto CAppManagerActor::fsp_UnpackApplication
-		(
-			CStr const &_ApplicationRootDirectory
-			, CStr const &_Source
-			, CStr const &_Destination
-			, CStr const &_ApplicationName
-			, CApplicationSettings const &_Settings
-			, TCVector<CStr> &o_Files
-			, TCSet<CStr> const &_AllowExist
-			, bool _bForceInstall
-			, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
-		)
-		-> CStr
-	{
-		CStr Return;
-		if (!_bForceInstall && CFile::fs_FileExists(_Destination))
-		{
-			auto FoundFiles = CFile::fs_FindFiles(_Destination + "/*");
-			for (auto &File : FoundFiles)
-			{
-				if (!_AllowExist.f_FindEqual(File))
-					DMibError(fg_Format("Application already exists at: '{}'. You have to manually delete it to resue the name", _Destination));
-			}
-		}
-		if (CFile::fs_FileExists(_Source, EFileAttrib_Directory))
-		{
-			CFile::fs_DiffCopyFileOrDirectory
-				(
-					_Source
-					, _Destination
-					, [&](CFile::EDiffCopyChange _Change, NStr::CStr const &_Source, NStr::CStr const &_Destination, NStr::CStr const &_Link) -> CFile::EDiffCopyChangeAction
-					{
-						if
-						(
-							_bForceInstall
-							&& (_Change == CFile::EDiffCopyChange_DirectoryDeleted || _Change == CFile::EDiffCopyChange_FileDeleted || _Change == CFile::EDiffCopyChange_LinkDeleted)
-						)
-						{
-							return CFile::EDiffCopyChangeAction_Skip;
-						}
-
-						for (auto &Allow : _AllowExist)
-						{
-							if (_Destination.f_StartsWith(Allow))
-								return CFile::EDiffCopyChangeAction_Skip;
-						}
-						return CFile::EDiffCopyChangeAction_Perform;
-					}
-					, {}
-					, 0.0
-				)
-			;
-		}
-		else
-		{
-			CFile::fs_CreateDirectory(_Destination);
-			TCVector<CStr> Options;
-
-			CStr Output = fsp_RunTool
-				(
-					CStr::CFormat("[{}] Extracting application") << _ApplicationName
-					, _ApplicationRootDirectory / "bin/bsdtar"
-					, _Destination
-					, fg_CreateVector<CStr>("--no-same-owner", "--no-xattr", "-xf", _Source)
-				)
-			;
-			Return = Output;
-		}
-
-		auto &Settings = _Settings;
-
-		if (!Settings.m_Executable.f_IsEmpty())
-		{
-			CStr ExcutableFile = fg_Format("{}/{}", _Destination, Settings.m_Executable);
-			if
-			(
-				!CFile::fs_FileExists
-				(
-					ExcutableFile
-#ifdef DPlatformFamily_Windows
-					, EFileAttrib_File
-#else
-					, EFileAttrib_Executable
-#endif
-				)
-			)
-			{
-				DMibError(fg_Format("Executable file '{}' does not exist or does not have the executable flag set", ExcutableFile));
-			}
-		}
-
-		CFile::CFindFilesOptions FindOptions(_Destination + "/*", true);
-		FindOptions.m_AttribMask = EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link | EFileAttrib_FindDirectoryLast;
-
-		auto Files = CFile::fs_FindFiles(FindOptions);
-
-		CFile::fs_SetAttributes(_Destination, gc_RootAttributes);
-
-		umint PrefixLen = _Destination.f_GetLen() + 1;
-		for (auto &File : Files)
-		{
-			bool bFound = false;
-			for (auto &Allow : _AllowExist)
-			{
-				if (File.m_Path.f_StartsWith(Allow))
-				{
-					bFound = true;
-					break;
-				}
-			}
-			if (bFound)
-				continue;
-
-			if (!Settings.m_RunAsUser.f_IsEmpty())
-				CFile::fs_SetOwner(File.m_Path, _pUniqueUserGroup->f_GetUser(Settings.m_RunAsUser));
-			if (!Settings.m_RunAsGroup.f_IsEmpty())
-				CFile::fs_SetGroup(File.m_Path, _pUniqueUserGroup->f_GetGroup(Settings.m_RunAsGroup));
-
-			fsp_UpdateAttributes(File.m_Path);
-
-			o_Files.f_Insert(File.m_Path.f_Extract(PrefixLen));
-		}
-
-		return Return;
 	}
 
 	void CAppManagerActor::fsp_CreateApplicationUserGroup
@@ -329,7 +209,7 @@ namespace NMib::NCloud::NAppManager
 		}
 #endif
 
-		CFile::fs_SetAttributes(_ApplicationDir, gc_RootAttributes);
+		fsp_SetApplicationDirectoryAttributes(_ApplicationDir);
 	}
 
 	TCFuture<uint32> CAppManagerActor::fp_CommandLine_StopApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)

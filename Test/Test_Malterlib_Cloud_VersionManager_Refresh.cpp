@@ -670,6 +670,51 @@ void CVersionManager_Refresh_Tests::f_DoTests()
 			DMibExpectTrue(Result.f_GetCombinedOut().f_Find("No files were found. Specify --time.") >= 0);
 		}
 
+#ifndef DPlatformFamily_Windows
+		{
+			DMibTestPath("InstalledDirectoryUploadIsReadableByOthers");
+
+			CVersionManager::CVersionIDAndPlatform VersionID = State.m_PackageInfo.m_VersionID;
+
+			CVersionManager::CVersionInformation VersionInfo;
+			VersionInfo.m_Time = NTime::CTime::fs_NowUTC();
+			VersionInfo.m_Configuration = "Release";
+
+			CStr DataDirectory = AppManagerTestHelper.f_RootDirectory() / "DataVersion";
+			co_await
+				(
+					g_Dispatch / [DataDirectory]
+					{
+						CFile::fs_CreateDirectory(DataDirectory / "Pages");
+						CFile::fs_WriteStringToFile(DataDirectory / "Pages/Index.html", "Data");
+						CFile::fs_WriteStringToFile(DataDirectory / "Data.txt", "Data");
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating directory")
+			;
+			co_await State.m_VersionManagerHelper.f_Upload(State.m_VersionManager, "DataApp", VersionID, VersionInfo, DataDirectory).f_Timeout(g_Timeout, "Timed out uploading version");
+
+			auto &AppManager = *State.m_AppManagerInfos.f_FindAny();
+
+			co_await AppManagerTestHelper.f_LaunchTool
+				(
+					AppManager.m_RootDirectory / "AppManager"
+					, {"--application-add", "--auto-update=false", "--version", CStr("{}"_f << VersionID.m_VersionID), "DataApp"}
+					, AppManager.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+
+			constexpr EFileAttrib c_FileMode = EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_GroupRead | EFileAttrib_EveryoneRead;
+			constexpr EFileAttrib c_DirectoryMode = c_FileMode | EFileAttrib_UserExecute | EFileAttrib_GroupExecute | EFileAttrib_EveryoneExecute;
+
+			CStr ApplicationDirectory = AppManager.m_RootDirectory / "App/DataApp";
+			DMibExpect(CFile::fs_GetAttributes(ApplicationDirectory / "Data.txt") & EFileAttrib_AllUnixPermissions, ==, c_FileMode);
+			DMibExpect(CFile::fs_GetAttributes(ApplicationDirectory / "Pages") & EFileAttrib_AllUnixPermissions, ==, c_DirectoryMode);
+			DMibExpect(CFile::fs_GetAttributes(ApplicationDirectory / "Pages/Index.html") & EFileAttrib_AllUnixPermissions, ==, c_FileMode);
+		}
+#endif
+
 		co_return {};
 	};
 

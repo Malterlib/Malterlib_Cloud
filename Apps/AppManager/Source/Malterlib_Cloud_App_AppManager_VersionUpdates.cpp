@@ -451,6 +451,48 @@ namespace NMib::NCloud::NAppManager
 		if (!VersionInfo.m_Time.f_IsValid())
 			co_return DMibErrorInstance("Cannot use version '{}' of application '{}' without a valid timestamp"_f << _VersionID << _ApplicationName);
 
+#ifndef DPlatformFamily_Windows
+		// Downloads create files readable only by the owner. For packages uploaded as directory trees, restore default modes before
+		// installing from the download.
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout)
+					/ [_DestinationDir, pAbort = mp_pAbortFileReplacements]
+					{
+						if (!fsp_FindPackageArchive(_DestinationDir).f_IsEmpty())
+							return;
+
+						constexpr EFileAttrib c_FileMode = EFileAttrib_UnixAttributesValid | EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_GroupRead | EFileAttrib_EveryoneRead;
+						constexpr EFileAttrib c_DirectoryMode = c_FileMode | EFileAttrib_UserExecute | EFileAttrib_GroupExecute | EFileAttrib_EveryoneExecute;
+
+						auto fCheckAbort = [&]
+							{
+								if (pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+									DMibError("AppManager cancelled the download during shutdown");
+							}
+						;
+
+						CFile::CFindFilesOptions Options(_DestinationDir + "/*", true);
+						Options.m_AttribMask = EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link;
+						Options.m_fCheckAbort = fCheckAbort;
+
+						for (auto &Found : CFile::fs_FindFiles(Options))
+						{
+							fCheckAbort();
+
+							if (!(Found.m_Attribs & EFileAttrib_Link))
+								CFile::fs_SetAttributes(Found.m_Path, (Found.m_Attribs & EFileAttrib_Directory) ? c_DirectoryMode : c_FileMode);
+						}
+					}
+					% "Failed to set the modes of the downloaded files"
+				)
+			;
+		}
+#endif
+
 		co_return fg_Move(VersionInfo);
 	}
 }

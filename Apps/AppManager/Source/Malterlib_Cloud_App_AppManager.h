@@ -154,6 +154,7 @@ namespace NMib::NCloud::NAppManager
 			bool m_bLaunchInProcess = false;
 		};
 
+		struct CPackageInstaller;
 		struct CHostMonitorController;
 		struct CRebootPreventionTracker;
 		struct CUpdateNotifier;
@@ -703,7 +704,6 @@ namespace NMib::NCloud::NAppManager
 		void fp_BuildCommandLine(CDistributedAppCommandLineSpecification &o_CommandLine) override;
 		void fp_BuildCommandLine_HostMonitor(CDistributedAppCommandLineSpecification &o_CommandLine);
 
-		static CStr fsp_RunTool(CStr const &_Description, CStr const &_Tool, CStr const &_WorkingDir, TCVector<CStr> const &_Arguments);
 		auto fp_RunBashScript
 			(
 				CStr const &_Script
@@ -857,6 +857,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<TCVector<CStr>> fp_AddApplication_InstallOnHost(TCSharedPointer<CAddApplicationState> _pState);
 		void fp_AddApplication_ApplyVersion(CAddApplicationState &_State, CVersionManager::CVersionIDAndPlatform const &_VersionID, CVersionManager::CVersionInformation const &_VersionInfo);
 		static void fsp_CleanUpDownload(CStr const &_DownloadDirectory, bool _bSucceeded);
+		static void fsp_CleanUpArchiveUnpack(CStr const &_UnpackRoot, CStr const &_UnpackName, NAtomic::TCAtomic<bool> const *_pAbort);
 		bool fp_ApplicationExistsInState(CStr const &_Name) const;
 
 		auto fp_ChangeApplicationSettings(CChangeSettingsParams _Params) -> TCFuture<void>;
@@ -914,21 +915,10 @@ namespace NMib::NCloud::NAppManager
 		void fp_StartPendingSelfUpdateReporting(CPendingSelfupdate const &_Pending);
 
 		static void fsp_UpdateAttributes(CStr const &_File);
-		static auto fsp_UnpackApplication
-			(
-				CStr const &_ApplicationRootDirectory
-				, CStr const &_Source
-				, CStr const &_Destination
-				, CStr const &_ApplicationName
-				, CApplicationSettings const &_Settings
-				, TCVector<CStr> &o_Files
-				, TCSet<CStr> const &_AllowExist
-				, bool _bForceInstall
-				, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
-			)
-			-> CStr
-		;
+		static void fsp_SetApplicationDirectoryAttributes(CStr const &_Directory);
 		static CStr fsp_FindPackageArchive(CStr const &_Source);
+		static void fsp_GiveOwnerAccessToDirectories(CStr const &_Directory, NAtomic::TCAtomic<bool> const *_pAbort);
+		TCFuture<CStr> fp_PreparePackageSource(CStr _Source, CStr _ArchiveDestination, CStr _ApplicationName, TCFunction<void (CStr const &_Info)> _fOnInfo);
 		TCFuture<void> fp_ChangeEncryption(TCSharedPointer<CApplication> _pApplication, EEncryptOperation _Operation, bool _bForceOverwrite);
 #ifdef DPlatformFamily_Linux
 		auto fp_GetEncryptionScriptEnvironment(CApplication const &_Application, EEncryptOperation _Operation, bool _bForceOverwrite) -> TCMap<CStr, CStr>;
@@ -1103,6 +1093,8 @@ namespace NMib::NCloud::NAppManager
 
 		static constexpr uint32 mcp_CurrentAppMangerVersion = 0x101;
 
+		static constexpr ch8 const *mcp_pArchiveUnpackDirectory = ".ArchiveUnpack";
+
 #ifdef DPlatformFamily_Windows
 		TCSharedPointer<CUniqueUserGroup> mp_pUniqueUserGroup = fg_Construct("C:/M", CDistributedAppActor::mp_State.m_RootDirectory);
 #else
@@ -1201,6 +1193,7 @@ namespace NMib::NCloud::NAppManager
 }
 
 #include "Malterlib_Cloud_App_AppManager_HostMonitor.h"
+#include "Malterlib_Cloud_App_AppManager_PackageInstaller.h"
 #include "Malterlib_Cloud_App_AppManager_RebootPrevention.h"
 #include "Malterlib_Cloud_App_AppManager_UpdateNotifier.h"
 #include "Malterlib_Cloud_App_AppManager.hpp"

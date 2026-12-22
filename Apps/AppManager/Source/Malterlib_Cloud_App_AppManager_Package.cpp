@@ -26,6 +26,52 @@ namespace NMib::NCloud::NAppManager
 		return Files[0];
 	}
 
+	// An empty result tells the caller to use the extracted destination. The caller owns cleanup if extraction stops partway.
+	TCFuture<CStr> CAppManagerActor::fp_PreparePackageSource(CStr _Source, CStr _ArchiveDestination, CStr _ApplicationName, TCFunction<void (CStr const &_Info)> _fOnInfo)
+	{
+		CStr Archive;
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+			Archive = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [_Source, _ArchiveDestination]() -> CStr
+					{
+						CStr Archive = fsp_FindPackageArchive(_Source);
+						if (!Archive.f_IsEmpty())
+							CFile::fs_CreateDirectory(_ArchiveDestination);
+
+						return Archive;
+					}
+				)
+			;
+		}
+
+		if (Archive.f_IsEmpty())
+			co_return _Source;
+
+		CProcessLaunchActor::CSimpleLaunch Launch
+			(
+				mp_State.m_RootDirectory / "bin/bsdtar"
+				, fg_CreateVector<CStr>("--no-same-owner", "--no-xattr", "-xf", Archive)
+				, _ArchiveDestination
+				, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
+			)
+		;
+		Launch.m_Params.m_bMergeEnvironment = true;
+		Launch.m_LogName = "Application/{}/Extract"_f << _ApplicationName;
+
+		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "[{}] Extracting application", _ApplicationName);
+
+		auto Result = co_await fp_LaunchSimpleEndedAtShutdown(fg_Move(Launch)).f_Wrap();
+		if (!Result)
+			co_return DMibErrorInstance("[{}] Failed to extract application package. {}"_f << _ApplicationName << Result.f_GetExceptionStr());
+
+		if (CStr Output = Result->f_GetCombinedOut().f_Trim(); !Output.f_IsEmpty())
+			_fOnInfo(Output);
+
+		co_return {};
+	}
+
 	auto CAppManagerActor::fp_ReadPackageVersionInfo(CStr _Package, TCSet<CStr> _UpdateTags) -> TCFuture<CPackageVersionInfo>
 	{
 		// A directory can have an archive suffix. Use the same archive lookup when reading metadata and extracting files.

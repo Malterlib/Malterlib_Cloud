@@ -24,6 +24,12 @@ namespace NMib::NCloud::NAppManager
 		ManifestConfig.m_Root = Application.f_GetDirectory();
 		ManifestConfig.m_IncludeWildcards = Application.m_Settings.m_Backup_IncludeWildcards;
 		ManifestConfig.m_ExcludeWildcards = Application.m_Settings.m_Backup_ExcludeWildcards;
+
+		ManifestConfig.m_ExcludeWildcards[mcp_pArchiveUnpackDirectory];
+		ManifestConfig.m_ExcludeWildcards[CStr("*/{}"_f << mcp_pArchiveUnpackDirectory)];
+		ManifestConfig.m_ExcludeWildcards[CStr("{}/*"_f << mcp_pArchiveUnpackDirectory)];
+		ManifestConfig.m_ExcludeWildcards[CStr("*/{}/*"_f << mcp_pArchiveUnpackDirectory)];
+
 		ManifestConfig.m_AddSyncFlagsWildcards = Application.m_Settings.m_Backup_AddSyncFlagsWildcards;
 		ManifestConfig.m_RemoveSyncFlagsWildcards = Application.m_Settings.m_Backup_RemoveSyncFlagsWildcards;
 
