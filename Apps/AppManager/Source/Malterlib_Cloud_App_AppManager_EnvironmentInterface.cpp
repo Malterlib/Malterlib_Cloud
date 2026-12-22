@@ -137,6 +137,7 @@ namespace NMib::NCloud::NAppManager
 		_Stream % m_RunAsGroup;
 		_Stream % m_bRunAsUserHasShell;
 		_Stream % m_bFailOnExisting;
+		_Stream % m_VersionExtraInfo;
 	}
 	DMibDistributedStreamImplement(CAppManagerEnvironmentInterface::CApplicationApply);
 

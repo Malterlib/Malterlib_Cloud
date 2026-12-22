@@ -389,8 +389,8 @@ namespace NMib::NCloud::NAppManager
 			if (pEnvironment->m_bStoppedManually)
 				co_return DMibErrorInstance("Cannot run update script: environment '{}' was stopped. Start it with --environment-start."_f << pEnvironment->m_Name);
 
-			// Treat scripts running in VMs as guest waits. Count them separately so idle checks still see them if the application operation ends
-			// first.
+			// Treat scripts running in containers or VMs as guest waits. Count them separately so idle checks still see them if the
+			// application operation ends first.
 			bool bGuestWait = _bOperationWaits && pEnvironment->m_Settings.f_Traits().m_bRunsInGuest;
 			if (bGuestWait)
 				++_pApplication->m_nGuestWaits;

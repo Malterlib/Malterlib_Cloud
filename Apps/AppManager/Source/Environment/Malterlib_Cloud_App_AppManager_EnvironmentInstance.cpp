@@ -4,6 +4,7 @@
 #include <Mib/Concurrency/LogError>
 
 #include "../Malterlib_Cloud_App_AppManager.h"
+#include "../EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentContainer.h"
 #include "../EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentLocal.h"
 #include "../EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentVM.h"
 #include "../EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentVMConfig.h"
@@ -164,6 +165,10 @@ namespace NMib::NCloud::NAppManager
 		CEnvironmentAgentParams Agent;
 		Agent.m_Executable = co_await fp_InstallEnvironmentAgent(_pEnvironment);
 
+		// Skip this reset for VMs because their agents can reuse an installed launch ID. Registration can still match a recorded agent host ID.
+		if (!_pEnvironment->m_Settings.f_Traits().m_bAgentKeepsLaunchID)
+			_pEnvironment->m_LaunchID = {};
+
 		if (_pEnvironment->m_Settings.f_Traits().m_bRunsInGuest)
 		{
 			Agent.m_Address = co_await (f_EnsureEnvironmentListen(_pEnvironment) % "Failed to add environment listen");
@@ -179,18 +184,23 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = fp_CheckVMImageCreated(*_pEnvironment))
 			co_return pException;
 
-		// Snapshot the environment settings after the waits above. They can overlap a settings change.
+		// Snapshot the environment settings after preparing the runtime and listen. Both waits can overlap a settings change.
 		fp_CreateEnvironmentActor(*_pEnvironment);
 
 		CPreparedEnvironment Prepared = co_await fp_PrepareEnvironmentActor(_pEnvironment, fg_Move(Agent));
 
+		// The size of the disk stays, so create it after everything that can be missing for a start was checked
+		co_await f_CreateEnvironmentDataDisks(_pEnvironment);
+
+		// Save the launch ID and ticket-request token before creating the container. A reused container retains its creation-time values.
 		co_await fp_SaveEnvironmentInstanceState(_pEnvironment, fg_Move(Prepared.m_State));
 
-		// Recheck encrypted storage because its close can begin while the instance is prepared.
+		// After saving instance state, recheck encrypted storage and the currently configured extra mounts. Encryption close uses the
+		// separately recorded launch mounts.
 		{
 			CStr Error;
 			CAppManagerInterface::EStatusSeverity Severity;
-			if (!f_EnvironmentStorageReady(*_pEnvironment, Error, Severity))
+			if (!f_EnvironmentStorageReady(*_pEnvironment, Error, Severity) || !f_EnvironmentMountsReady(*_pEnvironment, Error, Severity))
 				co_return DMibErrorInstance("Cannot start environment '{}': {}"_f << _pEnvironment->m_Name << Error);
 		}
 
@@ -316,6 +326,8 @@ namespace NMib::NCloud::NAppManager
 
 		if (_Environment.m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_VM)
 			_Environment.m_Actor = fg_ConstructActor<CVMEnvironmentActor>(fg_Move(Options));
+		else if (_Environment.m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_Container)
+			_Environment.m_Actor = fg_ConstructActor<CContainerEnvironmentActor>(fg_Move(Options), fp_GetContainerEnvironmentOptions(_Environment));
 		else
 			_Environment.m_Actor = fg_ConstructActor<CLocalEnvironmentActor>(fg_Move(Options));
 	}

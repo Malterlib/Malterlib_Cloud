@@ -1,10 +1,12 @@
 // Copyright © Unbroken AB
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <Mib/Network/Socket>
 #include <Mib/Test/Exception>
 
 #include "Test_Malterlib_Cloud_AppManager.h"
 #include "../Apps/AppManager/Source/Environment/Malterlib_Cloud_App_AppManager_EnvironmentSettings.h"
+#include "../Apps/AppManager/Source/EnvironmentTypes/Malterlib_Cloud_App_AppManager_Container.h"
 #include "../Apps/AppManager/Source/EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentVMDataDisk.h"
 #include "../Apps/AppManager/Source/EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentVMWindowHost.h"
 
@@ -173,6 +175,16 @@ void CAppManager_Environment_Tests::f_DoTests()
 		}
 
 		{
+			DMibTestPath("Container Without Image");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("ContainerEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment").f_Wrap();
+			DMibExpectFalse(Result);
+		}
+
+		{
 			DMibTestPath("Parent Application Missing");
 
 			CAppManagerInterface::CEnvironmentSettings Settings;
@@ -183,9 +195,71 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpectFalse(Result);
 		}
 
-		// This client has environment permissions but lacks the host access required for this setting.
+		{
+			DMibTestPath("Add Container");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+			Settings.m_ContainerImage = CStr("ubuntu:24.04");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("ContainerEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+		}
+
+		{
+			DMibTestPath("Change Settings");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_ContainerNetwork = CStr("bridge");
+			Settings.m_MemoryLimitMB = 512;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentChangeSettings)("ContainerEnv", Settings).f_Timeout(g_Timeout, "Timed out changing environment settings");
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("ContainerEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_ContainerNetwork, ==, "bridge");
+			DMibExpect(pEnvironment->m_MemoryLimitMB, ==, 512u);
+			DMibExpect(pEnvironment->m_ContainerImage, ==, "ubuntu:24.04");
+			DMibExpectTrue(pEnvironment->m_AgentApplication.f_StartsWith("SelfUpdate.Linux-"));
+		}
+
+		// Give the client environment permissions and withhold host access so the fixture can check the additional permission gate.
 		{
 			DMibTestPath("Host Access Denied");
+
+			CAppManagerInterface::CEnvironmentSettings NetworkSettings;
+			NetworkSettings.m_ContainerNetwork = CStr("host");
+
+			auto NetworkResult = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentChangeSettings)
+				("ContainerEnv", NetworkSettings)
+				.f_Timeout(g_Timeout, "Timed out changing environment settings")
+				.f_Wrap()
+			;
+			DMibExpectFalse(NetworkResult);
+			if (!NetworkResult)
+				DMibExpectTrue(NetworkResult.f_GetExceptionStr().f_Find("Access denied") >= 0);
+
+			CAppManagerInterface::CEnvironmentSettings ArgumentSettings;
+			ArgumentSettings.m_ContainerExtraArguments = TCVector<CStr>{"--privileged"};
+
+			auto ArgumentResult = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentChangeSettings)
+				("ContainerEnv", ArgumentSettings)
+				.f_Timeout(g_Timeout, "Timed out changing environment settings")
+				.f_Wrap()
+			;
+			DMibExpectFalse(ArgumentResult);
+
+			CAppManagerInterface::CEnvironmentSettings JoinSettings;
+			JoinSettings.m_ContainerNetwork = CStr("container:OtherContainer");
+
+			auto JoinResult = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentChangeSettings)
+				("ContainerEnv", JoinSettings)
+				.f_Timeout(g_Timeout, "Timed out changing environment settings")
+				.f_Wrap()
+			;
+			DMibExpectFalse(JoinResult);
+			if (!JoinResult)
+				DMibExpectTrue(JoinResult.f_GetExceptionStr().f_Find("Access denied") >= 0);
 
 			CAppManagerInterface::CEnvironmentSettings DependencySettings;
 			DependencySettings.m_OSDependencies = TCVector<CStr>{"htop"};
@@ -198,6 +272,39 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpectFalse(DependencyResult);
 			if (!DependencyResult)
 				DMibExpectTrue(DependencyResult.f_GetExceptionStr().f_Find("Access denied") >= 0);
+
+			CAppManagerInterface::CEnvironmentSettings AddSettings;
+			AddSettings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+			AddSettings.m_ContainerImage = CStr("ubuntu:24.04");
+			AddSettings.m_ContainerExtraMounts = TCMap<CStr, CStr>{{"/", "/Host"}};
+			AddSettings.m_AutoStart = false;
+
+			auto AddResult = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("MountEnv", AddSettings).f_Timeout(g_Timeout, "Timed out adding environment").f_Wrap();
+			DMibExpectFalse(AddResult);
+
+			auto Environments = co_await fGetEnvironments();
+			DMibExpectTrue(Environments.f_FindEqual("MountEnv") == nullptr);
+			auto pEnvironment = Environments.f_FindEqual("ContainerEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			if (pEnvironment)
+			{
+				DMibExpect(pEnvironment->m_ContainerNetwork, ==, "bridge");
+				DMibExpectTrue(pEnvironment->m_ContainerExtraArguments.f_IsEmpty());
+			}
+		}
+
+		{
+			DMibTestPath("Invalid Change Settings");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_ContainerImage = CStr("");
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentChangeSettings)
+				("ContainerEnv", Settings)
+				.f_Timeout(g_Timeout, "Timed out changing environment settings")
+				.f_Wrap()
+			;
+			DMibExpectFalse(Result);
 		}
 
 		{
@@ -214,6 +321,29 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibAssertTrue(pEnvironment != nullptr);
 			DMibExpect(pEnvironment->m_Applications.f_GetLen(), ==, 1u);
 			DMibExpectTrue(pEnvironment->m_Applications.f_FindEqual("EnvApp") != nullptr);
+		}
+
+		{
+			DMibTestPath("Move Into Container Rejected");
+
+			CAppManagerInterface::CApplicationChangeSettings ChangeSettings;
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_LaunchEnvironment = CStr("ContainerEnv");
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_ChangeSettings)
+				("EnvApp", ChangeSettings, Settings)
+				.f_Timeout(g_Timeout, "Timed out changing application settings")
+				.f_Wrap()
+			;
+			DMibExpectFalse(Result);
+			if (!Result)
+				DMibExpectTrue(Result.f_GetExceptionStr().f_Find("cannot move into it from host storage") >= 0);
+
+			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			auto pEnvApp = Installed.f_FindEqual("EnvApp");
+			DMibAssertTrue(pEnvApp != nullptr);
+			if (pEnvApp)
+				DMibExpect(pEnvApp->m_LaunchEnvironment, ==, "TestEnv");
 		}
 
 		{
@@ -238,7 +368,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("TestEnv").f_Timeout(g_Timeout, "Timed out removing environment");
 
 			auto Environments = co_await fGetEnvironments();
-			DMibExpect(Environments.f_GetLen(), ==, 0u);
+			DMibExpect(Environments.f_GetLen(), ==, 1u);
 			DMibExpectTrue(Environments.f_FindEqual("TestEnv") == nullptr);
 		}
 
@@ -1507,6 +1637,24 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 			auto Environments = co_await fGetEnvironments();
 			DMibExpectTrue(Environments.f_FindEqual("DeleteVMEnv") == nullptr);
+		}
+
+		{
+			DMibTestPath("Remove Keeping Environment Data");
+
+			CStr Output = co_await AppManagerTestHelper.f_LaunchTool
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--environment-remove", "--name", "ContainerEnv"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing environment")
+			;
+
+			DMibExpectTrue(Output.f_Find("Kept the application data of environment 'ContainerEnv'") >= 0);
+
+			auto Environments = co_await fGetEnvironments();
+			DMibExpectTrue(Environments.f_FindEqual("ContainerEnv") == nullptr);
 		}
 
 		co_return {};
@@ -2921,13 +3069,18 @@ void CAppManager_Environment_Tests::f_DoTests()
 		{
 			DMibTestPath("Root Directory");
 
-			auto Directory = fg_AppManager_EnvironmentSocketDirectory("/opt/AppManager", "Env", false);
-			DMibExpect(Directory.m_SharedDirectory, ==, "/opt/AppManager/Sockets");
-			DMibExpect(CFile::fs_GetPath(Directory.m_EnvironmentDirectory), ==, Directory.m_SharedDirectory);
-			DMibExpect(Directory.m_SocketPath, ==, Directory.m_EnvironmentDirectory / "Agent.socket");
+			auto Container = fg_AppManager_EnvironmentSocketDirectory("/opt/AppManager", "Env", true, false);
+			DMibExpect(Container.m_SharedDirectory, ==, "/opt/AppManager/Sockets");
+			DMibExpect(CFile::fs_GetPath(Container.m_EnvironmentDirectory), ==, Container.m_SharedDirectory);
+			DMibExpect(Container.m_SocketDirectory, ==, Container.m_EnvironmentDirectory / "Socket");
+			DMibExpect(Container.m_SocketPath, ==, Container.m_SocketDirectory / "Agent.socket");
 
-			auto Other = fg_AppManager_EnvironmentSocketDirectory("/opt/AppManager", "OtherEnv", false);
-			DMibExpect(Other.m_EnvironmentDirectory, !=, Directory.m_EnvironmentDirectory);
+			auto VM = fg_AppManager_EnvironmentSocketDirectory("/opt/AppManager", "Env", false, true);
+			DMibExpect(VM.m_EnvironmentDirectory, ==, Container.m_EnvironmentDirectory);
+			DMibExpect(VM.m_SocketDirectory, ==, VM.m_EnvironmentDirectory);
+
+			auto Other = fg_AppManager_EnvironmentSocketDirectory("/opt/AppManager", "OtherEnv", false, false);
+			DMibExpect(Other.m_EnvironmentDirectory, !=, VM.m_EnvironmentDirectory);
 		}
 
 		{
@@ -2937,14 +3090,17 @@ void CAppManager_Environment_Tests::f_DoTests()
 			for (umint iComponent = 0; iComponent < 10; ++iComponent)
 				RootDirectory = RootDirectory / "LongDirectoryName";
 
-			auto AsRoot = fg_AppManager_EnvironmentSocketDirectory(RootDirectory, "Env", true);
+			auto AsRoot = fg_AppManager_EnvironmentSocketDirectory(RootDirectory, "Env", true, true);
 			DMibExpect(AsRoot.m_SharedDirectory, ==, "/var/run/MalterlibAppManager");
 			DMibExpect(CFile::fs_GetPath(AsRoot.m_EnvironmentDirectory), ==, AsRoot.m_SharedDirectory);
 
-			auto AsOtherUser = fg_AppManager_EnvironmentSocketDirectory(RootDirectory, "Env", false);
+			auto AsOtherUser = fg_AppManager_EnvironmentSocketDirectory(RootDirectory, "Env", true, false);
 			DMibExpect(AsOtherUser.m_SharedDirectory, ==, "");
-			DMibExpect(CFile::fs_GetPath(AsOtherUser.m_EnvironmentDirectory), ==, CFile::fs_GetRawTemporaryDirectory());
-			DMibExpect(AsOtherUser.m_EnvironmentDirectory, !=, fg_AppManager_EnvironmentSocketDirectory(RootDirectory + "B", "Env", false).m_EnvironmentDirectory);
+			DMibExpect(AsOtherUser.m_SocketPath.f_GetLen(), <=, NSys::NNetwork::fg_GetMaxUnixSocketNameLength());
+
+			CStr Parent = CFile::fs_GetPath(AsOtherUser.m_EnvironmentDirectory);
+			DMibExpectTrue(Parent == CFile::fs_GetRawTemporaryDirectory() || Parent == "/tmp");
+			DMibExpect(AsOtherUser.m_EnvironmentDirectory, !=, fg_AppManager_EnvironmentSocketDirectory(RootDirectory + "B", "Env", true, false).m_EnvironmentDirectory);
 		}
 
 		{
@@ -2960,19 +3116,642 @@ void CAppManager_Environment_Tests::f_DoTests()
 			CAppManagerEnvironmentSocketDirectory Directory;
 			Directory.m_SharedDirectory = RootDirectory / "Shared";
 			Directory.m_EnvironmentDirectory = Directory.m_SharedDirectory / "Env";
+			Directory.m_SocketDirectory = Directory.m_EnvironmentDirectory / "Socket";
 
 			constexpr EFileAttrib c_Traversable = EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute | EFileAttrib_GroupExecute | EFileAttrib_EveryoneExecute;
+			constexpr EFileAttrib c_Private = EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute;
 
 			{
 				DMibTestPath("Created");
 
 				fg_AppManager_PrepareEnvironmentSocketDirectory(Directory);
 				DMibExpect(CFile::fs_GetAttributes(Directory.m_SharedDirectory) & EFileAttrib_AllUnixPermissions, ==, c_Traversable);
-				DMibExpect(CFile::fs_GetAttributes(Directory.m_EnvironmentDirectory) & EFileAttrib_AllUnixPermissions, ==, c_Traversable);
+				DMibExpect(CFile::fs_GetAttributes(Directory.m_EnvironmentDirectory) & EFileAttrib_AllUnixPermissions, ==, c_Private);
+				DMibExpect(CFile::fs_GetAttributes(Directory.m_SocketDirectory) & EFileAttrib_AllUnixPermissions, ==, c_Traversable);
+			}
+
+			{
+				DMibTestPath("Existing");
+
+				CFile::fs_SetAttributes(Directory.m_EnvironmentDirectory, EFileAttrib_UnixAttributesValid | c_Traversable | EFileAttrib_GroupRead | EFileAttrib_EveryoneRead);
+				fg_AppManager_PrepareEnvironmentSocketDirectory(Directory);
+				DMibExpect(CFile::fs_GetAttributes(Directory.m_EnvironmentDirectory) & EFileAttrib_AllUnixPermissions, ==, c_Private);
+			}
+
+			{
+				DMibTestPath("Link");
+
+				CStr OutsideDirectory = RootDirectory / "Outside";
+				CFile::fs_CreateDirectory(OutsideDirectory / "Socket");
+				CFile::fs_SetAttributes(OutsideDirectory, EFileAttrib_UnixAttributesValid | c_Traversable | EFileAttrib_GroupRead | EFileAttrib_EveryoneRead);
+				CFile::fs_DeleteDirectoryRecursive(Directory.m_EnvironmentDirectory);
+				CFile::fs_CreateSymbolicLink(OutsideDirectory, Directory.m_EnvironmentDirectory, EFileAttrib_Directory, ESymbolicLinkFlag_None);
+
+				DMibExpectException
+					(
+						fg_AppManager_PrepareEnvironmentSocketDirectory(Directory)
+						, DMibErrorInstance("Environment socket directory '{}' is not a directory"_f << Directory.m_EnvironmentDirectory)
+					)
+				;
+				DMibExpect(CFile::fs_GetAttributes(OutsideDirectory) & EFileAttrib_AllUnixPermissions, ==, c_Traversable | EFileAttrib_GroupRead | EFileAttrib_EveryoneRead);
 			}
 		}
 	};
 #endif
+
+	DMibTestSuite("Docker Launch") -> TCFuture<void>
+	{
+#ifdef DPlatformFamily_Linux
+		constexpr bool c_bSupportedHost = true;
+#else
+		constexpr bool c_bSupportedHost = false;
+#endif
+		if (!c_bSupportedHost)
+		{
+			DMibConOut("Docker Launch skipped: it needs a Linux host\n");
+			co_return {};
+		}
+
+		// An explicitly supplied agent executable opts into the integration test. Treat an unavailable daemon as a test failure in that
+		// case.
+		CStr LinuxAgentExecutable = fg_GetSys()->f_GetEnvironmentVariable("MalterlibTestLinuxAgentExecutable");
+		if (LinuxAgentExecutable.f_IsEmpty())
+		{
+			DMibConOut("Docker Launch skipped: MalterlibTestLinuxAgentExecutable does not name a Linux AppManager executable to run as the agent\n");
+			co_return {};
+		}
+
+		{
+			CProcessLaunchParams Params = CProcessLaunchParams::fs_LaunchExecutable("docker", {"version"}, CStr(), {});
+			Params.m_bAllowExecutableLocate = true;
+			Params.m_bMergeEnvironment = true;
+
+			auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(CProcessLaunchActor::CSimpleLaunch(Params, CProcessLaunchActor::ESimpleLaunchFlag_None)).f_Wrap();
+			if (!Result)
+				co_return DMibErrorInstance("Docker is not available: {}"_f << Result.f_GetExceptionStr());
+			if (Result->m_ExitCode != 0)
+				co_return DMibErrorInstance("Docker is not available: 'docker version' exited with {}: {}"_f << Result->m_ExitCode << CStr(Result->f_GetCombinedOut().f_Trim()));
+		}
+
+		// Require a local Docker daemon because the fixture shares the agent and data directories with the host.
+		{
+			CStr ProbeDirectory = CFile::fs_GetProgramDirectory() / "AppManagerEnvironmentDockerProbe";
+			CStr ProbeFile = ProbeDirectory / "probe";
+
+			NTest::fg_TestAddCleanupPath(ProbeDirectory);
+
+			co_await
+				(
+					g_Dispatch / [ProbeDirectory, ProbeFile]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						if (CFile::fs_FileExists(ProbeDirectory, EFileAttrib_Directory))
+							CFile::fs_DeleteDirectoryRecursive(ProbeDirectory, true);
+
+						CFile::fs_CreateDirectory(ProbeDirectory);
+						CFile::fs_WriteStringToFile(ProbeFile, "probe", false);
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out writing probe")
+			;
+
+			CProcessLaunchParams Params = CProcessLaunchParams::fs_LaunchExecutable
+				(
+					"docker"
+					, {"run", "--rm", "--volume", "{}:{}"_f << ProbeDirectory << ProbeDirectory, "ubuntu:24.04", "cat", ProbeFile}
+					, CStr()
+					, {}
+				)
+			;
+			Params.m_bAllowExecutableLocate = true;
+			Params.m_bMergeEnvironment = true;
+
+			auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(CProcessLaunchActor::CSimpleLaunch(Params, CProcessLaunchActor::ESimpleLaunchFlag_None))
+				.f_Timeout(300.0, "Timed out probing docker bind mount")
+				.f_Wrap()
+			;
+
+			if (!Result)
+				co_return DMibErrorInstance("The docker bind mount probe failed: {}"_f << Result.f_GetExceptionStr());
+			if (Result->m_ExitCode != 0 || Result->f_GetStdOut().f_Trim() != "probe")
+			{
+				co_return DMibErrorInstance
+					(
+						"The docker daemon does not see the directories of this host through bind mounts: the probe exited with {}: {}"_f
+						<< Result->m_ExitCode
+						<< CStr(Result->f_GetCombinedOut().f_Trim())
+					)
+				;
+			}
+		}
+
+		// Clean up as a container because an interrupted test can leave files owned by guest accounts.
+		{
+			CStr PreviousRoot = CFile::fs_GetProgramDirectory() / "AppManagerEnvironmentDockerTests";
+
+			TCVector<CStr> DataDirectories = co_await
+				(
+					g_Dispatch / [PreviousRoot]() -> TCFuture<TCVector<CStr>>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						TCVector<CStr> Directories;
+						if (!CFile::fs_FileExists(PreviousRoot, EFileAttrib_Directory))
+							co_return fg_Move(Directories);
+
+						for (auto &AppManagerDirectory : CFile::fs_FindFiles(PreviousRoot / "*", EFileAttrib_Directory, false, false))
+						{
+							for (auto &EnvironmentDirectory : CFile::fs_FindFiles(AppManagerDirectory / ".Environment/*", EFileAttrib_Directory, false, false))
+							{
+								if (CFile::fs_FileExists(EnvironmentDirectory / "Data/Root", EFileAttrib_Directory))
+									Directories.f_Insert(EnvironmentDirectory / "Data");
+							}
+						}
+
+						co_return fg_Move(Directories);
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out finding earlier environment data")
+			;
+
+			for (auto &DataDirectory : DataDirectories)
+			{
+				CProcessLaunchParams Params = CProcessLaunchParams::fs_LaunchExecutable
+					(
+						"docker"
+						, {"run", "--rm", "--user", "0:0", "--network", "none", "--volume", "{}:/Data"_f << DataDirectory, "--entrypoint", "rm", "ubuntu:24.04", "-rf", "/Data/Root"}
+						, CStr()
+						, {}
+					)
+				;
+				Params.m_bAllowExecutableLocate = true;
+				Params.m_bMergeEnvironment = true;
+
+				auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(CProcessLaunchActor::CSimpleLaunch(Params, CProcessLaunchActor::ESimpleLaunchFlag_None))
+					.f_Timeout(300.0, "Timed out deleting earlier environment data")
+				;
+				if (Result.m_ExitCode != 0)
+					co_return DMibErrorInstance("Failed to delete the earlier environment data '{}': {}"_f << DataDirectory << CStr(Result.f_GetCombinedOut().f_Trim()));
+			}
+		}
+
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper("AppManagerEnvironmentDockerTests", Options, g_Timeout);
+
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		co_await AppManagerTestHelper.f_Setup(1);
+
+		auto &AppManagerInfo = *AppManagerTestHelper.m_pState->m_AppManagerInfos.f_FindAny();
+		auto &Interface = AppManagerInfo.m_Interface;
+
+		auto fGetEnvironments = [&]() -> TCUnsafeFuture<TCMap<CStr, CAppManagerInterface::CEnvironmentInfo>>
+			{
+				co_return co_await Interface.f_CallActor(&CAppManagerInterface::f_GetEnvironments)().f_Timeout(g_Timeout, "Timed out enumerating environments");
+			}
+		;
+
+		auto fGetContainers = [&]() -> TCUnsafeFuture<CStr>
+			{
+				CStr DataDirectory = AppManagerInfo.m_RootDirectory / ".Environment/DockerEnv/Data/Root";
+
+				CProcessLaunchParams Params = CProcessLaunchParams::fs_LaunchExecutable
+					(
+						"docker"
+						, {"ps", "--all", "--quiet", "--no-trunc", "--filter", "volume={}"_f << DataDirectory}
+						, CStr()
+						, {}
+					)
+				;
+				Params.m_bAllowExecutableLocate = true;
+				Params.m_bMergeEnvironment = true;
+
+				auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(CProcessLaunchActor::CSimpleLaunch(Params, CProcessLaunchActor::ESimpleLaunchFlag_None))
+					.f_Timeout(g_Timeout, "Timed out listing the containers")
+				;
+				if (Result.m_ExitCode != 0)
+					co_return DMibErrorInstance("Failed to list the containers: {}"_f << CStr(Result.f_GetCombinedOut().f_Trim()));
+
+				co_return CStr(Result.f_GetStdOut().f_Trim());
+			}
+		;
+
+		{
+			DMibTestPath("Pull Image");
+
+			CProcessLaunchParams Params = CProcessLaunchParams::fs_LaunchExecutable("docker", {"pull", "ubuntu:24.04"}, CStr(), {});
+			Params.m_bAllowExecutableLocate = true;
+			Params.m_bMergeEnvironment = true;
+
+			auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(CProcessLaunchActor::CSimpleLaunch(Params, CProcessLaunchActor::ESimpleLaunchFlag_None))
+				.f_Timeout(600.0, "Timed out pulling image")
+			;
+			DMibExpect(Result.m_ExitCode, ==, 0u);
+		}
+
+		{
+			DMibTestPath("Install Agent Application");
+
+			CStr AgentSourceDirectory = AppManagerTestHelper.f_RootDirectory() / "AgentSource";
+
+			co_await
+				(
+					g_Dispatch / [AgentSourceDirectory, LinuxAgentExecutable, HostPlatform = AppManagerTestHelper.m_pState->m_PackageInfo.m_VersionID.m_Platform]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "AppManager";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = HostPlatform;
+
+						CFile::fs_CreateDirectory(AgentSourceDirectory);
+						CFile::fs_CopyFile(LinuxAgentExecutable, AgentSourceDirectory / "AppManager");
+						CFile::fs_WriteStringToFile(AgentSourceDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating agent source directory")
+			;
+
+			co_await AppManagerTestHelper.f_LaunchTool
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", AgentSourceDirectory, "--name", "Agent", "--settings-from-version-info=false"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding agent application")
+			;
+		}
+
+		{
+			DMibTestPath("Start Environment");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+			Settings.m_ContainerImage = CStr("ubuntu:24.04");
+			Settings.m_AgentApplication = CStr("Agent");
+			Settings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("DockerEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStart)("DockerEnv").f_Timeout(300.0, "Timed out starting docker environment");
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("DockerEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_Status, ==, "Running");
+		}
+
+		{
+			DMibTestPath("Stop Environment");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStop)("DockerEnv").f_Timeout(g_Timeout, "Timed out stopping environment");
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("DockerEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_Status, ==, "Stopped");
+		}
+
+		CStr Containers = co_await fGetContainers();
+		DMibExpect(Containers, !=, "");
+
+		{
+			DMibTestPath("Start Reuses Container");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStart)("DockerEnv").f_Timeout(300.0, "Timed out starting docker environment again");
+
+			DMibExpect(co_await fGetContainers(), ==, Containers);
+		}
+
+		auto fDocker = [&](TCVector<CStr> _Arguments) -> TCUnsafeFuture<CStr>
+			{
+				CProcessLaunchParams Params = CProcessLaunchParams::fs_LaunchExecutable("docker", fg_Move(_Arguments), CStr(), {});
+				Params.m_bAllowExecutableLocate = true;
+				Params.m_bMergeEnvironment = true;
+
+				auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(CProcessLaunchActor::CSimpleLaunch(Params, CProcessLaunchActor::ESimpleLaunchFlag_None))
+					.f_Timeout(g_Timeout, "Timed out running docker")
+				;
+				if (Result.m_ExitCode != 0)
+					co_return DMibErrorInstance("Docker failed: {}"_f << CStr(Result.f_GetCombinedOut().f_Trim()));
+
+				co_return CStr(Result.f_GetStdOut().f_Trim());
+			}
+		;
+
+		{
+			DMibTestPath("Replaced Container");
+
+			CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / "SleepPackage";
+			co_await
+				(
+					g_Dispatch / [PackageDirectory, HostPlatform = AppManagerTestHelper.m_pState->m_PackageInfo.m_VersionID.m_Platform]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "Sleep";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = HostPlatform;
+
+						CFile::fs_CreateDirectory(PackageDirectory);
+						CFile::fs_WriteStringToFile(PackageDirectory / "SleepVersionInfo.json", VersionInfo.f_ToString());
+						CFile::fs_WriteStringToFile(PackageDirectory / "Sleep.sh", "#!/bin/sh\nexec sleep 100000\n", false);
+						CFile::fs_SetAttributes
+							(
+								PackageDirectory / "Sleep.sh"
+								, CFile::fs_GetAttributes(PackageDirectory / "Sleep.sh") | EFileAttrib_UserExecute | EFileAttrib_UnixAttributesValid
+							)
+						;
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating package")
+			;
+
+			// The accounts are restored in the order of the names, so they get each other's numbers
+			for (CStr Name : {"Second", "First"})
+			{
+				co_await AppManagerTestHelper.f_LaunchTool
+					(
+						AppManagerInfo.m_RootDirectory / "AppManager"
+						,
+						{
+							"--application-add"
+							, "--from-file"
+							, PackageDirectory
+							, "--name"
+							, Name
+							, "--settings-from-version-info=false"
+							, "--executable"
+							, "Sleep.sh"
+							, "--run-as-user"
+							, "mib" + Name.f_LowerCase()
+							, "--run-as-group"
+							, "mib" + Name.f_LowerCase()
+							, "--launch-environment"
+							, "DockerEnv"
+						}
+						, AppManagerInfo.m_RootDirectory
+					)
+					.f_Timeout(g_Timeout, "Timed out adding application")
+				;
+			}
+
+			auto fGetOwner = [&](CStr _Name) -> TCUnsafeFuture<CStr>
+				{
+					co_return co_await fDocker({"exec", Containers, "stat", "-c", "%u:%g", CStr("/opt/Malterlib/Data/App") / _Name});
+				}
+			;
+
+			CStr FirstOwner = co_await fGetOwner("First");
+			CStr SecondOwner = co_await fGetOwner("Second");
+			DMibExpect(FirstOwner, !=, "0:0");
+			DMibExpect(SecondOwner, !=, "0:0");
+			DMibExpect(FirstOwner, !=, SecondOwner);
+
+			co_await fDocker({"exec", Containers, "touch", "/opt/Malterlib/Data/App/First/OwnedByRoot"});
+			CStr FirstUser = co_await fDocker({"exec", Containers, "stat", "-c", "%U", "/opt/Malterlib/Data/App/First"});
+
+			for (auto pName : {"First", "Second"})
+				co_await Interface.f_CallActor(&CAppManagerInterface::f_Stop)(pName).f_Timeout(g_Timeout, "Timed out stopping application");
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStop)("DockerEnv").f_Timeout(g_Timeout, "Timed out stopping environment");
+
+			co_await fDocker({"rm", "--force", Containers});
+
+			// Pretend that an earlier start was interrupted after it had given a temporary owner to one of the files
+			{
+				CStr FirstUserID = FirstOwner.f_Left(FirstOwner.f_FindChar(':'));
+				CStr Change
+					= "{{\"Change\": {{\"HasTemporaryIDs\": false, \"Groups\": [], \"Users\": [{{\"Name\": \"{}\", \"Old\": {}, \"Temporary\": 60200, \"New\": {}}]},"_f
+					<< FirstUser
+					<< FirstUserID
+					<< FirstUserID
+				;
+				co_await fDocker
+					(
+						{
+							"run"
+							, "--rm"
+							, "--volume"
+							, "{}:/Data"_f << (AppManagerInfo.m_RootDirectory / ".Environment/DockerEnv/Data/Root")
+							, "ubuntu:24.04"
+							, "sh"
+							, "-c"
+							, "chown 60200 /Data/App/First/Sleep.sh && sed -i \"1s/.*/$1/\" /Data/ApplicationAccounts.json"
+							, "sh"
+							, Change
+						}
+					)
+				;
+			}
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStart)("DockerEnv").f_Timeout(300.0, "Timed out starting docker environment again");
+			Containers = co_await fGetContainers();
+			DMibAssert(Containers, !=, "");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Start)("Second").f_Timeout(g_Timeout, "Timed out starting application");
+			DMibExpect(co_await fGetOwner("Second"), ==, FirstOwner);
+			DMibExpect(co_await fGetOwner("First"), ==, SecondOwner);
+			DMibExpect(co_await fGetOwner("First/Sleep.sh"), ==, SecondOwner);
+			DMibExpect(co_await fGetOwner("First/OwnedByRoot"), ==, "0:0");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Start)("First").f_Timeout(g_Timeout, "Timed out starting application");
+			CStr RootFileOwner = co_await fGetOwner("First/OwnedByRoot");
+			DMibExpect(RootFileOwner, ==, "0:0");
+
+			for (auto pName : {"First", "Second"})
+			{
+				co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)
+					(pName, CAppManagerInterface::CApplicationRemove{.m_bDeleteApplicationData = true})
+					.f_Timeout(g_Timeout, "Timed out removing application")
+				;
+			}
+		}
+
+		{
+			DMibTestPath("Container Of Someone Else");
+
+			CStr Name = co_await fDocker({"container", "inspect", "--format", "{{.Name}}", Containers});
+			DMibAssertTrue(Name.f_StartsWith("/") && Name.f_Find("DockerEnv") >= 0);
+			CStr ForeignName = Name.f_Extract(1).f_Replace("DockerEnv", "ForeignEnv");
+
+			// Remove only what an interrupted run of this test left
+			CStr Label = "malterlib.test.foreign={}"_f << ForeignName;
+			for (auto &Container : (co_await fDocker({"ps", "--all", "--quiet", "--filter", "label={}"_f << Label})).f_SplitLine())
+			{
+				if (!Container.f_IsEmpty())
+					co_await fDocker({"rm", "--force", Container});
+			}
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+			Settings.m_ContainerImage = CStr("ubuntu:24.04");
+			Settings.m_AgentApplication = CStr("Agent");
+			Settings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("ForeignEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			// The environment has had a container of its own, so its removal looks for one
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStart)("ForeignEnv").f_Timeout(300.0, "Timed out starting docker environment");
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStop)("ForeignEnv").f_Timeout(g_Timeout, "Timed out stopping environment");
+			co_await fDocker({"rm", "--force", ForeignName});
+			CStr ForeignContainer = co_await fDocker({"create", "--name", ForeignName, "--label", Label, "ubuntu:24.04", "true"});
+
+			auto StartResult = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStart)("ForeignEnv").f_Timeout(300.0, "Timed out starting docker environment").f_Wrap();
+			DMibAssertFalse(StartResult);
+			DMibExpectTrue(StartResult.f_GetExceptionStr().f_Find("was not created by this AppManager") >= 0);
+			DMibExpect(co_await fDocker({"container", "inspect", "--format", "{{.Id}}", ForeignName}), ==, ForeignContainer);
+
+			// The container of someone else doesn't keep the environment from being removed
+			co_await AppManagerTestHelper.f_LaunchTool
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--environment-remove", "--name", "ForeignEnv", "--delete-application-data"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing environment")
+			;
+			CStr KeptContainer = co_await fDocker({"container", "inspect", "--format", "{{.Id}}", ForeignName});
+			DMibExpect(KeptContainer, ==, ForeignContainer);
+			co_await fDocker({"rm", "--force", ForeignContainer});
+		}
+
+		{
+			DMibTestPath("Image Not Available");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+			Settings.m_ContainerImage = CStr("localhost:1/missing:none");
+			Settings.m_AgentApplication = CStr("Agent");
+			Settings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("MissingImageEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			auto StartResult = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStart)
+				("MissingImageEnv")
+				.f_Timeout(300.0, "Timed out starting docker environment")
+				.f_Wrap()
+			;
+			DMibAssertFalse(StartResult);
+			DMibExpectTrue(StartResult.f_GetExceptionStr().f_Find("localhost:1/missing") >= 0)(StartResult.f_GetExceptionStr());
+
+			co_await AppManagerTestHelper.f_LaunchTool
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--environment-remove", "--name", "MissingImageEnv", "--delete-application-data"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing environment")
+			;
+
+			DMibExpectFalse(CFile::fs_FileExists(AppManagerInfo.m_RootDirectory / ".Environment/MissingImageEnv"));
+		}
+
+		{
+			DMibTestPath("Stop Cancels Image Pull");
+
+			// Hold the registry connection without replying to simulate a stalled image pull.
+			NNetwork::CNetAddress RegistryAddress = NNetwork::CSocket::fs_ResolveAddress("127.0.0.1");
+			RegistryAddress.f_SetPort(0);
+			NNetwork::CSocket Registry;
+			Registry.f_Listen(RegistryAddress, nullptr, NNetwork::ENetFlag_None);
+			CStr RegistryName = "127.0.0.1:{}"_f << Registry.f_GetListenPort();
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+			Settings.m_ContainerImage = RegistryName + "/stalled:none";
+			Settings.m_AgentApplication = CStr("Agent");
+			Settings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("StalledPullEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			// Keep the install waiting on startup while observing how stop cancels the pull.
+			auto Install = AppManagerTestHelper.f_LaunchTool
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					,
+					{
+						"--application-add"
+						, "--from-file"
+						, AppManagerTestHelper.f_RootDirectory() / "AgentSource"
+						, "--name"
+						, "StalledApplication"
+						, "--settings-from-version-info=false"
+						, "--launch-environment"
+						, "StalledPullEnv"
+					}
+					, AppManagerInfo.m_RootDirectory
+				)
+			;
+
+			NNetwork::CSocket Pull;
+			NTime::CStopwatch WaitTime(true);
+			while (!Pull.f_IsValid() && WaitTime.f_GetTime() < g_Timeout)
+			{
+				Pull.f_Accept(&Registry, nullptr);
+				if (!Pull.f_IsValid())
+					co_await fg_Timeout(0.01);
+			}
+			DMibAssertTrue(Pull.f_IsValid());
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStop)("StalledPullEnv").f_Timeout(g_Timeout, "Timed out stopping environment");
+
+			// A pull that fails independently would report the registry. Check that the stop ended the start instead.
+			auto InstallResult = co_await fg_Move(Install).f_Timeout(g_Timeout, "Timed out waiting for the install").f_Wrap();
+			DMibAssertFalse(InstallResult);
+			DMibExpectTrue(InstallResult.f_GetExceptionStr().f_Find("aborted") >= 0)(InstallResult.f_GetExceptionStr());
+			DMibExpectTrue(InstallResult.f_GetExceptionStr().f_Find(RegistryName) < 0)(InstallResult.f_GetExceptionStr());
+
+			co_await AppManagerTestHelper.f_LaunchTool
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--environment-remove", "--name", "StalledPullEnv", "--delete-application-data"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing environment")
+			;
+		}
+
+		{
+			DMibTestPath("Remove Deleting Environment Data");
+
+			CStr StorageDirectory = AppManagerInfo.m_RootDirectory / ".Environment/DockerEnv";
+			DMibExpectTrue(CFile::fs_FileExists(StorageDirectory / "Data/Root/Agent", EFileAttrib_Directory));
+
+			co_await AppManagerTestHelper.f_LaunchTool
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--environment-remove", "--name", "DockerEnv", "--delete-application-data"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing environment")
+			;
+
+			DMibExpectFalse(CFile::fs_FileExists(StorageDirectory));
+
+			auto Environments = co_await fGetEnvironments();
+			DMibExpectTrue(Environments.f_FindEqual("DockerEnv") == nullptr);
+
+			DMibExpect(co_await fGetContainers(), ==, "");
+		}
+
+		co_return {};
+	};
 
 	DMibTestSuite("VM Launch") -> TCFuture<void>
 	{
@@ -3311,6 +4090,233 @@ void CAppManager_Environment_Tests::f_DoTests()
 		DMibExpect(fg_AppManager_SanitizeGuestError("abcdef\xC3\xA5" "12345", 8), ==, "ab\n...\n12345");
 	};
 
+#ifndef DPlatformFamily_Windows
+	DMibTestSuite("Container Pull Cancel") -> TCFuture<void>
+	{
+		CStr RootDirectory = CFile::fs_GetProgramDirectory() / "AppManagerContainerPull";
+		CStr RuntimePath = RootDirectory / "docker";
+		CStr StartedPath = RootDirectory / "Started";
+
+		fg_TestAddCleanupPath(RootDirectory);
+
+		co_await
+			(
+				g_Dispatch / [=]() -> TCFuture<void>
+				{
+					co_await ECoroutineFlag_CaptureExceptions;
+
+					// Remove the start marker before running the fixture because a previous run can leave it behind.
+					if (CFile::fs_FileExists(RootDirectory))
+						CFile::fs_DeleteDirectoryRecursive(RootDirectory);
+
+					CFile::fs_CreateDirectory(RootDirectory);
+					CFile::fs_WriteStringToFile(RuntimePath, "#!/bin/bash\ntouch '{}'\nsleep 600\n"_f << StartedPath, false);
+					CFile::fs_SetAttributes(RuntimePath, EFileAttrib_UnixAttributesValid | EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute);
+
+					co_return {};
+				}
+			)
+			.f_Timeout(g_Timeout, "Timed out creating the container runtime")
+		;
+
+		TCActor<NAppManager::CProcessLauncherActor> Launcher = fg_Construct();
+		auto DestroyLauncher = co_await fg_AsyncDestroy(Launcher);
+
+		NAppManager::CContainerOptions Options;
+		Options.m_Runtime.m_Executable = RuntimePath;
+		Options.m_Runtime.m_RootDirectory = RootDirectory;
+		Options.m_EnvironmentName = "PullEnv";
+		Options.m_Image = "ubuntu:24.04";
+		Options.m_Launcher = Launcher;
+
+		TCActor<NAppManager::CContainerActor> Container = fg_ConstructActor<NAppManager::CContainerActor>(fg_Move(Options));
+
+		auto Pull = Container(&NAppManager::CContainerActor::f_PullImage).f_Call();
+
+		NTime::CStopwatch WaitTime(true);
+		while (!CFile::fs_FileExists(StartedPath) && WaitTime.f_GetTime() < g_Timeout)
+			co_await fg_Timeout(0.01);
+
+		DMibExpectTrue(CFile::fs_FileExists(StartedPath));
+
+		co_await Container(&NAppManager::CContainerActor::f_CancelPull).f_Timeout(g_Timeout, "Timed out canceling the pull");
+
+		auto PullResult = co_await fg_Move(Pull).f_Timeout(g_Timeout, "Timed out waiting for the canceled pull").f_Wrap();
+		DMibAssertFalse(PullResult);
+		DMibExpect(PullResult.f_GetExceptionStr(), ==, "The pull of image 'ubuntu:24.04' was canceled");
+
+		co_return {};
+	};
+#endif
+
+	DMibTestSuite("Container Arguments") -> TCFuture<void>
+	{
+		{
+			DMibTestPath("Minimal");
+
+			CAppManagerContainerLaunch Launch;
+			Launch.m_ContainerName = "mib-env-TestEnv";
+			Launch.m_Image = "ubuntu:24.04";
+			Launch.m_Executable = "/opt/M/App/Agent/AppManager";
+			Launch.m_Parameters = {"--daemon-run-standalone"};
+
+			auto Arguments = fg_AppManager_BuildContainerRunArguments(Launch);
+			TCVector<CStr> Expected =
+				{
+					"run"
+					, "--name"
+					, "mib-env-TestEnv"
+					, "--interactive"
+					, "--init"
+					, "--user"
+					, "0:0"
+					, "--stop-timeout"
+					, "80"
+					, "--stop-signal"
+					, "SIGTERM"
+					, "--log-driver"
+					, "local"
+					, "--entrypoint"
+					, "/opt/M/App/Agent/AppManager"
+					, "ubuntu:24.04"
+					, "--daemon-run-standalone"
+				}
+			;
+			DMibExpect(Arguments, ==, Expected);
+		}
+
+		{
+			DMibTestPath("Full");
+
+			CAppManagerContainerLaunch Launch;
+			Launch.m_ContainerName = "mib-env-TestEnv";
+			Launch.m_Image = "ubuntu:24.04";
+			Launch.m_bReadOnly = true;
+			Launch.m_Network = "bridge";
+			Launch.m_MemoryLimitMB = 512;
+			Launch.m_CPULimit = 2.0;
+			Launch.m_Mounts["/opt/M"] = "/opt/M";
+			Launch.m_AddHosts["myhost"] = "host-gateway";
+			Launch.m_PassEnvironment = {"MalterlibTestPassVariable"};
+			Launch.m_WorkingDirectory = "/opt/M/Environment/TestEnv";
+			Launch.m_ExtraArguments = {"--pull", "never"};
+			Launch.m_Executable = "/opt/M/App/Agent/AppManager";
+			Launch.m_Parameters = {"--daemon-run-standalone"};
+
+			auto Arguments = fg_AppManager_BuildContainerRunArguments(Launch);
+			TCVector<CStr> Expected =
+				{
+					"run"
+					, "--name"
+					, "mib-env-TestEnv"
+					, "--interactive"
+					, "--init"
+					, "--user"
+					, "0:0"
+					, "--read-only"
+					, "--tmpfs"
+					, "/tmp"
+					, "--network"
+					, "bridge"
+					, "--memory"
+					, "512m"
+					, "--cpus"
+					, "2"
+					, "--volume"
+					, "/opt/M:/opt/M"
+					, "--add-host"
+					, "myhost:host-gateway"
+					, "--env"
+					, "MalterlibTestPassVariable"
+					, "--workdir"
+					, "/opt/M/Environment/TestEnv"
+					, "--stop-timeout"
+					, "80"
+					, "--stop-signal"
+					, "SIGTERM"
+					, "--log-driver"
+					, "local"
+					, "--pull"
+					, "never"
+					, "--entrypoint"
+					, "/opt/M/App/Agent/AppManager"
+					, "ubuntu:24.04"
+					, "--daemon-run-standalone"
+				}
+			;
+			DMibExpect(Arguments, ==, Expected);
+		}
+
+		{
+			DMibTestPath("Read-Only Mounts");
+
+			CAppManagerContainerLaunch Launch;
+			Launch.m_ContainerName = "mib-env-TestEnv";
+			Launch.m_Image = "ubuntu:24.04";
+			Launch.m_Mounts["/opt/M/Environment/TestEnv/Data/Root"] = "/opt/Malterlib/Data";
+			Launch.m_ReadOnlyMounts["/opt/M/Environment/TestEnv/Agent"] = "/opt/Malterlib/Agent";
+			Launch.m_Executable = "/opt/Malterlib/Agent/Current/AppManager";
+
+			TCVector<CStr> ExpectedPrefix =
+				{
+					"run"
+					, "--name"
+					, "mib-env-TestEnv"
+					, "--interactive"
+					, "--init"
+					, "--user"
+					, "0:0"
+					, "--volume"
+					, "/opt/M/Environment/TestEnv/Data/Root:/opt/Malterlib/Data"
+				}
+			;
+
+			TCVector<CStr> ExpectedSuffix =
+				{
+					"--entrypoint"
+					, "/opt/Malterlib/Agent/Current/AppManager"
+					, "ubuntu:24.04"
+				}
+			;
+
+			TCVector<CStr> Expected = ExpectedPrefix;
+			Expected.f_Insert("--volume");
+			Expected.f_Insert("/opt/M/Environment/TestEnv/Agent:/opt/Malterlib/Agent:ro");
+			Expected.f_Insert("--stop-timeout");
+			Expected.f_Insert("80");
+			Expected.f_Insert("--stop-signal");
+			Expected.f_Insert("SIGTERM");
+			Expected.f_Insert("--log-driver");
+			Expected.f_Insert("local");
+			Expected.f_Insert(ExpectedSuffix);
+
+			DMibExpect(fg_AppManager_BuildContainerRunArguments(Launch), ==, Expected);
+		}
+
+		{
+			DMibTestPath("Missing Container Errors");
+
+			DMibExpectTrue(fg_AppManager_ContainerErrorReportsMissing("Error response from daemon: No such container: mib-env-TestEnv"));
+			DMibExpectFalse
+				(
+					fg_AppManager_ContainerErrorReportsMissing
+					(
+						"Failed to initialize: unable to resolve docker endpoint: context \"missing\": context not found: open meta.json: no such file or directory"
+					)
+				)
+			;
+		}
+
+		{
+			DMibTestPath("Data Delete Container Names");
+
+			DMibExpect(fg_AppManager_DataDeleteContainerName("analytics"), !=, fg_AppManager_EnvironmentContainerName("analytics-data-delete"));
+			DMibExpectFalse(fg_AppManager_DataDeleteContainerName("analytics").f_StartsWith(fg_AppManager_EnvironmentContainerName("")));
+		}
+
+		co_return {};
+	};
+
 	DMibTestSuite("Guest Deferral")
 	{
 		// Use whole seconds to keep the deadline arithmetic exact in the fixture.
@@ -3490,6 +4496,38 @@ void CAppManager_Environment_Tests::f_DoTests()
 			CStr Undotted = fg_AppManager_EnvironmentHostName("Host", Start);
 			DMibExpect(Undotted.f_GetLen(), <=, 63u);
 			DMibExpectTrue(Undotted.f_StartsWith("Host-"));
+		}
+
+		{
+			DMibTestPath("Shared Host Name");
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--uts=host"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--uts", "host"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({}, "container:Other"));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=container:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network", "container:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--net=container:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=name=container:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({}, "name=container:Other"));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=NAME=container:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=alias=a, name = container:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=\"name=container:Other\""}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=name=CONTAINER:Other"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({}, "Name=Container:Other"));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({}, "CONTAINER:Other"));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({"--network=name=bridge,alias=container:Other"}, ""));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({"--network=bridge"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({}, "host"));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=host"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--net", "host"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=name=Host"}, ""));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({}, "hostnet"));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({"--uts", "private"}, "bridge"));
+
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({"--uts=host", "--uts="}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--uts=private", "--uts", "host"}, ""));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({"--network=name=container:Other,name=bridge"}, ""));
+			DMibExpectTrue(fg_AppManager_ContainerSharesHostName({"--network=name=bridge,name=container:Other"}, ""));
+			DMibExpectFalse(fg_AppManager_ContainerSharesHostName({}, "name=container:Other,name=bridge"));
 		}
 	};
 }

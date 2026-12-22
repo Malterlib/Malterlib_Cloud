@@ -131,12 +131,11 @@ namespace NMib::NCloud::NAppManager
 			CStr StorageError;
 			CAppManagerInterface::EStatusSeverity StorageSeverity;
 
-			// The launch of a root application opens its encryption before it starts the environment, and nothing else opens it after a restart,
-			// so the launch must not wait for storage under that encryption. A closing encryption must finish closing first. Storage
-			// under the encryption of another root application waits for that application's launch, so two root applications that each launch
-			// in an environment stored under the other's encryption never launch; administrators don't configure such a cycle.
+			// A root application can open the same encrypted storage its environment needs. Let the launch open that storage before waiting
+			// for the environment.
+			bool bLaunchOpensEncryption = f_LaunchOpensEncryption();
 			bool bLaunchOpensStorage = false;
-			if (pEnvironment && f_LaunchOpensEncryption())
+			if (pEnvironment && bLaunchOpensEncryption)
 			{
 				auto pEnvironmentParent = m_pThis->mp_pEnvironmentManager->f_GetEnvironmentParentApplication(**pEnvironment);
 				CApplication const *pStorageApplication = pEnvironmentParent.f_Get();
@@ -148,7 +147,17 @@ namespace NMib::NCloud::NAppManager
 
 			if
 			(
-				bLaunchStartsEnvironment && pEnvironment && !bLaunchOpensStorage && !m_pThis->mp_pEnvironmentManager->f_EnvironmentStorageReady(**pEnvironment, StorageError, StorageSeverity)
+				bLaunchStartsEnvironment
+				&& pEnvironment
+				&&
+				(
+					(!bLaunchOpensStorage && !m_pThis->mp_pEnvironmentManager->f_EnvironmentStorageReady(**pEnvironment, StorageError, StorageSeverity))
+					||
+					(
+						!(*pEnvironment)->f_IsStarted()
+						&& !m_pThis->mp_pEnvironmentManager->f_EnvironmentMountsReady(**pEnvironment, StorageError, StorageSeverity, bLaunchOpensEncryption ? this : nullptr)
+					)
+				)
 			)
 			{
 				o_State = fg_Format("Waiting for the storage of environment '{}': {}", m_Settings.m_LaunchEnvironment, StorageError);
@@ -156,9 +165,18 @@ namespace NMib::NCloud::NAppManager
 				return false;
 			}
 
-			if (pEnvironment && ((*pEnvironment)->m_bStopping || (*pEnvironment)->m_bRemoving))
+			// A restart stops what starts before its own stop
+			bool bRestarts = pEnvironment && (*pEnvironment)->m_nRestartsPending && !(*pEnvironment)->f_IsStarted();
+			if (pEnvironment && ((*pEnvironment)->m_bStopping || (*pEnvironment)->m_bRemoving || bRestarts))
 			{
 				o_State = fg_Format("Waiting for an operation on environment '{}'", m_Settings.m_LaunchEnvironment);
+				o_Severity = CAppManagerInterface::EStatusSeverity_Warning;
+				return false;
+			}
+
+			if (pEnvironment && (*pEnvironment)->m_bReplacingContainerAfterPull)
+			{
+				o_State = fg_Format("Waiting for the pull of environment '{}'", m_Settings.m_LaunchEnvironment);
 				o_Severity = CAppManagerInterface::EStatusSeverity_Warning;
 				return false;
 			}

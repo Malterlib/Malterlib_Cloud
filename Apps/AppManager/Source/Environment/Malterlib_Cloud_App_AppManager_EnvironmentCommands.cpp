@@ -111,8 +111,69 @@ namespace NMib::NCloud::NAppManager
 		co_return _pCommandLine->f_AddAsyncResult(Result);
 	}
 
+	TCFuture<uint32> CAppManagerActor::fp_CommandLine_PullEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
+	{
+		auto Result = co_await mp_pEnvironmentManager->f_PullEnvironment(_Params["Name"].f_String(), fg_GetCallingHostInfo()).f_Wrap();
+
+		co_return _pCommandLine->f_AddAsyncResult(Result);
+	}
+
+	TCFuture<uint32> CAppManagerActor::fp_CommandLine_EnvironmentBash(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
+	{
+		CStr Name = _Params["Name"].f_String();
+		CStr Shell = _Params["Shell"].f_String();
+
+		co_await mp_pEnvironmentManager->f_CheckEnvironmentAccess(Name, fg_GetCallingHostInfo());
+
+		auto *pFindEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(Name);
+		if (!pFindEnvironment)
+		{
+			co_await _pCommandLine->f_StdErr("No such environment '{}'\n"_f << Name);
+			co_return 1;
+		}
+
+		auto pEnvironment = *pFindEnvironment;
+
+		if (!pEnvironment->m_Settings.f_Traits().m_bHasShell)
+		{
+			co_await _pCommandLine->f_StdErr("Environment '{}' is not a container environment\n"_f << Name);
+			co_return 1;
+		}
+
+		// Name the container by its ID, since another one can take its name
+		auto Container = co_await mp_pEnvironmentManager->f_GetContainerID(pEnvironment).f_Wrap();
+		if (!Container)
+		{
+			co_await _pCommandLine->f_StdErr("{}\n"_f << Container.f_GetExceptionStr());
+			co_return 1;
+		}
+
+		TCVector<CStr> Parts;
+		Parts.f_Insert(mp_pEnvironmentManager->f_GetContainerRuntime().m_Executable);
+		Parts.f_Insert("exec");
+		Parts.f_Insert("--interactive");
+		Parts.f_Insert("--tty");
+		Parts.f_Insert(fg_Move(*Container));
+		Parts.f_Insert(fg_Move(Shell));
+
+		// The output joins arguments with spaces. The caller must quote any argument that needs shell quoting.
+		CStr Command;
+		for (auto &Part : Parts)
+		{
+			if (!Command.f_IsEmpty())
+				Command += " ";
+
+			Command += Part;
+		}
+
+		co_await _pCommandLine->f_StdOut("{}\n"_f << Command);
+
+		co_return 0;
+	}
+
 	TCFuture<uint32> CAppManagerActor::fp_CommandLine_EnumEnvironments(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
 	{
+		bool bVerbose = _Params["Verbose"].f_Boolean();
 		CStr Name = _Params["Name"].f_String();
 
 		auto AnsiEncoding = _pCommandLine->f_AnsiEncoding();
@@ -140,7 +201,19 @@ namespace NMib::NCloud::NAppManager
 				fAddProperty(Settings, "Parent application", Environment.m_ParentApplication);
 			fAddProperty(Settings, "Auto start", Environment.m_bAutoStart);
 
-			if (Environment.m_Type == CAppManagerInterface::EEnvironmentType_VM)
+			if (Environment.m_Type == CAppManagerInterface::EEnvironmentType_Container)
+			{
+				fAddProperty(Settings, "Image", Environment.m_ContainerImage);
+				fAddProperty(Settings, "Network", Environment.m_ContainerNetwork);
+				if (Environment.m_bContainerReadOnly)
+					fAddProperty(Settings, "Read only", Environment.m_bContainerReadOnly);
+				if (bVerbose)
+				{
+					fAddProperty(Settings, "Extra mounts", "{}"_f << Environment.m_ContainerExtraMounts);
+					fAddProperty(Settings, "Extra arguments", "{vs}"_f << Environment.m_ContainerExtraArguments);
+				}
+			}
+			else if (Environment.m_Type == CAppManagerInterface::EEnvironmentType_VM)
 			{
 				fAddProperty(Settings, "Image", Environment.m_VMImage);
 				fAddProperty(Settings, "Backend", Environment.m_VMBackend);
@@ -148,6 +221,11 @@ namespace NMib::NCloud::NAppManager
 				fAddProperty(Settings, "Memory MiB", Environment.m_VMMemoryMB);
 				fAddProperty(Settings, "Initial data disk GiB", Environment.m_VMDataDiskGB);
 			}
+
+			if (Environment.m_MemoryLimitMB != 0)
+				fAddProperty(Settings, "Memory limit MiB", Environment.m_MemoryLimitMB);
+			if (Environment.m_CPULimit != 0.0)
+				fAddProperty(Settings, "CPU limit", Environment.m_CPULimit);
 
 			if (!Environment.m_OSDependencies.f_IsEmpty())
 				fAddProperty(Settings, "OS dependencies", "{vs}"_f << Environment.m_OSDependencies);

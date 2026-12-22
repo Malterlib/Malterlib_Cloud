@@ -71,7 +71,7 @@ namespace NMib::NCloud::NAppManager
 					continue;
 				}
 
-				// Recheck removal before stopping a saved entry because a new environment can reuse the same name.
+				// Recheck removal before stopping a saved entry because a new environment can reuse the same runtime name.
 				if (StopResult && pEnvironment->m_bDeleted)
 				{
 					pEnvironment->m_bSettingsRestartPending = false;

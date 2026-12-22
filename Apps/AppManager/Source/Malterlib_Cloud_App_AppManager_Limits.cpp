@@ -73,7 +73,13 @@ namespace NMib::NCloud::NAppManager
 	{
 		if (auto *pEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(_Application.m_Settings.m_LaunchEnvironment))
 		{
-			if ((*pEnvironment)->m_Settings.f_Traits().m_bRunsInGuest)
+			auto Traits = (*pEnvironment)->m_Settings.f_Traits();
+#ifdef DPlatformFamily_Linux
+			bool bSharesKernel = Traits.m_bHasContainer;
+#else
+			bool bSharesKernel = false;
+#endif
+			if (Traits.m_bRunsInGuest && !bSharesKernel)
 				return false;
 		}
 

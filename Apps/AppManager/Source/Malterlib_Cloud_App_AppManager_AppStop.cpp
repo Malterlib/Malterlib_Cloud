@@ -264,6 +264,7 @@ namespace NMib::NCloud::NAppManager
 		co_await fg_Move(OtherApplicationStops).f_Wrap() > LogError.f_Warning("Failed to stop applications at shutdown");
 
 		co_await fg_Move(EnvironmentStops).f_Wrap() > LogError.f_Warning("Failed to stop environments");
+		mp_Shutdown.f_EndShortCommands();
 
 		// An earlier stop can still hold the launcher. Destroy it explicitly using the deadline already set for in-process applications.
 		TCFutureVector<void> InProcessDestroys;
@@ -380,6 +381,8 @@ namespace NMib::NCloud::NAppManager
 		co_await fg_AllDone(ForceStops).f_Timeout(mp_Shutdown.f_ForceStopTimeLeft(), "Timed out force-stopping environments").f_Wrap()
 			> LogError.f_Warning("Failed to force-stop environments")
 		;
+
+		mp_Shutdown.f_EndShortCommands();
 
 		co_await fg_AllDone(HostLaunchDestroys).f_Timeout(mp_Shutdown.f_ForceStopTimeLeft(), "Timed out destroying the launches of host applications").f_Wrap()
 			> LogError.f_Warning("Failed to destroy the launches of host applications")

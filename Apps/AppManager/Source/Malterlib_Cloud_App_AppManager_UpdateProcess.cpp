@@ -535,6 +535,12 @@ namespace NMib::NCloud::NAppManager
 			Apply.m_RunAsGroup = Settings.m_RunAsGroup;
 			Apply.m_bRunAsUserHasShell = Settings.m_bRunAsUserHasShell;
 
+			if (State.m_pVersionInfo && State.m_pVersionInfo->m_ExtraInfo.f_IsValid())
+			{
+				auto CaptureScope = co_await (g_CaptureExceptions % "Failed to encode the extra info of the version");
+				Apply.m_VersionExtraInfo = State.m_pVersionInfo->m_ExtraInfo.f_ToString(nullptr);
+			}
+
 			// Check the distributed app's stopping flag because shutdown marks running updates cancelled later.
 			if (mp_State.m_bStoppingApp)
 				co_return DMibErrorInstance("AppManager stopped");

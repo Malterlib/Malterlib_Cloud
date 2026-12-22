@@ -75,6 +75,9 @@ namespace NMib::NCloud::NAppManager
 				Environment.f_IsStarted()
 				|| Environment.m_bStarting
 				|| Environment.m_bStopping
+				|| Environment.m_bRemoving
+				|| Environment.m_bDataRemovalStarted
+				|| Environment.m_nRestartsPending
 				|| Environment.m_bWindowOpen
 				|| Environment.m_nAutoStartDelays
 				|| f_EnvironmentWaitsForSettingsRestart(pEnvironment)
@@ -85,7 +88,7 @@ namespace NMib::NCloud::NAppManager
 
 			CStr Error;
 			CAppManagerInterface::EStatusSeverity Severity;
-			if (!f_EnvironmentStorageReady(Environment, Error, Severity))
+			if (!f_EnvironmentStorageReady(Environment, Error, Severity) || !f_EnvironmentMountsReady(Environment, Error, Severity))
 			{
 				if (Environment.m_Status != Error)
 					Environment.f_SetStatus(Error, Severity);
@@ -131,6 +134,9 @@ namespace NMib::NCloud::NAppManager
 			if (_pEnvironment->m_bDataRemovalStarted)
 				co_return DMibErrorInstance("A removal of the environment deleted part of its data. Remove it again with --delete-application-data.");
 
+			if (_pEnvironment->m_bReplacingContainerAfterPull)
+				co_return DMibErrorInstance("Environment is being pulled");
+
 			if (mp_pThis->mp_State.m_bStoppingApp)
 				co_return DMibErrorInstance("The AppManager is stopping");
 
@@ -170,7 +176,7 @@ namespace NMib::NCloud::NAppManager
 		{
 			CStr Error;
 			CAppManagerInterface::EStatusSeverity Severity;
-			if (!f_EnvironmentStorageReady(*_pEnvironment, Error, Severity))
+			if (!f_EnvironmentStorageReady(*_pEnvironment, Error, Severity) || !f_EnvironmentMountsReady(*_pEnvironment, Error, Severity))
 			{
 				_pEnvironment->f_SetStatus(Error, Severity);
 				co_return DMibErrorInstance("Cannot start environment '{}': {}"_f << _pEnvironment->m_Name << Error);

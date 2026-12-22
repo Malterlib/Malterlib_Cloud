@@ -364,4 +364,61 @@ namespace NMib::NCloud::NAppManager
 
 		return {};
 	}
+
+	bool fg_AppManager_PathsOverlap(CStr const &_Left, CStr const &_Right)
+	{
+		// Compare path strings after trimming trailing slashes, without resolving filesystem aliases.
+		CStr Left = _Left.f_TrimRight("/");
+		CStr Right = _Right.f_TrimRight("/");
+
+		return Left == Right || Left.f_StartsWith(Right + "/") || Right.f_StartsWith(Left + "/");
+	}
+
+	// Check configured extra mount sources for closed encryption. A bind mount taken before encryption opens would refer to the unencrypted mount point.
+	auto CAppManagerActor::CEnvironmentManager::f_EnvironmentMountsReady
+		(
+			CEnvironment const &_Environment
+			, CStr &o_Error
+			, CAppManagerInterface::EStatusSeverity &o_Severity
+			, CApplication const *_pOpeningEncryption
+		)
+		-> bool
+	{
+		if (!_Environment.m_Settings.f_Traits().m_bReportsMounts)
+			return true;
+
+		for (auto *pApplications : {&mp_pThis->mp_Applications, &mp_pThis->mp_AddingApplications})
+		{
+			for (auto &pApplication : *pApplications)
+			{
+				auto &Application = *pApplication;
+				if (!Application.f_NeedsEncryption() || (Application.f_EncryptionOpened() && !Application.f_EncryptionClosing()))
+					continue;
+
+				CApplication const *pRootApplication = Application.f_IsChildApp() ? Application.m_pParentApplication : &Application;
+				if (_pOpeningEncryption && pRootApplication == _pOpeningEncryption)
+					continue;
+
+				CStr Directory = Application.f_GetDirectory();
+				CStr const *pMount = nullptr;
+
+				for (auto &Mount : _Environment.m_Settings.m_ContainerExtraMounts)
+				{
+					auto &HostPath = _Environment.m_Settings.m_ContainerExtraMounts.fs_GetKey(Mount);
+					if (fg_AppManager_PathsOverlap(HostPath, Directory))
+						pMount = &HostPath;
+				}
+
+				if (pMount)
+				{
+					CStr const &EncryptedApplication = pRootApplication ? pRootApplication->m_Name : Application.m_Name;
+					o_Error = "Mount '{}' overlaps the storage of application '{}', whose encryption is not open"_f << *pMount << EncryptedApplication;
+					o_Severity = CAppManagerInterface::EStatusSeverity_Warning;
+					return false;
+				}
+			}
+		}
+
+		return true;
+	}
 }

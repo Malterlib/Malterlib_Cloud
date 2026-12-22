@@ -43,11 +43,27 @@ namespace NMib::NCloud::NAppManager
 	}
 
 #ifdef DPlatformFamily_Linux
+	bool CAppManagerActor::fsp_EnvironmentMountsDirectory(CEnvironment const &_Environment, CStr const &_Directory)
+	{
+		if (!_Environment.m_Settings.f_Traits().m_bReportsMounts)
+			return false;
+
+		for (auto &Mount : _Environment.m_InstanceState.m_ContainerMounts)
+		{
+			if (fg_AppManager_PathsOverlap(Mount, _Directory))
+				return true;
+		}
+
+		return false;
+	}
+
 	TCFuture<void> CAppManagerActor::fp_CloseEncryption_ReleaseStorage(TCSharedPointer<CApplication> _pApplication)
 	{
 		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
 		TCSharedPointer<CFileApplyClosure> pFileApplyClosure = fg_Construct();
 		pFileApplyClosure->m_Deadline = GuestDeferralsEnd;
+
+		CStr Directory = _pApplication->f_GetDirectory();
 
 		auto fUsesStorage = [&](CEnvironment const &_Environment)
 			{
@@ -64,7 +80,7 @@ namespace NMib::NCloud::NAppManager
 			TCVector<TCSharedPointer<CEnvironment>> ForceStoppingEnvironments;
 			for (auto &pEnvironment : mp_pEnvironmentManager->m_Environments)
 			{
-				if (pEnvironment->m_bForceStopping && fUsesStorage(*pEnvironment))
+				if (pEnvironment->m_bForceStopping && (fUsesStorage(*pEnvironment) || fsp_EnvironmentMountsDirectory(*pEnvironment, Directory)))
 					ForceStoppingEnvironments.f_Insert(fg_TempCopy(pEnvironment));
 			}
 
@@ -81,6 +97,9 @@ namespace NMib::NCloud::NAppManager
 			{
 				if (fUsesStorage(*pEnvironment))
 					ConfinedEnvironments.f_Insert(fg_TempCopy(pEnvironment));
+
+				if (fsp_EnvironmentMountsDirectory(*pEnvironment, Directory))
+					pFileApplyClosure->f_AddEnvironment(pEnvironment);
 			}
 
 			for (auto &pEnvironment : ConfinedEnvironments)
@@ -112,6 +131,26 @@ namespace NMib::NCloud::NAppManager
 						co_await fg_Move(StagingsEnded);
 				}
 			}
+		}
+
+		// Stop containers using encrypted bind mounts before unmounting their storage. An active mount in a surviving container can keep
+		// the device busy.
+		{
+			TCVector<TCSharedPointer<CEnvironment>> MountingEnvironments;
+			for (auto &pEnvironment : mp_pEnvironmentManager->m_Environments)
+			{
+				if (!pEnvironment->f_IsStarted() && !pEnvironment->m_bStarting && !pEnvironment->m_bStopping)
+					continue;
+
+				if (fsp_EnvironmentMountsDirectory(*pEnvironment, Directory))
+				{
+					pFileApplyClosure->f_AddEnvironment(pEnvironment);
+					MountingEnvironments.f_Insert(fg_TempCopy(pEnvironment));
+				}
+			}
+
+			for (auto &pEnvironment : MountingEnvironments)
+				co_await (mp_pEnvironmentManager->f_StopEnvironmentAfterAgentUpdates(pEnvironment, GuestDeferralsEnd) % "Failed to stop environment before closing encryption");
 		}
 
 		co_return {};

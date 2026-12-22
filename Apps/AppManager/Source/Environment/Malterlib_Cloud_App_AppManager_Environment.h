@@ -31,6 +31,7 @@ namespace NMib::NCloud::NAppManager
 		CEnvironmentLease f_HoldForFileApply();
 		CEnvironmentLease f_HoldForScript();
 		CEnvironmentLease f_HoldForStorageRemoval();
+		CEnvironmentLease f_HoldForRestart();
 		CEnvironmentLease f_HoldForStopWait();
 		CEnvironmentLease f_CloseUpdateAdmission();
 		CEnvironmentLease f_CloseGuestWork();
@@ -81,6 +82,7 @@ namespace NMib::NCloud::NAppManager
 		umint m_nStorageRemovals = 0;          /// The last guest storage removal can trigger a stop of the environment booted for cleanup.
 		bool m_bWindowOpen = false;            /// An opening or active window session holds the image bundle.
 		bool m_bSettingsRestartPending = false;
+		umint m_nRestartsPending = 0;          /// Restarts (--environment-restart, guest requests) that began their stop and still start the environment again.
 		bool m_bRestartAfterWindow = false;
 		umint m_nPendingInstalls = 0;
 		umint m_nPendingInstallGuestWaits = 0; /// Application adds currently waiting for guest staging or apply.
@@ -112,7 +114,7 @@ namespace NMib::NCloud::NAppManager
 		bool m_bStopping = false;
 		umint m_nStopsWaitingForStart = 0;           /// Stops waiting for startup. Once startup ends, the count keeps new starts waiting for the stop.
 		bool m_bForceStopped = false;
-		bool m_bForceStopping = false;               /// The VM may still use the storage until the force-stop finishes.
+		bool m_bForceStopping = false;               /// The container or VM may still use the storage until the force-stop finishes.
 		TCVector<TCPromise<void>> m_OnForceStopFinished;
 		umint m_nHostStagings = 0;
 		TCVector<TCPromise<void>> m_OnHostStagingsEnded;
@@ -120,6 +122,8 @@ namespace NMib::NCloud::NAppManager
 		bool m_bRemovedFromState = false;            /// The removal is being saved, so the environment must not be written to the state again.
 		umint m_nAutoStartDelays = 0;
 		bool m_bLastStartFailed = false;             /// Automatic updates wait for a successful start or a new offer, since each attempt downloads the version again.
+		CStr m_JustPulledImage;                      /// The image that the --environment-pull in progress pulled with the current runtime.
+		bool m_bReplacingContainerAfterPull = false; /// New starts fail and automatic launches wait until container replacement finishes.
 		umint m_nStops = 0;
 		umint m_nManualStopRequests = 0;             /// Sequence of explicit stop requests, counted before they wait.
 		umint m_nExplicitStarts = 0;                 /// Sequence of explicit starts and restarts, used to supersede a waiting stop.

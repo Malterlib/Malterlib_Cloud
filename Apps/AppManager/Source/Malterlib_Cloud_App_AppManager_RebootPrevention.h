@@ -17,7 +17,7 @@ namespace NMib::NCloud::NAppManager
 		enum class EPreventedReboot : uint32
 		{
 			mc_None
-			, mc_GuestDeferrals /// Only bounded deferrals from VM guests remain.
+			, mc_GuestDeferrals /// Only bounded deferrals from container and VM guests remain.
 			, mc_Host
 		};
 

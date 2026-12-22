@@ -28,7 +28,7 @@ namespace NMib::NCloud::NAppManager
 		return m_bStarted && m_AgentInterface;
 	}
 
-	// Apply the guest deferral limit to VM updates. Local updates use the host's package manager and count as host work.
+	// Apply the guest deferral limit to container and VM updates. Local updates use the host's package manager and count as host work.
 	bool CEnvironment::f_AgentUpdateDefers() const
 	{
 		if (m_AgentUpdateInProgress.f_IsEmpty())

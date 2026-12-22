@@ -65,6 +65,11 @@ namespace NMib::NCloud::NAppManager
 		co_return co_await m_pThis->mp_pEnvironmentManager->f_StartEnvironment(_Name, fg_GetCallingHostInfo());
 	}
 
+	TCFuture<void> CAppManagerActor::CAppManagerInterfaceImplementation::f_EnvironmentPull(CStr _Name)
+	{
+		co_return co_await m_pThis->mp_pEnvironmentManager->f_PullEnvironment(_Name, fg_GetCallingHostInfo());
+	}
+
 	TCFuture<void> CAppManagerActor::CAppManagerInterfaceImplementation::f_EnvironmentStop(CStr _Name)
 	{
 		co_return co_await m_pThis->mp_pEnvironmentManager->f_StopEnvironment(_Name, fg_GetCallingHostInfo());

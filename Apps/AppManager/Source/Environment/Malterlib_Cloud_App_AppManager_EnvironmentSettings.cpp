@@ -2,10 +2,32 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "../Malterlib_Cloud_App_AppManager.h"
+#include "../EnvironmentTypes/Malterlib_Cloud_App_AppManager_ContainerRuntime.h"
 #include "../EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentVMConfig.h"
 
 namespace NMib::NCloud::NAppManager
 {
+	namespace
+	{
+		// Resolves the path as the container runtimes do, which ignore repeated slashes everywhere.
+		CStr fg_NormalizeGuestPath(CStr const &_Path)
+		{
+			TCVector<CStr> Components;
+			for (auto &Component : _Path.f_Split("/"))
+			{
+				if (Component.f_IsEmpty() || Component == ".")
+					continue;
+
+				if (Component != "..")
+					Components.f_Insert(Component);
+				else if (!Components.f_IsEmpty())
+					Components.f_PopBack();
+			}
+
+			return "/" + CStr::fs_Join(Components, "/");
+		}
+	}
+
 	bool CEnvironmentSettings::f_ParseSettings(CEJsonSorted const &_Params, EEnvironmentSetting &o_ChangedSettings, CStr &o_Error)
 	{
 		if (auto *pValue = _Params.f_GetMember("Type"))
@@ -13,7 +35,7 @@ namespace NMib::NCloud::NAppManager
 			auto Type = CAppManagerInterface::fs_EnvironmentTypeFromStr(pValue->f_String());
 			if (!Type)
 			{
-				o_Error = fg_Format("'{}' is not a valid environment type. Valid types are: Local, VM", pValue->f_String());
+				o_Error = fg_Format("'{}' is not a valid environment type. Valid types are: Local, Container, VM", pValue->f_String());
 				return false;
 			}
 
@@ -39,12 +61,64 @@ namespace NMib::NCloud::NAppManager
 			m_bAutoStart = pValue->f_Boolean();
 		}
 
+		if (auto *pValue = _Params.f_GetMember("ContainerImage"))
+		{
+			o_ChangedSettings |= EEnvironmentSetting_ContainerImage;
+			m_ContainerImage = pValue->f_String();
+		}
+
+		if (auto *pValue = _Params.f_GetMember("ContainerNetwork"))
+		{
+			o_ChangedSettings |= EEnvironmentSetting_ContainerNetwork;
+			m_ContainerNetwork = pValue->f_String();
+		}
+
+		if (auto *pValue = _Params.f_GetMember("ContainerExtraMounts"))
+		{
+			o_ChangedSettings |= EEnvironmentSetting_ContainerExtraMounts;
+			m_ContainerExtraMounts.f_Clear();
+			for (auto &Mount : pValue->f_Object())
+				m_ContainerExtraMounts[Mount.f_Name()] = Mount.f_Value().f_String();
+		}
+
+		if (auto *pValue = _Params.f_GetMember("ContainerExtraArguments"))
+		{
+			o_ChangedSettings |= EEnvironmentSetting_ContainerExtraArguments;
+			m_ContainerExtraArguments.f_Clear();
+			for (auto &Argument : pValue->f_Array())
+				m_ContainerExtraArguments.f_Insert(Argument.f_String());
+		}
+
+		if (auto *pValue = _Params.f_GetMember("ContainerReadOnly"))
+		{
+			o_ChangedSettings |= EEnvironmentSetting_ContainerReadOnly;
+			m_bContainerReadOnly = pValue->f_Boolean();
+		}
+
 		if (auto *pValue = _Params.f_GetMember("OSDependencies"))
 		{
 			o_ChangedSettings |= EEnvironmentSetting_OSDependencies;
 			m_OSDependencies.f_Clear();
 			for (auto &Package : pValue->f_Array())
 				m_OSDependencies.f_Insert(Package.f_String());
+		}
+
+		if (auto *pValue = _Params.f_GetMember("MemoryLimitMB"))
+		{
+			o_ChangedSettings |= EEnvironmentSetting_MemoryLimit;
+			if (pValue->f_AsInteger() < 0)
+			{
+				o_Error = "The memory limit cannot be negative";
+				return false;
+			}
+
+			m_MemoryLimitMB = (uint64)pValue->f_AsInteger();
+		}
+
+		if (auto *pValue = _Params.f_GetMember("CPULimit"))
+		{
+			o_ChangedSettings |= EEnvironmentSetting_CPULimit;
+			m_CPULimit = pValue->f_AsFloat();
 		}
 
 		if (auto *pValue = _Params.f_GetMember("VMImage"))
@@ -90,8 +164,22 @@ namespace NMib::NCloud::NAppManager
 			m_ParentApplication = _Source.m_ParentApplication;
 		if (_ChangedSettings & EEnvironmentSetting_AutoStart)
 			m_bAutoStart = _Source.m_bAutoStart;
+		if (_ChangedSettings & EEnvironmentSetting_ContainerImage)
+			m_ContainerImage = _Source.m_ContainerImage;
+		if (_ChangedSettings & EEnvironmentSetting_ContainerNetwork)
+			m_ContainerNetwork = _Source.m_ContainerNetwork;
+		if (_ChangedSettings & EEnvironmentSetting_ContainerExtraMounts)
+			m_ContainerExtraMounts = _Source.m_ContainerExtraMounts;
+		if (_ChangedSettings & EEnvironmentSetting_ContainerExtraArguments)
+			m_ContainerExtraArguments = _Source.m_ContainerExtraArguments;
+		if (_ChangedSettings & EEnvironmentSetting_ContainerReadOnly)
+			m_bContainerReadOnly = _Source.m_bContainerReadOnly;
 		if (_ChangedSettings & EEnvironmentSetting_OSDependencies)
 			m_OSDependencies = _Source.m_OSDependencies;
+		if (_ChangedSettings & EEnvironmentSetting_MemoryLimit)
+			m_MemoryLimitMB = _Source.m_MemoryLimitMB;
+		if (_ChangedSettings & EEnvironmentSetting_CPULimit)
+			m_CPULimit = _Source.m_CPULimit;
 		if (_ChangedSettings & EEnvironmentSetting_VMImage)
 			m_VMImage = _Source.m_VMImage;
 		if (_ChangedSettings & EEnvironmentSetting_VMBackend)
@@ -126,10 +214,45 @@ namespace NMib::NCloud::NAppManager
 			m_bAutoStart = *_Settings.m_AutoStart;
 			o_ChangedSettings |= EEnvironmentSetting_AutoStart;
 		}
+		if (_Settings.m_ContainerImage)
+		{
+			m_ContainerImage = *_Settings.m_ContainerImage;
+			o_ChangedSettings |= EEnvironmentSetting_ContainerImage;
+		}
+		if (_Settings.m_ContainerNetwork)
+		{
+			m_ContainerNetwork = *_Settings.m_ContainerNetwork;
+			o_ChangedSettings |= EEnvironmentSetting_ContainerNetwork;
+		}
+		if (_Settings.m_ContainerExtraMounts)
+		{
+			m_ContainerExtraMounts = *_Settings.m_ContainerExtraMounts;
+			o_ChangedSettings |= EEnvironmentSetting_ContainerExtraMounts;
+		}
+		if (_Settings.m_ContainerExtraArguments)
+		{
+			m_ContainerExtraArguments = *_Settings.m_ContainerExtraArguments;
+			o_ChangedSettings |= EEnvironmentSetting_ContainerExtraArguments;
+		}
+		if (_Settings.m_ContainerReadOnly)
+		{
+			m_bContainerReadOnly = *_Settings.m_ContainerReadOnly;
+			o_ChangedSettings |= EEnvironmentSetting_ContainerReadOnly;
+		}
 		if (_Settings.m_OSDependencies)
 		{
 			m_OSDependencies = *_Settings.m_OSDependencies;
 			o_ChangedSettings |= EEnvironmentSetting_OSDependencies;
+		}
+		if (_Settings.m_MemoryLimitMB)
+		{
+			m_MemoryLimitMB = *_Settings.m_MemoryLimitMB;
+			o_ChangedSettings |= EEnvironmentSetting_MemoryLimit;
+		}
+		if (_Settings.m_CPULimit)
+		{
+			m_CPULimit = *_Settings.m_CPULimit;
+			o_ChangedSettings |= EEnvironmentSetting_CPULimit;
 		}
 		if (_Settings.m_VMImage)
 		{
@@ -169,8 +292,22 @@ namespace NMib::NCloud::NAppManager
 			ChangedSettings |= EEnvironmentSetting_ParentApplication;
 		if (m_bAutoStart != _Other.m_bAutoStart)
 			ChangedSettings |= EEnvironmentSetting_AutoStart;
+		if (m_ContainerImage != _Other.m_ContainerImage)
+			ChangedSettings |= EEnvironmentSetting_ContainerImage;
+		if (m_ContainerNetwork != _Other.m_ContainerNetwork)
+			ChangedSettings |= EEnvironmentSetting_ContainerNetwork;
+		if (m_ContainerExtraMounts != _Other.m_ContainerExtraMounts)
+			ChangedSettings |= EEnvironmentSetting_ContainerExtraMounts;
+		if (m_ContainerExtraArguments != _Other.m_ContainerExtraArguments)
+			ChangedSettings |= EEnvironmentSetting_ContainerExtraArguments;
+		if (m_bContainerReadOnly != _Other.m_bContainerReadOnly)
+			ChangedSettings |= EEnvironmentSetting_ContainerReadOnly;
 		if (m_OSDependencies != _Other.m_OSDependencies)
 			ChangedSettings |= EEnvironmentSetting_OSDependencies;
+		if (m_MemoryLimitMB != _Other.m_MemoryLimitMB)
+			ChangedSettings |= EEnvironmentSetting_MemoryLimit;
+		if (m_CPULimit != _Other.m_CPULimit)
+			ChangedSettings |= EEnvironmentSetting_CPULimit;
 		if (m_VMImage != _Other.m_VMImage)
 			ChangedSettings |= EEnvironmentSetting_VMImage;
 		if (m_VMBackend != _Other.m_VMBackend)
@@ -201,7 +338,18 @@ namespace NMib::NCloud::NAppManager
 			Traits.m_bRunsInGuest = true;
 			Traits.m_bHasWindow = true;
 			Traits.m_bHasMachineBundle = true;
+			Traits.m_bAgentKeepsLaunchID = true;
 			Traits.m_bAgentShutsDownMachine = true;
+			break;
+		case CAppManagerInterface::EEnvironmentType_Container:
+			Traits.m_GuestPlatform = "Linux-{}"_f << Architecture;
+			Traits.m_GuestDataRoot = gc_pContainerDataRoot;
+			Traits.m_bRunsInGuest = true;
+			Traits.m_bHasContainer = true;
+			Traits.m_bReadOnlyRoot = m_bContainerReadOnly;
+			Traits.m_bReportsMounts = true;
+			Traits.m_bHasImagePull = true;
+			Traits.m_bHasShell = true;
 			break;
 		}
 
@@ -217,20 +365,66 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		if (m_Type > CAppManagerInterface::EEnvironmentType_VM)
+		if (m_Type > CAppManagerInterface::EEnvironmentType_Container)
 			return fError("Unknown environment type");
 
-		if (m_Type == CAppManagerInterface::EEnvironmentType_VM)
+		if (m_Type == CAppManagerInterface::EEnvironmentType_Container)
+		{
+			if (m_ContainerImage.f_IsEmpty())
+				return fError("For container environments you must specify a container image");
+			else if (m_ContainerImage.f_StartsWith("-"))
+				return fError(fg_Format("'{}' is not a valid container image", m_ContainerImage));
+			else if (!m_VMImage.f_IsEmpty())
+				return fError("For container environments you cannot specify a VM image");
+			// The runtimes resolve relative paths in different directories, so the checks that protect encrypted storage could not compare them
+			for (auto &Mount : m_ContainerExtraMounts)
+			{
+				auto &HostPath = m_ContainerExtraMounts.fs_GetKey(Mount);
+				if (!NFile::CFile::fs_IsPathAbsolute(HostPath))
+					return fError(fg_Format("The host path '{}' of an extra mount must be absolute", HostPath));
+
+#ifndef DPlatformFamily_Windows
+				// The path functions treat a backslash as a separator, but here it is part of a name. The runtimes end the host path at a colon.
+				if (HostPath.f_FindChar('\\') >= 0 || HostPath.f_FindChar(':') >= 0)
+					return fError(fg_Format("The host path '{}' of an extra mount cannot contain backslashes or colons", HostPath));
+#endif
+
+				// The agent changes owners and deletes files there, which must not reach files of the host. Options can follow the path after a colon.
+				aint iOptions = Mount.f_FindChar(':');
+				if (!Mount.f_StartsWith("/"))
+					return fError(fg_Format("The path '{}' of an extra mount in the container must be absolute", Mount));
+
+				CStr GuestPath = fg_NormalizeGuestPath(iOptions < 0 ? Mount : Mount.f_Left(iOptions));
+				for (auto *pReserved : {gc_pContainerDataRoot, gc_pContainerAgentRoot})
+				{
+					if (GuestPath == pReserved || GuestPath.f_StartsWith(CStr(pReserved) + "/"))
+						return fError(fg_Format("The path '{}' in the container belongs to the AppManager, so extra mounts cannot use it", Mount));
+				}
+			}
+		}
+		else if (m_bContainerReadOnly || !m_ContainerNetwork.f_IsEmpty())
+			return fError("The container network and the read-only root filesystem only apply to container environments");
+		else if (!m_ContainerExtraMounts.f_IsEmpty() || !m_ContainerExtraArguments.f_IsEmpty())
+			return fError("The extra mounts and extra arguments only apply to container environments");
+		else if (m_Type == CAppManagerInterface::EEnvironmentType_VM)
 		{
 			if (m_VMImage.f_IsEmpty())
 				return fError("For VM environments you must specify a VM image");
 			else if (!CVersionManager::fs_IsValidApplicationName(m_VMImage))
 				return fError(fg_Format("'{}' is not a valid VM image name", m_VMImage));
+			else if (!m_ContainerImage.f_IsEmpty())
+				return fError("For VM environments you cannot specify a container image");
+			else if (m_MemoryLimitMB || m_CPULimit != 0.0)
+				return fError("The memory and CPU limits only apply to container environments. Use --vm-memory and --vm-cpu-count for a VM");
 		}
 		else if (m_Type == CAppManagerInterface::EEnvironmentType_Local)
 		{
-			if (!m_VMImage.f_IsEmpty())
+			if (!m_ContainerImage.f_IsEmpty())
+				return fError("For local environments you cannot specify a container image");
+			else if (!m_VMImage.f_IsEmpty())
 				return fError("For local environments you cannot specify a VM image");
+			else if (m_MemoryLimitMB || m_CPULimit != 0.0)
+				return fError("The memory and CPU limits only apply to container environments");
 		}
 
 		return true;
@@ -244,7 +438,14 @@ namespace NMib::NCloud::NAppManager
 		)
 		const
 	{
-		bool bHostAccess = (_ChangedSettings & EEnvironmentSetting_OSDependencies) && !m_OSDependencies.f_IsEmpty() && _Type == CAppManagerInterface::EEnvironmentType_Local;
+		bool bOtherNetwork = !m_ContainerNetwork.f_IsEmpty() && m_ContainerNetwork != "bridge" && m_ContainerNetwork != "none" && m_ContainerNetwork != "default";
+
+		bool bHostAccess
+			= ((_ChangedSettings & EEnvironmentSetting_ContainerExtraMounts) && !m_ContainerExtraMounts.f_IsEmpty())
+			|| ((_ChangedSettings & EEnvironmentSetting_ContainerExtraArguments) && !m_ContainerExtraArguments.f_IsEmpty())
+			|| ((_ChangedSettings & EEnvironmentSetting_ContainerNetwork) && bOtherNetwork)
+			|| ((_ChangedSettings & EEnvironmentSetting_OSDependencies) && !m_OSDependencies.f_IsEmpty() && _Type == CAppManagerInterface::EEnvironmentType_Local)
+		;
 
 		if (bHostAccess)
 			o_Permissions["HostAccess"] = {CPermissionQuery{"AppManager/EnvironmentHostAccess"}.f_Description("Give environments access to the host in AppManager")};

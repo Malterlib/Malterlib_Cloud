@@ -122,10 +122,40 @@ namespace NMib::NCloud::NAppManager
 			if (auto pValue = EnvironmentJson.f_GetMember("DataRemovalStarted", EJsonType_Boolean))
 				Environment.m_bDataRemovalStarted = pValue->f_Boolean();
 
+			if (auto pValue = EnvironmentJson.f_GetMember("ContainerImage", EJsonType_String))
+				Settings.m_ContainerImage = pValue->f_String();
+			if (auto pValue = EnvironmentJson.f_GetMember("ContainerNetwork", EJsonType_String))
+				Settings.m_ContainerNetwork = pValue->f_String();
+
+			if (auto pValue = EnvironmentJson.f_GetMember("ContainerExtraMounts", EJsonType_Object))
+			{
+				for (auto &Mount : pValue->f_Object())
+					Settings.m_ContainerExtraMounts[Mount.f_Name()] = Mount.f_Value().f_String();
+			}
+
+			if (auto pValue = EnvironmentJson.f_GetMember("ContainerExtraArguments", EJsonType_Array))
+			{
+				for (auto &Argument : pValue->f_Array())
+					Settings.m_ContainerExtraArguments.f_Insert(Argument.f_String());
+			}
+
+			if (auto pValue = EnvironmentJson.f_GetMember("ContainerReadOnly", EJsonType_Boolean))
+				Settings.m_bContainerReadOnly = pValue->f_Boolean();
+
 			if (auto pValue = EnvironmentJson.f_GetMember("OSDependencies", EJsonType_Array))
 			{
 				for (auto &Package : pValue->f_Array())
 					Settings.m_OSDependencies.f_Insert(Package.f_String());
+			}
+
+			if (auto pValue = EnvironmentJson.f_GetMember("MemoryLimitMB", EJsonType_Integer))
+				Settings.m_MemoryLimitMB = (uint64)pValue->f_Integer();
+			{
+				auto pValue = EnvironmentJson.f_GetMember("CPULimit", EJsonType_Float);
+				if (!pValue)
+					pValue = EnvironmentJson.f_GetMember("CPULimit", EJsonType_Integer);
+				if (pValue)
+					Settings.m_CPULimit = pValue->f_AsFloat();
 			}
 
 			if (auto pValue = EnvironmentJson.f_GetMember("VMImage", EJsonType_String))
@@ -139,6 +169,17 @@ namespace NMib::NCloud::NAppManager
 			if (auto pValue = EnvironmentJson.f_GetMember("VMDataDiskGB", EJsonType_Integer))
 				Settings.m_VMDataDiskGB = (uint64)pValue->f_Integer();
 
+			if (auto pValue = EnvironmentJson.f_GetMember("ContainerFingerprint", EJsonType_String))
+				Environment.m_InstanceState.m_ContainerFingerprint = pValue->f_String();
+			if (auto pValue = EnvironmentJson.f_GetMember("ContainerLaunchID", EJsonType_String))
+				Environment.m_InstanceState.m_ContainerLaunchID = pValue->f_String();
+			if (auto pValue = EnvironmentJson.f_GetMember("ContainerRequestTicketMagic", EJsonType_String))
+				Environment.m_InstanceState.m_ContainerRequestTicketMagic = pValue->f_String();
+			if (auto pValue = EnvironmentJson.f_GetMember("ContainerMounts", EJsonType_Array))
+			{
+				for (auto &Mount : pValue->f_Array())
+					Environment.m_InstanceState.m_ContainerMounts.f_Insert(fg_TempCopy(Mount.f_String()));
+			}
 			if (auto pValue = EnvironmentJson.f_GetMember("VMMACAddress", EJsonType_String))
 				Environment.m_InstanceState.m_VMMACAddress = pValue->f_String();
 			if (auto pValue = EnvironmentJson.f_GetMember("VMAgentLaunchID", EJsonType_String))
@@ -146,7 +187,11 @@ namespace NMib::NCloud::NAppManager
 			if (auto pValue = EnvironmentJson.f_GetMember("VMAgentFingerprint", EJsonType_String))
 				Environment.m_InstanceState.m_VMAgentFingerprint = pValue->f_String();
 
-			Environment.m_LaunchID = Environment.m_InstanceState.m_VMAgentLaunchID;
+			// Reuse the saved launch ID to recognize an agent from a surviving container.
+			Environment.m_LaunchID = Environment.m_InstanceState.m_ContainerLaunchID;
+
+			if (Environment.m_LaunchID.f_IsEmpty())
+				Environment.m_LaunchID = Environment.m_InstanceState.m_VMAgentLaunchID;
 		}
 	}
 
@@ -177,12 +222,30 @@ namespace NMib::NCloud::NAppManager
 		EnvironmentJson["StoppedManually"] = Environment.m_bStoppedManually;
 		EnvironmentJson["DataRemovalStarted"] = Environment.m_bDataRemovalStarted;
 
+		EnvironmentJson["ContainerImage"] = Settings.m_ContainerImage;
+		EnvironmentJson["ContainerNetwork"] = Settings.m_ContainerNetwork;
+		{
+			auto &Mounts = EnvironmentJson["ContainerExtraMounts"] = CEJsonSortedYaml();
+			Mounts.f_Object();
+			for (auto &Mount : Settings.m_ContainerExtraMounts)
+				Mounts[Settings.m_ContainerExtraMounts.fs_GetKey(Mount)] = Mount;
+		}
+		{
+			auto &Arguments = EnvironmentJson["ContainerExtraArguments"].f_Array();
+			Arguments.f_Clear();
+			for (auto &Argument : Settings.m_ContainerExtraArguments)
+				Arguments.f_Insert(Argument);
+		}
+
+		EnvironmentJson["ContainerReadOnly"] = Settings.m_bContainerReadOnly;
 		{
 			auto &DependenciesJson = EnvironmentJson["OSDependencies"].f_Array();
 			DependenciesJson.f_Clear();
 			for (auto &Package : Settings.m_OSDependencies)
 				DependenciesJson.f_Insert(Package);
 		}
+		EnvironmentJson["MemoryLimitMB"] = Settings.m_MemoryLimitMB;
+		EnvironmentJson["CPULimit"] = Settings.m_CPULimit;
 
 		EnvironmentJson["VMImage"] = Settings.m_VMImage;
 		EnvironmentJson["VMBackend"] = Settings.m_VMBackend;
@@ -190,6 +253,15 @@ namespace NMib::NCloud::NAppManager
 		EnvironmentJson["VMMemoryMB"] = Settings.m_VMMemoryMB;
 		EnvironmentJson["VMDataDiskGB"] = Settings.m_VMDataDiskGB;
 
+		EnvironmentJson["ContainerFingerprint"] = Environment.m_InstanceState.m_ContainerFingerprint;
+		EnvironmentJson["ContainerLaunchID"] = Environment.m_InstanceState.m_ContainerLaunchID;
+		EnvironmentJson["ContainerRequestTicketMagic"] = Environment.m_InstanceState.m_ContainerRequestTicketMagic;
+		{
+			auto &MountsJson = EnvironmentJson["ContainerMounts"].f_Array();
+			MountsJson.f_Clear();
+			for (auto &Mount : Environment.m_InstanceState.m_ContainerMounts)
+				MountsJson.f_Insert(Mount);
+		}
 		EnvironmentJson["VMMACAddress"] = Environment.m_InstanceState.m_VMMACAddress;
 		EnvironmentJson["VMAgentLaunchID"] = Environment.m_InstanceState.m_VMAgentLaunchID;
 		EnvironmentJson["VMAgentFingerprint"] = Environment.m_InstanceState.m_VMAgentFingerprint;
@@ -238,6 +310,15 @@ namespace NMib::NCloud::NAppManager
 		OutEnvironment.m_AgentApplication = Settings.m_AgentApplication;
 		OutEnvironment.m_ParentApplication = Settings.m_ParentApplication;
 		OutEnvironment.m_bAutoStart = Settings.m_bAutoStart;
+
+		OutEnvironment.m_ContainerImage = Settings.m_ContainerImage;
+		OutEnvironment.m_ContainerNetwork = Settings.m_ContainerNetwork;
+		OutEnvironment.m_ContainerExtraMounts = Settings.m_ContainerExtraMounts;
+		OutEnvironment.m_ContainerExtraArguments = Settings.m_ContainerExtraArguments;
+		OutEnvironment.m_bContainerReadOnly = Settings.m_bContainerReadOnly;
+
+		OutEnvironment.m_MemoryLimitMB = Settings.m_MemoryLimitMB;
+		OutEnvironment.m_CPULimit = Settings.m_CPULimit;
 
 		OutEnvironment.m_VMImage = Settings.m_VMImage;
 		OutEnvironment.m_VMBackend = Settings.m_VMBackend;
@@ -311,10 +392,16 @@ namespace NMib::NCloud::NAppManager
 		return fg_Format("{}/{}/{}", mp_pThis->mp_State.m_RootDirectory, mcp_pEnvironmentStorageDirectory, _Environment.m_Name);
 	}
 
-	// Keep the agent files host-written.
+	// Keep the agent files host-written and expose them to the container through a read-only mount.
 	CStr CAppManagerActor::CEnvironmentManager::fp_GetEnvironmentAgentDirectory(CEnvironment const &_Environment)
 	{
 		return f_GetEnvironmentStorageDirectory(_Environment) / "Agent";
+	}
+
+	// Host-managed storage metadata stays outside the guest-written mount.
+	CStr CAppManagerActor::CEnvironmentManager::fp_GetEnvironmentDataDirectory(CEnvironment const &_Environment)
+	{
+		return f_GetEnvironmentStorageDirectory(_Environment) / "Data";
 	}
 
 	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_CheckEnvironmentAccess(CStr _Name, CCallingHostInfo _CallingHostInfo)

@@ -399,17 +399,18 @@ namespace NMib::NCloud::NAppManager
 				// processing retries them after the state changes.
 				CStr StorageError;
 				CAppManagerInterface::EStatusSeverity StorageSeverity;
-				if (pEnvironment->m_bStoppedManually || !mp_pEnvironmentManager->f_EnvironmentStorageReady(*pEnvironment, StorageError, StorageSeverity))
+				if
+				(
+					pEnvironment->m_bStoppedManually
+					|| !mp_pEnvironmentManager->f_EnvironmentStorageReady(*pEnvironment, StorageError, StorageSeverity)
+					|| (!pEnvironment->f_IsStarted() && !mp_pEnvironmentManager->f_EnvironmentMountsReady(*pEnvironment, StorageError, StorageSeverity))
+				)
 				{
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "Its environment is stopped or its storage is closed, skip '{}'", pApplication->m_Name);
 					continue;
 				}
 
-				// An environment that refuses file applies would refuse the update before it stops the application, and staging refuses an
-				// environment whose window session has no agent yet, which would hold the version. The restart or stop that refuses them ends
-				// with a dependency pass, and the agent of a window session runs the check when it connects, as does the end of a window
-				// session whose agent never connected.
-				if (pEnvironment->f_RefusesFileApplies() || (pEnvironment->m_bWindowOpen && !pEnvironment->m_AgentInterface))
+				if (pEnvironment->f_RefusesFileApplies() || pEnvironment->m_bReplacingContainerAfterPull || (pEnvironment->m_bWindowOpen && !pEnvironment->m_AgentInterface))
 				{
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "Its environment refuses file applies, reschedule '{}'", pApplication->m_Name);
 					bReschedule = true;

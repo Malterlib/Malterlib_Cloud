@@ -28,6 +28,7 @@
 #include "Environment/Malterlib_Cloud_App_AppManager_Environment.h"
 #include "Environment/Malterlib_Cloud_App_AppManager_EnvironmentLease.h"
 #include "Environment/Malterlib_Cloud_App_AppManager_EnvironmentSettings.h"
+#include "EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentContainer.h"
 
 namespace NMib::NCloud::NAppManager
 {
@@ -298,10 +299,10 @@ namespace NMib::NCloud::NAppManager
 			bool m_bAutoLaunchWaitsForStop = false;
 
 			CDistributedAppSensorReporter::ESensorInfoFlag m_PreventRebootSensorFlags = CDistributedAppSensorReporter::ESensorInfoFlag::mc_None;
+			CAppManagerGuestDeferral m_PreventRebootDeferral; /// Bounds reboot prevention requested by sensors in container and VM guests.
 			umint m_nDependencyRemovals = 0;                  /// Counts removals of applications that this one depends on, directly or not.
 			umint m_nForcedRemovals = 0;                      /// Forced removals that stop this application and are running.
-			CAppManagerGuestDeferral m_PreventRebootDeferral; /// Bounds reboot prevention requested by sensors in VM guests.
-			umint m_nGuestWaits = 0;                          /// Counts only steps waiting for a VM guest.
+			umint m_nGuestWaits = 0;                          /// Counts only steps waiting for a container or VM guest.
 
 			CStr m_OperationInProgressDescription;
 			CStopwatch m_OperationInProgressStopwatch;
@@ -475,6 +476,7 @@ namespace NMib::NCloud::NAppManager
 			TCFuture<void> f_EnvironmentRemove(CStr _Name) override;
 			TCFuture<void> f_EnvironmentChangeSettings(CStr _Name, CEnvironmentSettings _Settings) override;
 			TCFuture<void> f_EnvironmentStart(CStr _Name) override;
+			TCFuture<void> f_EnvironmentPull(CStr _Name) override;
 			TCFuture<void> f_EnvironmentStop(CStr _Name) override;
 			TCFuture<void> f_EnvironmentRestart(CStr _Name) override;
 			TCFuture<TCMap<CStr, CEnvironmentInfo>> f_GetEnvironments() override;
@@ -979,6 +981,8 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<uint32> fp_CommandLine_StartEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_StopEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_RestartEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_EnvironmentBash(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_PullEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_CreateVMImage(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		CStr fp_GetVMImageBaseDirectory(CStr const &_ParentApplication, CStr &o_Error);
 #ifdef DPlatformFamily_macOS
@@ -1088,6 +1092,7 @@ namespace NMib::NCloud::NAppManager
 		COnScopeExitShared fp_RegisterEncryptionClose(CStr const &_Name);
 		TCFuture<void> fp_ChangeEncryption(TCSharedPointer<CApplication> _pApplication, EEncryptOperation _Operation, bool _bForceOverwrite);
 #ifdef DPlatformFamily_Linux
+		static bool fsp_EnvironmentMountsDirectory(CEnvironment const &_Environment, CStr const &_Directory);
 		TCFuture<void> fp_CloseEncryption_ReleaseStorage(TCSharedPointer<CApplication> _pApplication);
 		auto fp_GetEncryptionScriptEnvironment(CApplication const &_Application, EEncryptOperation _Operation, bool _bForceOverwrite) -> TCMap<CStr, CStr>;
 #endif
@@ -1389,6 +1394,8 @@ namespace NMib::NCloud::NAppManager
 	};
 
 	CStr fg_ConcatOutput(CStr const &_StdOut, CStr const &_StdErr);
+
+	bool fg_AppManager_PathsOverlap(CStr const &_Left, CStr const &_Right);
 }
 
 #include "Environment/Malterlib_Cloud_App_AppManager_EnvironmentManager.h"

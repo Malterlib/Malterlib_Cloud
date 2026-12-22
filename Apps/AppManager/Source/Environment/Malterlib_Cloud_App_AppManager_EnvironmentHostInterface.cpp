@@ -199,7 +199,7 @@ namespace NMib::NCloud::NAppManager
 		co_return Ticket.m_Ticket.f_ToStringTicket();
 	}
 
-	// Hold reboot prevention while the connected agent reports an admitted update. Limit the deferral for VM guests.
+	// Hold reboot prevention while the connected agent reports an admitted update. Limit the deferral for container and VM guests.
 	TCFuture<void> CAppManagerActor::CAppManagerEnvironmentHostInterfaceImplementation::f_ReportEnvironmentUpdateState(bool _bUpdating, CStr _Description)
 	{
 		auto pThis = m_pThis;

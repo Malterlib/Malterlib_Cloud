@@ -9,11 +9,7 @@ actor's context, so a change can check application and environment state in the 
 environment records and lifecycle flags. Instance actors report events to the manager. A suspended check can resume after
 another call has changed the state, so check synchronously when the next operation relies on the result.
 
-- **A part** is a struct on the thread of the AppManager actor, derived from `CActorInternal`. Use one for state that is checked and then
-  changed together with application state in one actor turn, such as whether an environment admits an update.
-- **An actor** has its own state and talks to something outside the AppManager: a virtual machine or a package
-  manager. An actor never decides from a copy of application or environment state, since the copy can be old when it is used. The exception is
-  `CEnvironmentActor`, which keeps the settings that its start began to prepare: a later change applies at the next start.
+The AppManager sources are under `Apps/AppManager/Source`.
 
 | Directory | Responsibility |
 | --- | --- |
@@ -24,7 +20,7 @@ another call has changed the state, so check synchronously when the next operati
 
 | Actor | Does |
 | --- | --- |
-| `CEnvironmentActor` | One start of an environment. `CLocalEnvironmentActor` and `CVMEnvironmentActor` implement it |
+| `CEnvironmentActor` | One start of an environment. `CLocalEnvironmentActor`, `CContainerEnvironmentActor` and `CVMEnvironmentActor` implement it |
 | `COSDependencyInstallerActor` | Installs OS packages, and gives turns to use the package manager |
 | `CProcessLauncherActor` | Runs commands, so that a shutdown can end them |
 
@@ -50,7 +46,7 @@ creates an environment actor with the settings that the environment has at that 
 stopped. It calls the actor in this order, and saves the state that the actor returns before it goes on:
 
 1. `f_Prepare` refuses a start that can't work, and prepares the storage and the instance.
-2. `f_Launch` starts the process or virtual machine.
+2. `f_Launch` starts the process, container or virtual machine.
 3. `f_SetupAgent`, unless the agent has connected by then, installs the agent in a virtual machine, and tells how long to wait for the
    agent to connect.
 
@@ -65,6 +61,8 @@ What depends only on the settings of an environment, such as whether its applica
   applications in progress, agent updates and agent configurations, which the environment tracks itself.
 - A check that must still hold when the next statement runs belongs in a plain function. The result of a coroutine that suspended
   resumes its caller through the actor queue, so other calls can run in between.
+- The launch ID and ticket of a container are saved before the container is created, since a container that outlives the AppManager can
+  reconnect only with them.
 - Data removal is recorded before anything is deleted, so an environment with partly deleted data doesn't start.
 - Everything that can take time must end at shutdown, which has 90 seconds in total. Launch commands through the
   `CProcessLauncherActor` that `CShutdownController::f_Launcher` returns, and register other work with the `f_RegisterAbort` or

@@ -443,6 +443,7 @@ namespace NMib::NCloud::NAppManager
 		if (CStr Error = mp_pEnvironmentManager->f_CheckEnvironmentApplicationAccount(pApplication->m_Name, pApplication->m_Settings); !Error.f_IsEmpty())
 			co_return Auditor.f_Exception(Error);
 
+		co_await (mp_pEnvironmentManager->f_ReleaseNewEncryptedStorage(pApplication) % Auditor);
 		co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, State.m_Params.m_bForceOverwriteEncryption) % Auditor);
 
 		co_return {};
@@ -669,6 +670,7 @@ namespace NMib::NCloud::NAppManager
 			if (mp_State.m_bStoppingApp && (!State.m_bNullApplication || !pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty()))
 				co_return Auditor.f_Exception("The AppManager is shutting down");
 
+			co_await (mp_pEnvironmentManager->f_ReleaseNewEncryptedStorage(pApplication) % Auditor);
 			co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, State.m_Params.m_bForceOverwriteEncryption) % Auditor);
 		}
 

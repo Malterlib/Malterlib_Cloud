@@ -16,6 +16,10 @@ namespace NMib::NCloud::NAppManager
 	{
 		bool operator == (CEnvironmentInstanceState const &_Right) const = default;
 
+		CStr m_ContainerFingerprint;               /// Launch settings of the last creation attempt. A mismatch requires recreation.
+		CStr m_ContainerLaunchID;                  /// Fixed when the container is created and reused on restart.
+		CStr m_ContainerRequestTicketMagic;        /// Fixed when the container is created and reused on restart.
+		NContainer::TCSet<CStr> m_ContainerMounts; /// Mount sources recorded during container preparation for encryption close.
 		CStr m_VMMACAddress;
 		CStr m_VMAgentLaunchID;
 		CStr m_VMAgentFingerprint;

@@ -72,6 +72,12 @@ namespace NMib::NCloud::NAppManager
 		Apply.m_RunAsGroup = pApplication->m_Settings.m_RunAsGroup;
 		Apply.m_bRunAsUserHasShell = pApplication->m_Settings.m_bRunAsUserHasShell;
 		Apply.m_bFailOnExisting = !State.m_Params.m_bForceInstall;
+		if (pApplication->m_LastInstalledVersionInfo.m_ExtraInfo.f_IsValid())
+		{
+			auto CaptureScope = co_await (g_CaptureExceptions % "Failed to encode the extra info of the version" % Auditor);
+			Apply.m_VersionExtraInfo = pApplication->m_LastInstalledVersionInfo.m_ExtraInfo.f_ToString(nullptr);
+		}
+
 		if (!State.m_pRemoteStorageEnvironment->m_AgentInterface)
 			co_return Auditor.f_Exception(fg_Format("The agent of environment '{}' disconnected before the application files were applied", State.m_pRemoteStorageEnvironment->m_Name));
 

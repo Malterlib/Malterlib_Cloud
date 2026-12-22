@@ -118,10 +118,17 @@ namespace NMib::NCloud::NAppManager
 {
 	CStr CAppManagerActor::CEnvironmentManager::fp_GetEnvironmentHostName(CEnvironment const &_Environment, CStr &o_Error)
 	{
-		if (!_Environment.m_Settings.f_Traits().m_bRunsInGuest)
+		auto &Settings = _Environment.m_Settings;
+		auto Traits = Settings.f_Traits();
+
+		if (!Traits.m_bRunsInGuest)
 			return {};
 
-		// A VM agent reads its name at daemon startup.
+		if (Traits.m_bHasContainer && fg_AppManager_ContainerSharesHostName(Settings.m_ContainerExtraArguments, Settings.m_ContainerNetwork))
+			return {};
+
+		// Set the container hostname at creation. Exclude it from the reuse comparison so a computer rename does not force recreation. A VM
+		// agent reads its name at daemon startup.
 		try
 		{
 			return fg_AppManager_EnvironmentHostName(NProcess::NPlatform::fg_Process_GetComputerName(), _Environment.m_Name);
@@ -141,12 +148,12 @@ namespace NMib::NCloud::NAppManager
 		CAppManagerEnvironmentInterface::CAgentConfig AgentConfig;
 
 		// The agent installs the OS dependencies of its own application inside the environment. Reading installed version info makes them
-		// available even if metadata settings were disabled when the distribution was added. After the agent application changes, the running
-		// agent installs the dependencies of its replacement, which it needs at the restart. A Local agent installs them on the host without the
-		// host access permission, as a host application installs its own: they come from the trusted package of an installed application, which
-		// configuring the environment needs access to.
+		// available even if metadata settings were disabled when the distribution was added. Omit them for read-only containers, which cannot
+		// install packages. After the agent application changes, the running agent installs the dependencies of its replacement, which it needs at
+		// the restart. A Local agent installs them on the host without the host access permission, as a host application installs its own: they come
+		// from the trusted package of an installed application, which configuring the environment needs access to.
 		auto pAgentApplication = fp_FindEnvironmentAgentApplication(_Environment);
-		if (pAgentApplication)
+		if (pAgentApplication && !_Environment.m_Settings.f_Traits().m_bReadOnlyRoot)
 		{
 			try
 			{

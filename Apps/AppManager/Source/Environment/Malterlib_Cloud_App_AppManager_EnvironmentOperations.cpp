@@ -103,6 +103,139 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_ReplaceContainerAfterPull(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		co_await (fp_StopEnvironmentInternal(_pEnvironment) % "Failed to stop environment");
+
+		co_await fp_RemoveEnvironmentContainer(_pEnvironment);
+
+		_pEnvironment->m_InstanceState.m_ContainerFingerprint = {};
+		_pEnvironment->m_InstanceState.m_ContainerMounts.f_Clear();
+		co_await fp_UpdateEnvironmentJson(_pEnvironment);
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_PullEnvironment(CStr _Name, CCallingHostInfo _CallingHostInfo)
+	{
+		auto Auditor = mp_pThis->f_Auditor({}, _CallingHostInfo);
+
+		NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> Permissions;
+
+		Permissions["Command"] = {{"AppManager/CommandAll", "AppManager/Command/EnvironmentPull"}};
+		Permissions["Environment"] =
+			{
+				CPermissionQuery{"AppManager/EnvironmentAll", fg_Format("AppManager/Environment/{}", _Name)}.f_Description("Access environment {} in AppManager"_f << _Name)
+			}
+		;
+
+		NContainer::TCMap<NStr::CStr, bool> HasPermissions = co_await
+			(
+				mp_pThis->mp_Permissions.f_HasPermissions("Pull environment in AppManager", Permissions, _CallingHostInfo) % "Permission denied pulling environment" % Auditor
+			)
+		;
+
+		if (!HasPermissions["Command"])
+			co_return Auditor.f_AccessDenied("(Environment pull, command)", Permissions["Command"]);
+
+		if (!HasPermissions["Environment"])
+			co_return Auditor.f_AccessDenied("(Environment pull, environment name)", Permissions["Environment"]);
+
+		auto *pFindEnvironment = m_Environments.f_FindEqual(_Name);
+		if (!pFindEnvironment)
+			co_return Auditor.f_Exception(fg_Format("No such environment '{}'", _Name));
+
+		auto pEnvironment = *pFindEnvironment;
+
+		if (!pEnvironment->m_Settings.f_Traits().m_bHasImagePull)
+			co_return Auditor.f_Exception(fg_Format("Environment '{}' is not a container environment", _Name));
+
+		// A failed image pull must leave the existing container in place. An image changed in the settings during the pull recreates the
+		// container at its next start anyway, so the replacement doesn't check that the pulled image is still the configured one.
+		co_await (fp_GetContainer(*pEnvironment)(&CContainerActor::f_PullImage) % "Failed to pull environment image" % Auditor);
+
+		// The idle waits share one guest deadline, which closes the file applies from that time also between the waits and during the stop.
+		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+		TCSharedPointer<CFileApplyClosure> pFileApplyClosure = fg_Construct();
+		pFileApplyClosure->m_Deadline = GuestDeferralsEnd;
+
+		// Recheck dependencies after replacement, including after failure. Release the file-apply closure first so deferred updates can
+		// proceed.
+		auto UpdateDependencies = g_OnScopeExit / [this, &pFileApplyClosure]
+			{
+				pFileApplyClosure.f_Clear();
+
+				if (!mp_pThis->mp_Shutdown.f_IsShuttingDown())
+					mp_pThis->fp_UpdateApplicationDependencies();
+			}
+		;
+
+		// Release update admission before restoring the environment.
+		auto UpdateAdmissionClosed = co_await
+			(
+				fp_CloseUpdateAdmissionWhenIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor
+			)
+		;
+		if (pEnvironment->m_bDeleted)
+			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
+
+		// Read the running state after the image pull because a start or stop may have occurred while the pull was suspended. An environment that an
+		// --environment-restart stopped counts as started: its start fails while the replacement runs, so the replacement starts it.
+		bool bWasStarted = pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_nRestartsPending;
+
+		// Reserve replacement by name before suspending so another removal cannot delete a new container under the same name.
+		if (pEnvironment->m_bReplacingContainerAfterPull)
+			co_return Auditor.f_Exception(fg_Format("Environment '{}' is already being replaced after a pull", _Name));
+
+		if (pEnvironment->m_bRemoving)
+			co_return Auditor.f_Exception(fg_Format("Environment '{}' is being removed", _Name));
+
+		pEnvironment->m_bReplacingContainerAfterPull = true;
+
+		TCAsyncResult<void> ReplaceResult;
+		{
+			auto ClearReplacing = g_OnScopeExit / [pEnvironment]
+				{
+					pEnvironment->m_bReplacingContainerAfterPull = false;
+				}
+			;
+
+			ReplaceResult = co_await fp_ReplaceContainerAfterPull(pEnvironment).f_Wrap();
+			if (!ReplaceResult && pEnvironment->m_bDeleted)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
+		}
+
+		pFileApplyClosure.f_Clear();
+		UpdateAdmissionClosed.f_Release();
+
+		// Attempt to restore a previously active environment even when replacement fails, unless an intervening stop, removal or shutdown
+		// supersedes it.
+		if (bWasStarted && !pEnvironment->m_bStoppedManually && !pEnvironment->m_bDeleted && !pEnvironment->m_bRemoving && !mp_pThis->mp_Shutdown.f_IsShuttingDown())
+		{
+			auto StartResult = co_await f_EnsureEnvironmentStarted(pEnvironment).f_Wrap();
+			if (!StartResult)
+			{
+				if (!ReplaceResult)
+				{
+					co_return Auditor.f_Exception
+						(
+							"Failed to replace the container: {}. Failed to start environment: {}"_f << ReplaceResult.f_GetExceptionStr() << StartResult.f_GetExceptionStr()
+						)
+					;
+				}
+
+				co_return Auditor.f_Exception("Failed to start environment: {}"_f << StartResult.f_GetExceptionStr());
+			}
+		}
+
+		if (!ReplaceResult)
+			co_return Auditor.f_Exception("Failed to replace the container: {}"_f << ReplaceResult.f_GetExceptionStr());
+
+		Auditor.f_Info(fg_Format("Pulled the image for environment '{}'", _Name));
+
+		co_return {};
+	}
+
 	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_StopEnvironment(CStr _Name, CCallingHostInfo _CallingHostInfo)
 	{
 		auto Auditor = mp_pThis->f_Auditor({}, _CallingHostInfo);
@@ -266,6 +399,9 @@ namespace NMib::NCloud::NAppManager
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
+		// Count the restart until it ends, so a pull that takes over can recognize that it must restore the environment.
+		CEnvironmentLease RestartPending;
+
 		// Restore a cleared manual-stop flag if shutdown interrupts the restart and no explicit start has since succeeded.
 		bool bWasStoppedManually = false;
 		umint nExplicitStarts = 0;
@@ -327,6 +463,8 @@ namespace NMib::NCloud::NAppManager
 			bWasStoppedManually = pEnvironment->f_BeginStartKeepingStopMark();
 			nExplicitStarts = pEnvironment->f_CountExplicitStart();
 			nSucceededExplicitStarts = pEnvironment->m_nSucceededExplicitStarts;
+
+			RestartPending = pEnvironment->f_HoldForRestart();
 
 			co_await (fp_SetEnvironmentStoppedManually(pEnvironment, false) % "Failed to save environment state" % Auditor);
 

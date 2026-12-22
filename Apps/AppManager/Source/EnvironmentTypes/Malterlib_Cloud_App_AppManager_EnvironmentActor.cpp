@@ -45,7 +45,7 @@ namespace NMib::NCloud::NAppManager
 		co_return co_await fp_StopInstance(_bGuestShutsDown);
 	}
 
-	// Abort startup and run the instance-specific force-stop operation.
+	// Abort startup and run the instance-specific force-stop operation. The environment manager requests container termination separately.
 	TCFuture<void> CEnvironmentActor::f_ForceStop()
 	{
 		fp_AbortStart();

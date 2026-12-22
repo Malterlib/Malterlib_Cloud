@@ -253,6 +253,9 @@ namespace NMib::NCloud::NAppManager
 
 		pEnvironment->m_Settings = NewSettings;
 
+		if (ChangedSettings & EEnvironmentSetting_ContainerExtraMounts)
+			mp_pThis->mp_bPendingAutoUpdate = true;
+
 		// Clear the saved launch ID and agent fingerprint when changing bundles so setup cannot reuse the previous bundle’s recorded agent identity.
 		if (ChangedSettings & fsp_VMBundleSettings(NewSettings))
 		{

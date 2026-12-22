@@ -9,10 +9,8 @@
 
 namespace NMib::NCloud
 {
-	// Other host accounts can't create the socket directories first, which would block the listen, in the AppManager's root directory or /var/run,
-	// but they can in the temporary directory that a non-root AppManager falls back to when a socket path in its root directory is too long. A
-	// VM guest agent listens on the same path in the guest, so that the connection tickets of the listen name a path that works on both sides.
-	auto fg_AppManager_EnvironmentSocketDirectory(NStr::CStr const &_RootDirectory, NStr::CStr const &_EnvironmentName, bool _bRunningAsRoot) -> CAppManagerEnvironmentSocketDirectory
+	auto fg_AppManager_EnvironmentSocketDirectory(NStr::CStr const &_RootDirectory, NStr::CStr const &_EnvironmentName, bool _bContainer, bool _bRunningAsRoot)
+		-> CAppManagerEnvironmentSocketDirectory
 	{
 		using namespace NMib::NStr;
 		using namespace NMib::NFile;
@@ -29,7 +27,8 @@ namespace NMib::NCloud
 				if (_bShared)
 					Directory.m_SharedDirectory = _Parent;
 				Directory.m_EnvironmentDirectory = _Parent / Name;
-				Directory.m_SocketPath = Directory.m_EnvironmentDirectory / "Agent.socket";
+				Directory.m_SocketDirectory = _bContainer ? Directory.m_EnvironmentDirectory / "Socket" : Directory.m_EnvironmentDirectory;
+				Directory.m_SocketPath = Directory.m_SocketDirectory / "Agent.socket";
 				return Directory;
 			}
 		;
@@ -49,7 +48,8 @@ namespace NMib::NCloud
 		return fDirectory("/tmp", false);
 	}
 
-	// Leave the shared and environment directories traversable for clients such as VM windows.
+	// Check the parent of the container's socket mount without following links. On POSIX, verify its owner before restricting access. Leave
+	// the shared and socket directories traversable for clients such as VM windows.
 	void fg_AppManager_PrepareEnvironmentSocketDirectory(CAppManagerEnvironmentSocketDirectory const &_Directory)
 	{
 		using namespace NMib::NStr;
@@ -58,7 +58,30 @@ namespace NMib::NCloud
 		if (!_Directory.m_SharedDirectory.f_IsEmpty())
 			NConcurrency::CDistributedAppActor_Settings::fs_PrepareLocalSocketDirectory(_Directory.m_SharedDirectory);
 
-		NConcurrency::CDistributedAppActor_Settings::fs_PrepareLocalSocketDirectory(_Directory.m_EnvironmentDirectory);
+		if (_Directory.m_SocketDirectory != _Directory.m_EnvironmentDirectory)
+		{
+			CStr const &PrivateDirectory = _Directory.m_EnvironmentDirectory;
+			constexpr EFileAttrib c_PrivateAttributes = EFileAttrib_UnixAttributesValid | EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute;
+
+			if (!CFile::fs_FileExists(PrivateDirectory, EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link))
+				CFile::fs_CreateDirectory(PrivateDirectory, c_PrivateAttributes, c_PrivateAttributes);
+
+			EFileAttrib Attributes = CFile::fs_GetAttributesOnLink(PrivateDirectory);
+			if ((Attributes & EFileAttrib_Link) || !(Attributes & EFileAttrib_Directory))
+				DMibError("Environment socket directory '{}' is not a directory"_f << PrivateDirectory);
+
+#ifndef DPlatformFamily_Windows
+			CStr Owner = CFile::fs_GetOwnerOnLink(PrivateDirectory);
+			CStr User = NSys::fg_UserManagement_GetProcessEffectiveUserName();
+			if (Owner != User)
+				DMibError("Environment socket directory '{}' is owned by '{}' instead of '{}'"_f << PrivateDirectory << Owner << User);
+#endif
+
+			// The temporary fallback requires a parent directory that protects this user's entries from replacement by other users.
+			CFile::fs_SetAttributes(PrivateDirectory, c_PrivateAttributes);
+		}
+
+		NConcurrency::CDistributedAppActor_Settings::fs_PrepareLocalSocketDirectory(_Directory.m_SocketDirectory);
 	}
 }
 
@@ -72,7 +95,14 @@ namespace NMib::NCloud::NAppManager
 
 	CAppManagerEnvironmentSocketDirectory CAppManagerActor::CEnvironmentManager::fp_GetEnvironmentAgentSocketDirectory(CEnvironment const &_Environment)
 	{
-		return fg_AppManager_EnvironmentSocketDirectory(mp_pThis->mp_State.m_RootDirectory, _Environment.m_Name, CProcessLaunch::fs_GetElevation() == NProcess::EProcessElevation_IsRoot);
+		return fg_AppManager_EnvironmentSocketDirectory
+			(
+				mp_pThis->mp_State.m_RootDirectory
+				, _Environment.m_Name
+				, _Environment.m_Settings.f_Traits().m_bHasContainer
+				, CProcessLaunch::fs_GetElevation() == NProcess::EProcessElevation_IsRoot
+			)
+		;
 	}
 
 	CStr CAppManagerActor::CEnvironmentManager::fp_GetEnvironmentAgentSocketPath(CEnvironment const &_Environment)
@@ -82,7 +112,10 @@ namespace NMib::NCloud::NAppManager
 
 	TCFuture<NWeb::NHTTP::CUrl> CAppManagerActor::CEnvironmentManager::fp_EnsureAgentSocketListen(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
-		// A VM guest reaches the socket over virtio because its network cannot reach the host.
+#ifndef DPlatformFamily_Linux
+		if (_pEnvironment->m_Settings.f_Traits().m_bHasContainer)
+			co_return DMibErrorInstance("Docker environments need a Linux host.");
+#endif
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
 
@@ -98,11 +131,7 @@ namespace NMib::NCloud::NAppManager
 			;
 		}
 
-		// The listen sets the mode on the staged socket without following links.
-		NWeb::NHTTP::CUrl ListenUrl;
-		if (!ListenUrl.f_Decode("wss://[UNIX(666):{}]/"_f << fp_GetEnvironmentAgentSocketPath(*_pEnvironment)))
-			co_return DMibErrorInstance("Failed to create the environment agent socket address");
-
+		// Set permissions on the staged socket without following links. The container mounts its directory read-only.
 		CDistributedActorTrustManager_Address Address;
 		Address.m_URL = CDistributedAppActor_Settings::fs_GetLocalSocketURL("UNIX(666):{}"_f << fp_GetEnvironmentAgentSocketPath(*_pEnvironment), ELocalSocketFlag::mc_None);
 

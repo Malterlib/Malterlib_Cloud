@@ -31,6 +31,32 @@ namespace NMib::NCloud
 
 	bool fg_AppManager_IsValidVMProvisionUsername(NStr::CStr const &_Username);
 
+	struct CAppManagerContainerLaunch
+	{
+		NStr::CStr m_ContainerName;
+		NStr::CStr m_Owner;                                         /// Labels the container so that only its owner removes it.
+		NStr::CStr m_Hostname;                                      /// An empty name keeps the runtime default.
+		NStr::CStr m_Image;
+		NStr::CStr m_Network;
+		uint64 m_MemoryLimitMB = 0;
+		fp64 m_CPULimit = 0.0;
+		bool m_bReadOnly = false;                                   /// A read-only root still has a writable /tmp tmpfs.
+		NContainer::TCMap<NStr::CStr, NStr::CStr> m_Mounts;         /// Maps host paths to container paths.
+		NContainer::TCMap<NStr::CStr, NStr::CStr> m_ReadOnlyMounts; /// Maps host paths to read-only container paths.
+		NContainer::TCVector<NStr::CStr> m_ExtraArguments;
+		NContainer::TCMap<NStr::CStr, NStr::CStr> m_AddHosts;       /// Maps host names to addresses, including runtime aliases such as host-gateway.
+		NContainer::TCVector<NStr::CStr> m_PassEnvironment;         /// NAME forwards a client environment variable. NAME=value sets it explicitly.
+		NStr::CStr m_WorkingDirectory;
+		NStr::CStr m_Executable;                                    /// Path in the container's filesystem.
+		NContainer::TCVector<NStr::CStr> m_Parameters;
+	};
+
+	NContainer::TCVector<NStr::CStr> fg_AppManager_BuildContainerRunArguments(CAppManagerContainerLaunch const &_Launch);
+	constexpr ch8 const *gc_pContainerOwnerLabel = "malterlib.appmanager.owner";
+	bool fg_AppManager_ContainerErrorReportsMissing(NStr::CStr const &_ErrorOutput);
+	NStr::CStr fg_AppManager_EnvironmentContainerName(NStr::CStr const &_TransformedEnvironmentName);
+	NStr::CStr fg_AppManager_DataDeleteContainerName(NStr::CStr const &_TransformedEnvironmentName);
+
 	/// Track a monotonic guest deferral window. Keep its original start time if activity resumes before the cooldown expires.
 	struct CAppManagerGuestDeferral
 	{
@@ -55,14 +81,18 @@ namespace NMib::NCloud
 	{
 		NStr::CStr m_SharedDirectory; /// Directory containing the per-environment directories. Empty for the temporary directory fallback.
 		NStr::CStr m_EnvironmentDirectory;
+		NStr::CStr m_SocketDirectory; /// A container can mount a dedicated subdirectory. Other users of the socket use the environment directory.
 		NStr::CStr m_SocketPath;
 	};
 
-	auto fg_AppManager_EnvironmentSocketDirectory(NStr::CStr const &_RootDirectory, NStr::CStr const &_EnvironmentName, bool _bRunningAsRoot) -> CAppManagerEnvironmentSocketDirectory;
+	auto fg_AppManager_EnvironmentSocketDirectory(NStr::CStr const &_RootDirectory, NStr::CStr const &_EnvironmentName, bool _bContainer, bool _bRunningAsRoot)
+		-> CAppManagerEnvironmentSocketDirectory
+	;
 	void fg_AppManager_PrepareEnvironmentSocketDirectory(CAppManagerEnvironmentSocketDirectory const &_Directory);
 
 	bool fg_AppManager_HostsFileHasHostName(NStr::CStr const &_Hosts, NStr::CStr const &_HostName);
 	NStr::CStr fg_AppManager_EnvironmentHostName(NStr::CStr const &_ComputerName, NStr::CStr const &_EnvironmentName);
+	bool fg_AppManager_ContainerSharesHostName(NContainer::TCVector<NStr::CStr> const &_ExtraArguments, NStr::CStr const &_Network);
 
 	struct CAppManagerOSIdentity
 	{

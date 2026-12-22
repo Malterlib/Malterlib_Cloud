@@ -11,6 +11,7 @@ namespace NMib::NCloud::NAppManager
 	struct CAgentDeploymentSettings
 	{
 		bool m_bEnvironmentAgent = false;
+		bool m_bEnvironmentContainer = false;
 		CStr m_EnvironmentHostID;
 		TCOptional<CStr> m_UserGroupNameTransform;
 		CStr m_EnvironmentDataRoot;

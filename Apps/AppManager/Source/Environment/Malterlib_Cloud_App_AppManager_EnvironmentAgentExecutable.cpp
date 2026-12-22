@@ -7,9 +7,7 @@ namespace NMib::NCloud::NAppManager
 {
 	namespace
 	{
-		// Installs the files the agent runs under _AgentDirectory and returns the executable path, or an empty path when no candidate exists.
-		// The version directory name hashes deployment settings and file names, sizes and second-resolution write times.
-		auto fg_InstallEnvironmentAgent(TCVector<CStr> const &_Candidates, CStr const &_AgentDirectory, CStr const &_DeploymentSettings) -> CStr
+		auto fg_InstallEnvironmentAgent(TCVector<CStr> const &_Candidates, CStr const &_AgentDirectory, CStr const &_DeploymentSettings, bool _bContainer) -> CStr
 		{
 			CStr Source;
 			for (auto &Candidate : _Candidates)
@@ -60,11 +58,27 @@ namespace NMib::NCloud::NAppManager
 			}
 
 			CStr VersionDirectory = _AgentDirectory / VersionName;
+			CStr CurrentLink = _AgentDirectory / "Current";
 
+			// The container runtime can mount the agent directory as a different user, so make the directory readable and traversable for
+			// that user.
+			EFileAttrib DirectoryAttributes
+				= EFileAttrib_UnixAttributesValid
+				| EFileAttrib_UserRead
+				| EFileAttrib_UserWrite
+				| EFileAttrib_UserExecute
+				| EFileAttrib_GroupRead
+				| EFileAttrib_GroupExecute
+				| EFileAttrib_EveryoneRead
+				| EFileAttrib_EveryoneExecute
+			;
+
+			CStr PreviousVersion;
 			try
 			{
 				if (!CFile::fs_FileExists(_AgentDirectory, EFileAttrib_Directory))
 					CFile::fs_CreateDirectory(_AgentDirectory);
+				CFile::fs_SetAttributes(_AgentDirectory, DirectoryAttributes);
 
 				if (!CFile::fs_FileExists(VersionDirectory, EFileAttrib_Directory))
 				{
@@ -73,6 +87,7 @@ namespace NMib::NCloud::NAppManager
 						CFile::fs_DeleteDirectoryRecursive(NewDirectory);
 
 					CFile::fs_CreateDirectory(NewDirectory);
+					CFile::fs_SetAttributes(NewDirectory, DirectoryAttributes);
 
 					for (auto &File : Files)
 						CFile::fs_CopyFile(SourceDirectory / File, NewDirectory / File);
@@ -85,16 +100,33 @@ namespace NMib::NCloud::NAppManager
 
 					CFile::fs_RenameFile(NewDirectory, VersionDirectory);
 				}
+
+				if (_bContainer)
+				{
+					if (CFile::fs_FileExists(CurrentLink, EFileAttrib_Link))
+						PreviousVersion = CFile::fs_GetFile(CFile::fs_ResolveSymbolicLink(CurrentLink));
+
+					if (PreviousVersion != VersionName)
+					{
+						CStr NewLink = _AgentDirectory / ".NewCurrent";
+						if (CFile::fs_FileExists(NewLink, EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link))
+							CFile::fs_DeleteFile(NewLink);
+
+						CFile::fs_CreateSymbolicLink(VersionName, NewLink, EFileAttrib_Directory, ESymbolicLinkFlag_Relative);
+						CFile::fs_AtomicReplaceFile(NewLink, CurrentLink);
+					}
+				}
 			}
 			catch (CException const &_Exception)
 			{
 				DMibError("Failed to install the agent files in '{}': {}"_f << _AgentDirectory << _Exception);
 			}
 
+			// Retain old agent files while a container may still be using them.
 			for (auto &Entry : CFile::fs_FindFiles(_AgentDirectory / "*", EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link, false, false))
 			{
 				CStr Name = CFile::fs_GetFile(Entry);
-				if (Name == VersionName)
+				if (Name == VersionName || Name == PreviousVersion || Entry == CurrentLink)
 					continue;
 
 				try
@@ -122,14 +154,17 @@ namespace NMib::NCloud::NAppManager
 
 		CEJsonSorted SettingsJson(EJsonType_Object);
 		SettingsJson["EnvironmentAgent"] = true;
+		SettingsJson["EnvironmentContainer"] = Traits.m_bHasContainer;
 		SettingsJson["EnvironmentHostID"] = mp_pThis->mp_State.m_HostID;
 		SettingsJson["UserGroupNameTransform"] = mp_pThis->mp_pUniqueUserGroup->m_UserGroupNameTransform;
 
 		if (fp_EnvironmentUsesRemoteStorage(_Environment))
 			SettingsJson["EnvironmentDataRoot"] = Traits.m_GuestDataRoot;
 
-		// A VM agent installs its files inside the guest.
-		if (!Traits.m_bRunsInGuest)
+		// Keep state separate from a container's read-only agent mount. A VM stores its installed agent inside the guest.
+		if (Traits.m_bHasContainer)
+			SettingsJson["EnvironmentStateRoot"] = Traits.m_GuestDataRoot / "Agent";
+		else if (!Traits.m_bRunsInGuest)
 			SettingsJson["EnvironmentStateRoot"] = f_GetEnvironmentStorageDirectory(_Environment) / "State";
 
 		return SettingsJson.f_ToString();
@@ -203,6 +238,8 @@ namespace NMib::NCloud::NAppManager
 #endif
 		}
 
+		bool bContainer = _pEnvironment->m_Settings.f_Traits().m_bHasContainer;
+
 		CStr DeploymentSettings = fp_GetAgentDeploymentSettings(*_pEnvironment);
 		CStr AgentDirectory = fp_GetEnvironmentAgentDirectory(*_pEnvironment);
 
@@ -210,9 +247,9 @@ namespace NMib::NCloud::NAppManager
 
 		CStr Executable = co_await
 			(
-				g_Dispatch(BlockingActorCheckout) / [Candidates = fg_Move(Candidates), AgentDirectory, DeploymentSettings]() -> CStr
+				g_Dispatch(BlockingActorCheckout) / [Candidates = fg_Move(Candidates), AgentDirectory, DeploymentSettings, bContainer]() -> CStr
 				{
-					return fg_InstallEnvironmentAgent(Candidates, AgentDirectory, DeploymentSettings);
+					return fg_InstallEnvironmentAgent(Candidates, AgentDirectory, DeploymentSettings, bContainer);
 				}
 			)
 		;

@@ -29,10 +29,8 @@ namespace NMib::NCloud::NAppManager
 					"Names"_o= _o["--parent-application"]
 					, "Type"_o= ""
 					, "Default"_o= ""
-					, "Description"_o= "Name of the application whose storage confines the environment storage.\n"
-					"The environment storage, with the agent files and the data disk, and VM\n"
-					"images live inside that application's directory. On Linux they can be placed on encrypted storage by\n"
-					"using an application with encryption storage."
+					, "Description"_o= "Keep environment storage and VM image bundles under this application.\n"
+					"On Linux, encryption protects the storage under an encrypted parent. Open that storage before an explicit start."
 				}
 			;
 		}
@@ -70,7 +68,7 @@ namespace NMib::NCloud::NAppManager
 				, "Type"_o= ""
 				, "Default"_o= ""
 				, "Description"_o= "Application that supplies the AppManager agent executable.\n"
-				"When empty, VM environments default to the SelfUpdate.<Platform> application\n"
+				"When empty, container and VM environments default to the SelfUpdate.<Platform> application\n"
 				"matching the guest platform, and local environments run the AppManager executable itself.\n"
 				"The SelfUpdate.<Platform> name for the host platform resolves to the self update source\n"
 				"application."
@@ -85,6 +83,59 @@ namespace NMib::NCloud::NAppManager
 				"Use --environment-stop to block automatic starts until an explicit start or restart."
 			}
 		;
+		auto SettingsOption_ContainerImage = "ContainerImage?"_o=
+			{
+				"Names"_o= _o["--container-image"]
+				, "Type"_o= ""
+				, "Default"_o= ""
+				, "Description"_o= "Image reference used to create the container."
+			}
+		;
+		auto SettingsOption_ContainerNetwork = "ContainerNetwork?"_o=
+			{
+				"Names"_o= _o["--container-network"]
+				, "Type"_o= ""
+				, "Default"_o= ""
+				, "Description"_o= "The container network mode.\n"
+				"Leave empty to use the container runtime's default network, which is shared with the containers of other environments and\n"
+				"reaches host services as the runtime allows, as bridge and default do.\n"
+				"Other networks than bridge, none and default, like host, container:<Name> or a named network, need the\n"
+				"AppManager/EnvironmentHostAccess permission."
+			}
+		;
+		auto SettingsOption_ContainerExtraMounts = "ContainerExtraMounts?"_o=
+			{
+				"Names"_o= _o["--container-extra-mounts"]
+				, "Type"_o=
+				{
+					"*"_o= ""
+				}
+				, "Description"_o= "Additional bind mounts for the environment beyond its agent and data storage.\n"
+				"Maps host paths to paths inside the environment. Needs the AppManager/EnvironmentHostAccess permission.\n"
+				"Example: '{\"/opt/Data\": \"/opt/Data\"}'\n"
+			}
+		;
+		auto SettingsOption_ContainerReadOnly = "ContainerReadOnly?"_o=
+			{
+				"Names"_o= _o["--container-read-only"]
+				, "Type"_o= true
+				, "Default"_o= false
+				, "Description"_o= "Use a read-only container root filesystem with a writable temporary filesystem at /tmp.\n"
+				"Without this option, root filesystem writes go to runtime storage outside --parent-application.\n"
+				"Image-declared volumes, writable extra mounts, mounts in extra runtime arguments\n"
+				"and runtime logs can write data outside the environment's application storage."
+			}
+		;
+		auto SettingsOption_ContainerExtraArguments = "ContainerExtraArguments?"_o=
+			{
+				"Names"_o= _o["--container-extra-arguments"]
+				, "Default"_o= _o[]
+				, "Type"_o= _o[""]
+				, "Description"_o= "Extra runtime arguments passed before the container image.\n"
+				"Anonymous volumes that they create are deleted when the container is replaced or removed.\n"
+				"Requires AppManager/EnvironmentHostAccess."
+			}
+		;
 		auto SettingsOption_OSDependencies = "OSDependencies?"_o=
 			{
 				"Names"_o= _o["--os-dependencies"]
@@ -94,6 +145,22 @@ namespace NMib::NCloud::NAppManager
 				"The agent also installs dependencies from its own application package, except in read-only containers.\n"
 				"Pass a list such as '[\"htop\", \"strace\"]'.\n"
 				"Setting a nonempty list for a Local environment requires AppManager/EnvironmentHostAccess. Packages install on the host."
+			}
+		;
+		auto SettingsOption_MemoryLimitMB = "MemoryLimitMB?"_o=
+			{
+				"Names"_o= _o["--memory-limit"]
+				, "Type"_o= 0
+				, "Default"_o= 0
+				, "Description"_o= "Memory limit in megabytes for a container environment. Set to 0 for no limit."
+			}
+		;
+		auto SettingsOption_CPULimit = "CPULimit?"_o=
+			{
+				"Names"_o= _o["--cpu-limit"]
+				, "Type"_o= 0.0
+				, "Default"_o= 0.0
+				, "Description"_o= "Number of CPUs a container environment may use. Set to 0 for no limit."
 			}
 		;
 		auto SettingsOption_VMImage = "VMImage?"_o=
@@ -145,16 +212,24 @@ namespace NMib::NCloud::NAppManager
 					, "Options"_o=
 					{
 						fg_NameOption()
-						, "Type"_o=
+						, "Type?"_o=
 						{
 							"Names"_o= _o["--type"]
-							, "Type"_o= COneOf{"Local", "VM"}
-							, "Description"_o= "The environment type."
+							, "Type"_o= COneOf{"Local", "Container", "VM"}
+							, "Default"_o= "Container"
+							, "Description"_o= "The environment type. Local is only meant for tests."
 						}
 						, SettingsOption_AgentApplication
 						, fg_ParentApplicationOption()
 						, SettingsOption_AutoStart
+						, SettingsOption_ContainerImage
+						, SettingsOption_ContainerNetwork
+						, SettingsOption_ContainerExtraMounts
+						, SettingsOption_ContainerExtraArguments
+						, SettingsOption_ContainerReadOnly
 						, SettingsOption_OSDependencies
+						, SettingsOption_MemoryLimitMB
+						, SettingsOption_CPULimit
 						, SettingsOption_VMImage
 						, SettingsOption_VMBackend
 						, fg_VMCPUCountOption()
@@ -180,7 +255,14 @@ namespace NMib::NCloud::NAppManager
 						, fStripDefault(SettingsOption_AgentApplication)
 						, fStripDefault(fg_ParentApplicationOption())
 						, fStripDefault(SettingsOption_AutoStart)
+						, fStripDefault(SettingsOption_ContainerImage)
+						, fStripDefault(SettingsOption_ContainerNetwork)
+						, fStripDefault(SettingsOption_ContainerExtraMounts)
+						, fStripDefault(SettingsOption_ContainerExtraArguments)
+						, fStripDefault(SettingsOption_ContainerReadOnly)
 						, fStripDefault(SettingsOption_OSDependencies)
+						, fStripDefault(SettingsOption_MemoryLimitMB)
+						, fStripDefault(SettingsOption_CPULimit)
 						, fStripDefault(SettingsOption_VMImage)
 						, fStripDefault(SettingsOption_VMBackend)
 						, fStripDefault(fg_VMCPUCountOption())
@@ -212,10 +294,12 @@ namespace NMib::NCloud::NAppManager
 						{
 							"Names"_o= _o["--delete-application-data"]
 							, "Default"_o= false
-							, "Description"_o= "Delete the storage of the environment, with the application data of a VM environment and the\n"
+							, "Description"_o= "Delete the storage of the environment, with the application data of a container or VM environment and the\n"
 							"files that removed applications kept there. Without it the storage is kept, and an environment added later\n"
 							"with the same name and parent application uses it. The VM image bundle, with the system\n"
-							"disk the guest wrote, is kept either way."
+							"disk the guest wrote, is kept either way. The container of a container environment is removed either way, with\n"
+							"the changes in its file system outside the storage, like installed OS updates. Docker keeps the volumes that\n"
+							"its image declares either way."
 						}
 					}
 				}
@@ -239,6 +323,12 @@ namespace NMib::NCloud::NAppManager
 							, "Type"_o= ""
 							, "Default"_o= ""
 							, "Description"_o= "Limit the list to this environment."
+						}
+						, "Verbose?"_o=
+						{
+							"Names"_o= _o["--verbose"]
+							, "Default"_o= false
+							, "Description"_o= "Show more details."
 						}
 						, CTableRenderHelper::fs_OutputTypeOption()
 					}
@@ -298,6 +388,51 @@ namespace NMib::NCloud::NAppManager
 				, [this](CEJsonSorted &&_Params, NStorage::TCSharedPointer<CCommandLineControl> &&_pCommandLine)
 				{
 					return fp_CommandLine_RestartEnvironment(fg_Move(_Params), fg_Move(_pCommandLine));
+				}
+			)
+		;
+
+		o_Section.f_RegisterCommand
+			(
+				{
+					"Names"_o= _o["--environment-pull"]
+					, "Description"_o= "Pulls the newest container image for the environment and recreates the container from it.\n"
+					"This resets changes made inside the container filesystem, including packages installed by an\n"
+					"agent inside it; data in the mounted storage is unaffected. The environment is restarted\n"
+					"when it was running. Docker on Linux keeps the replaced image until 'docker image prune' removes it."
+					, "Options"_o=
+					{
+						fg_NameOption()
+					}
+				}
+				, [this](CEJsonSorted &&_Params, NStorage::TCSharedPointer<CCommandLineControl> &&_pCommandLine)
+				{
+					return fp_CommandLine_PullEnvironment(fg_Move(_Params), fg_Move(_pCommandLine));
+				}
+			)
+		;
+
+		o_Section.f_RegisterCommand
+			(
+				{
+					"Names"_o= _o["--environment-bash"]
+					, "Description"_o= "Print the runtime command for opening an interactive shell inside the environment's container.\n"
+					"Use `sudo ./AppManager --environment-bash --name Name` to print it. Quote arguments containing spaces or shell metacharacters before running it."
+					, "Options"_o=
+					{
+						fg_NameOption()
+						, "Shell?"_o=
+						{
+							"Names"_o= _o["--shell"]
+							, "Type"_o= ""
+							, "Default"_o= "/bin/bash"
+							, "Description"_o= "Shell executable inside the container."
+						}
+					}
+				}
+				, [this](CEJsonSorted &&_Params, NStorage::TCSharedPointer<CCommandLineControl> &&_pCommandLine)
+				{
+					return fp_CommandLine_EnvironmentBash(fg_Move(_Params), fg_Move(_pCommandLine));
 				}
 			)
 		;
@@ -476,7 +611,7 @@ namespace NMib::NCloud::NAppManager
 
 	void CAppManagerActor::fp_BuildCommandLine_Environments(CDistributedAppCommandLineSpecification &o_CommandLine)
 	{
-		auto EnvironmentManagement = o_CommandLine.f_AddSection("Environment Management", "Commands to manage AppManager launch environments (virtual machines).");
+		auto EnvironmentManagement = o_CommandLine.f_AddSection("Environment Management", "Commands to manage AppManager launch environments (containers and virtual machines).");
 
 		fp_BuildCommandLine_EnvironmentSettings(EnvironmentManagement);
 		fp_BuildCommandLine_EnvironmentOperations(EnvironmentManagement);

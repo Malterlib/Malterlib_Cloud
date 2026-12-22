@@ -12,6 +12,7 @@ namespace NMib::NCloud::NAppManager
 		: mp_pThis(_pThis)
 		, mp_HostID(_Deployment.m_EnvironmentHostID)
 		, mp_DataRoot(_Deployment.m_EnvironmentDataRoot)
+		, mp_bContainer(_Deployment.m_bEnvironmentContainer)
 	{
 		if (fg_IsDaemonRun())
 			fp_StartHostSocketForwarder();

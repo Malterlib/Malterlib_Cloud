@@ -75,6 +75,11 @@ namespace NMib::NCloud::NAppManager
 		return CEnvironmentLease(*this, &CEnvironment::m_nStorageRemovals);
 	}
 
+	CEnvironmentLease CEnvironment::f_HoldForRestart()
+	{
+		return CEnvironmentLease(*this, &CEnvironment::m_nRestartsPending);
+	}
+
 	CEnvironmentLease CEnvironment::f_HoldForStopWait()
 	{
 		return CEnvironmentLease(*this, &CEnvironment::m_nStopsWaitingForStart);

@@ -228,6 +228,8 @@ namespace NMib::NCloud::NAppManager
 
 		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Restarting environment '{}'", _pEnvironment->m_Name);
 
+		CEnvironmentLease RestartPending;
+
 		{
 			// Close admission and check again for work admitted after the first wait. The closure can end early if another stop begins.
 			pFileApplyClosure->f_CloseUpdateAdmission();
@@ -246,6 +248,8 @@ namespace NMib::NCloud::NAppManager
 			// request another restart once stopping is over.
 			ClearRestartPending.f_Clear();
 			_pEnvironment->m_bRestartWhenIdlePending = false;
+
+			RestartPending = _pEnvironment->f_HoldForRestart();
 
 			pFileApplyClosure->m_bEndsWithStop = false;
 
@@ -279,9 +283,11 @@ namespace NMib::NCloud::NAppManager
 
 		return _pEnvironment->f_RefusesFileApplies()
 			|| _pEnvironment->m_nStops != _nStops
+			|| _pEnvironment->m_bReplacingContainerAfterPull
 			|| _pEnvironment->m_bStoppedManually
 			|| f_EnvironmentWaitsForSettingsRestart(_pEnvironment)
 			|| !f_EnvironmentStorageReady(*_pEnvironment, StorageError, StorageSeverity)
+			|| (!_pEnvironment->f_IsStarted() && !f_EnvironmentMountsReady(*_pEnvironment, StorageError, StorageSeverity, nullptr))
 		;
 	}
 

@@ -255,7 +255,8 @@ namespace NMib::NCloud::NAppManager
 		co_return fg_Move(Preparation);
 	}
 
-	// For a Local agent, select pending grants by checking digests before sending the executable names.
+	// For a Local agent, select pending grants by checking digests before sending the executable names. For a container or VM agent,
+	// pass every declared low-port executable because ownership changes at launch can clear capabilities.
 	auto CAppManagerActor::CEnvironmentManager::fp_FindLowPortExecutablesToLaunch(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment)
 		-> TCFuture<TCVector<CStr>>
 	{
@@ -284,6 +285,14 @@ namespace NMib::NCloud::NAppManager
 					fg_Move(InstalledResult) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to read the low-port executables");
 			}
 #endif
+		}
+		else if (auto pLowPortExecutables = _pApplication->m_LastInstalledVersionInfo.m_ExtraInfo.f_GetMember("LowPortExecutables", EJsonType_Array))
+		{
+			for (auto &Executable : pLowPortExecutables->f_Array())
+			{
+				if (Executable.f_IsString())
+					LowPortExecutables.f_Insert(Executable.f_String());
+			}
 		}
 
 		co_return fg_Move(LowPortExecutables);

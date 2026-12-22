@@ -96,9 +96,16 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
+		bool bVolume = false;
 #ifdef DPlatformFamily_macOS
-		co_await (fg_PrepareEnvironmentDataVolume(mp_pThis->mp_Shutdown.f_Launcher(), mp_DataRoot) % "Failed to prepare the environment application storage");
-#else
+		if (!mp_bContainer)
+		{
+			bVolume = true;
+			co_await (fg_PrepareEnvironmentDataVolume(mp_pThis->mp_Shutdown.f_Launcher(), mp_DataRoot) % "Failed to prepare the environment application storage");
+		}
+#endif
+
+		if (!bVolume)
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
 
@@ -115,7 +122,6 @@ namespace NMib::NCloud::NAppManager
 				)
 			;
 		}
-#endif
 
 		bReady = true;
 

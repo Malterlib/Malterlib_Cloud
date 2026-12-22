@@ -51,7 +51,10 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> f_CheckApplicationDirectoryOwners(CStr _Application);
 		CStr f_CheckEnvironmentApplicationAccount(CStr const &_Application, CApplicationSettings const &_NewSettings);
 		CStr f_FindEnvironmentStoringDataInApplication(CStr const &_Application);
+		TCFuture<void> f_ReleaseNewEncryptedStorage(TCSharedPointer<CApplication> _pApplication);
+		TCFuture<CStr> f_GetContainerID(TCSharedPointer<CEnvironment> _pEnvironment);
 		bool f_EnvironmentStorageReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity);
+		bool f_EnvironmentMountsReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity, CApplication const *_pOpeningEncryption = nullptr);
 		CStr f_CheckEnvironmentStagingStorage(CEnvironment const &_Environment);
 		TCFuture<void> f_KillStaleAgents();
 		void f_AutoStartEnvironmentsAtStartup();
@@ -84,12 +87,15 @@ namespace NMib::NCloud::NAppManager
 		void f_AbortStarts();
 		TCFuture<void> f_DestroyInstances();
 		TCFuture<void> f_StopLateEnvironmentLaunch(CStr _Name, TCSharedPointer<CEnvironment> _pEnvironment, CStr _ErrorDescription);
+		TCFuture<void> f_PullEnvironment(CStr _Name, CCallingHostInfo _CallingHostInfo);
 		TCFuture<void> f_OnEnvironmentAgentConnected(TCSharedPointer<CEnvironment> _pEnvironment, TCDistributedActorInterface<CAppManagerEnvironmentInterface> _Interface);
 		void f_OnEnvironmentAgentDisconnected(TCSharedPointer<CEnvironment> const &_pEnvironment);
 		void f_OnEnvironmentAgentLost(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_Error);
 		TCFuture<void> f_ConfirmEnvironmentAppStart(TCSharedPointer<CApplication> _pApplication);
 		TCFuture<void> f_WaitForEnvironmentAgentConfiguration(TCSharedPointer<CEnvironment> _pEnvironment);
 		void f_OnEnvironmentApplicationStateChange(TCSharedPointer<CEnvironment> const &_pEnvironment, CAppManagerEnvironmentInterface::CApplicationStateChange const &_Change);
+		CContainerRuntime f_GetContainerRuntime();
+		CStr f_GetContainerName(CEnvironment const &_Environment);
 		bool f_EnvironmentWaitsForSettingsRestart(TCSharedPointer<CEnvironment> const &_pEnvironment);
 		bool f_EnvironmentRefusesUpdate(TCSharedPointer<CEnvironment> const &_pEnvironment, umint _nStops);
 		auto f_LaunchAppInEnvironment(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment, TCSharedPointer<CLaunchState> _pState)
@@ -121,7 +127,7 @@ namespace NMib::NCloud::NAppManager
 
 		struct CSettingsChangeAccess
 		{
-			CAppManagerInterface::EEnvironmentType m_QueriedType = CAppManagerInterface::EEnvironmentType_Local;
+			CAppManagerInterface::EEnvironmentType m_QueriedType = CAppManagerInterface::EEnvironmentType_Container;
 			bool m_bRequestsAutoStart = false;
 			bool m_bEnablesAutoStart = false; /// Permission for enabling automatic start was checked.
 		};
@@ -147,6 +153,7 @@ namespace NMib::NCloud::NAppManager
 		TCSharedPointer<CApplication> fp_FindInstalledOrAddingApplication(CStr const &_Application);
 		static bool fsp_IsInDirectory(CStr const &_Path, CStr const &_Directory);
 		CStr fp_GetEnvironmentAgentDirectory(CEnvironment const &_Environment);
+		CStr fp_GetEnvironmentDataDirectory(CEnvironment const &_Environment);
 		TCFuture<bool> fp_DeleteEnvironmentStorage(TCSharedPointer<CEnvironment> _pEnvironment);
 		CStr fp_CheckEnvironmentAccounts(CEnvironmentSettings const &_Settings);
 		auto fp_CheckSettingsChangeAccess
@@ -186,7 +193,15 @@ namespace NMib::NCloud::NAppManager
 		void fp_EndAutoStartDelayLater(TCSharedPointer<CEnvironment> const &_pEnvironment);
 		void fp_StopEnvironmentAfterFailedStart(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_Failure);
 		TCFuture<void> fp_SetEnvironmentStoppedManually(TCSharedPointer<CEnvironment> _pEnvironment, bool _bStoppedManually);
+		CContainerOptions fp_GetContainerOptions(CEnvironment const &_Environment);
+		CContainerDataOptions fp_GetContainerDataOptions(CEnvironment const &_Environment);
+		CContainerEnvironmentOptions fp_GetContainerEnvironmentOptions(CEnvironment const &_Environment);
+		TCActor<CContainerActor> fp_GetContainer(CEnvironment const &_Environment);
+		bool fp_HasRecordedContainer(CEnvironment const &_Environment);
+		TCFuture<bool> fp_DeleteContainerData(TCActor<CContainerDataActor> _Data);
 		bool fp_RefusesDataDeletion();
+		TCFuture<void> fp_StopEnvironmentContainer(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_KillEnvironmentContainer(TCSharedPointer<CEnvironment> _pEnvironment);
 		void fp_SendEnvironmentAgentConfig(CEnvironment &_Environment);
 		TCFuture<void> fp_WaitForPendingAgentConfigurations(TCSharedPointer<CEnvironment> _pEnvironment, TCOptional<fp64> _GuestDeferralsEnd = {});
 		CStr fp_GetAgentDeploymentSettings(CEnvironment const &_Environment);
@@ -196,6 +211,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_PrepareEnvironmentForStage(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CEnvironment> _pEnvironment);
 		CStr fp_CheckEnvironmentRemoval(CEnvironment const &_Environment, bool _bDeleteApplicationData);
 		TCFuture<void> fp_DeleteRemovedEnvironmentData(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_RemoveEnvironmentContainer(TCSharedPointer<CEnvironment> _pEnvironment);
 		bool fp_LeaveLaunchToStop(CApplication &_Application);
 		TCFuture<void> fp_WaitForPendingAppStop(TCSharedPointer<CApplication> _pApplication);
 		void fp_ClearStoppedEnvironmentApplications(TCSharedPointer<CEnvironment> const &_pEnvironment);
@@ -214,6 +230,8 @@ namespace NMib::NCloud::NAppManager
 		;
 		bool fp_EnvironmentUsesRemoteStorage(CEnvironment const &_Environment);
 		CStr fp_FindEnvironmentSharingVMImage(CStr const &_Name, CEnvironmentSettings const &_Settings);
+		TCFuture<void> fp_ReplaceContainerAfterPull(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> fp_RemoveEnvironmentDataVolume(TCSharedPointer<CEnvironment> _pEnvironment);
 
 		CAppManagerActor *mp_pThis;
 		TCSet<CStr> mp_RemovingEnvironmentNames; /// Names held after erasing their entries until removal exits. Permission cleanup can still be pending.

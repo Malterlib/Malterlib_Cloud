@@ -76,6 +76,7 @@ namespace NMib::NCloud::NAppManager
 		;
 #ifdef DPlatformFamily_Linux
 		static void fsp_SetLowPortExecutableCapabilities(CStr const &_Directory, TCVector<CStr> const &_LowPortExecutables);
+		static TCVector<CStr> fsp_LowPortExecutables(CStr const &_VersionExtraInfo);
 #endif
 		static TCFuture<void> fsp_DeleteStageDirectory(CStr _StageDirectory);
 
@@ -93,8 +94,9 @@ namespace NMib::NCloud::NAppManager
 
 		CAppManagerActor *mp_pThis;
 
-		CStr mp_HostID;   /// The host ID of the AppManager that deployed the agent.
-		CStr mp_DataRoot; /// The root of the application storage that the environment manages, empty without one.
+		CStr mp_HostID;             /// The host ID of the AppManager that deployed the agent.
+		CStr mp_DataRoot;           /// The root of the application storage that the environment manages, empty without one.
+		bool mp_bContainer = false; /// A container uses the kernel of its host or outer VM.
 
 		TCDistributedActorInstance<CInterface> mp_Interface;
 		TCTrustedActorSubscription<CAppManagerEnvironmentHostInterface> mp_HostActors;

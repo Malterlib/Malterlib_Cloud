@@ -208,6 +208,32 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 	}
+
+	TCVector<CStr> CAppManagerActor::CEnvironmentAgentRole::fsp_LowPortExecutables(CStr const &_VersionExtraInfo)
+	{
+		if (_VersionExtraInfo.f_IsEmpty())
+			return {};
+
+		TCVector<CStr> Executables;
+		try
+		{
+			CEJsonSorted ExtraInfo = CEJsonSorted::fs_FromString(_VersionExtraInfo);
+			if (auto *pLowPortExecutables = ExtraInfo.f_GetMember("LowPortExecutables", EJsonType_Array))
+			{
+				for (auto &Executable : pLowPortExecutables->f_Array())
+				{
+					if (Executable.f_IsString())
+						Executables.f_Insert(Executable.f_String());
+				}
+			}
+		}
+		catch (CException const &_Exception)
+		{
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to read the low port executables of the version: {}", _Exception);
+		}
+
+		return Executables;
+	}
 #endif
 
 	void CAppManagerActor::CEnvironmentAgentRole::fsp_CheckStagedApplicationFiles(CStr const &_StageID, bool _bFailOnExisting, CStr const &_Directory)
@@ -258,6 +284,10 @@ namespace NMib::NCloud::NAppManager
 		CStr Group = _pUniqueUserGroup->f_GetGroup(Settings.m_RunAsGroup);
 
 		fsp_ReplaceWithStagedFiles(_Apply, _Directory, User, Group);
+
+#ifdef DPlatformFamily_Linux
+		fsp_SetLowPortExecutableCapabilities(_Directory, fsp_LowPortExecutables(_Apply.m_VersionExtraInfo));
+#endif
 
 		// Keep private directories within the application's own storage when preparing a replacement.
 		fg_AppManager_CreateApplicationDirectory(_Directory, ".home");

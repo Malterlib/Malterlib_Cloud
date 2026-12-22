@@ -12,26 +12,39 @@ namespace NMib::NCloud::NAppManager
 {
 	enum EEnvironmentSetting
 	{
-		EEnvironmentSetting_None                = 0
-		, EEnvironmentSetting_Type              = DMibBit(0)
-		, EEnvironmentSetting_AgentApplication  = DMibBit(1)
-		, EEnvironmentSetting_AutoStart         = DMibBit(2)
-		, EEnvironmentSetting_ParentApplication = DMibBit(3)
-		, EEnvironmentSetting_OSDependencies    = DMibBit(4)
-		, EEnvironmentSetting_VMImage           = DMibBit(5)
-		, EEnvironmentSetting_VMBackend         = DMibBit(6)
-		, EEnvironmentSetting_VMCPUCount        = DMibBit(7)
-		, EEnvironmentSetting_VMMemoryMB        = DMibBit(8)
-		, EEnvironmentSetting_VMDataDiskGB      = DMibBit(9)
+		EEnvironmentSetting_None                      = 0
+		, EEnvironmentSetting_Type                    = DMibBit(0)
+		, EEnvironmentSetting_AgentApplication        = DMibBit(1)
+		, EEnvironmentSetting_AutoStart               = DMibBit(2)
+		, EEnvironmentSetting_ParentApplication       = DMibBit(3)
+		, EEnvironmentSetting_OSDependencies          = DMibBit(4)
+		, EEnvironmentSetting_VMImage                 = DMibBit(5)
+		, EEnvironmentSetting_VMBackend               = DMibBit(6)
+		, EEnvironmentSetting_VMCPUCount              = DMibBit(7)
+		, EEnvironmentSetting_VMMemoryMB              = DMibBit(8)
+		, EEnvironmentSetting_VMDataDiskGB            = DMibBit(9)
+		, EEnvironmentSetting_ContainerImage          = DMibBit(11)
+		, EEnvironmentSetting_ContainerNetwork        = DMibBit(12)
+		, EEnvironmentSetting_ContainerExtraMounts    = DMibBit(13)
+		, EEnvironmentSetting_ContainerExtraArguments = DMibBit(14)
+		, EEnvironmentSetting_MemoryLimit             = DMibBit(15)
+		, EEnvironmentSetting_CPULimit                = DMibBit(16)
+		, EEnvironmentSetting_ContainerReadOnly       = DMibBit(17)
 	};
 
 	struct CEnvironmentTraits
 	{
 		CStr m_GuestPlatform;
 		CStr m_GuestDataRoot;
-		bool m_bRunsInGuest = false; /// Runs in a VM, with deadlines for host waits.
+		bool m_bRunsInGuest = false;        /// Runs in a container or VM, with deadlines for host waits.
+		bool m_bReportsMounts = false;      /// Records the host paths that the running environment keeps busy.
+		bool m_bHasImagePull = false;
+		bool m_bHasShell = false;
 		bool m_bHasWindow = false;
+		bool m_bHasContainer = false;       /// Runs in a container of a container runtime, which can outlive the AppManager.
 		bool m_bHasMachineBundle = false;
+		bool m_bReadOnlyRoot = false;       /// Can't install packages.
+		bool m_bAgentKeepsLaunchID = false; /// The agent registers with the launch ID of its installation instead of one per launch or container.
 		bool m_bAgentShutsDownMachine = false;
 	};
 
@@ -47,9 +60,18 @@ namespace NMib::NCloud::NAppManager
 		bool f_Validate(CStr &o_Error) const;
 		void f_AddPermissionQueries(NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> &o_Permissions, EEnvironmentSetting _ChangedSettings, EEnvironmentType _Type) const;
 
-		EEnvironmentType m_Type = CAppManagerInterface::EEnvironmentType_Local;
+		EEnvironmentType m_Type = CAppManagerInterface::EEnvironmentType_Container;
 		CStr m_AgentApplication;
 		CStr m_ParentApplication; /// Stores the environment under this application's directory, which can be encrypted.
+
+		CStr m_ContainerImage;
+		CStr m_ContainerNetwork;
+		TCMap<CStr, CStr> m_ContainerExtraMounts;
+		TCVector<CStr> m_ContainerExtraArguments;
+
+		uint64 m_MemoryLimitMB = 0;
+		fp64 m_CPULimit = 0.0;
+		bool m_bContainerReadOnly = false; /// A read-only root still has a writable /tmp tmpfs.
 
 		CStr m_VMImage;
 		CStr m_VMBackend;

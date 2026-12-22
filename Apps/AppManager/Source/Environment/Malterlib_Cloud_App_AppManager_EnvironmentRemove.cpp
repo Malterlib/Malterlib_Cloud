@@ -27,6 +27,10 @@ namespace NMib::NCloud::NAppManager
 		if (_Environment.m_bRemoving)
 			return fg_Format("Environment '{}' is already being removed", _Environment.m_Name);
 
+		// Refuse removal during a replacement that can still act on the container name.
+		if (_Environment.m_bReplacingContainerAfterPull)
+			return fg_Format("Environment '{}' is being replaced after a pull", _Environment.m_Name);
+
 		// Check both leases because downloads can hold host staging storage before an add reserves its install.
 		if (_Environment.m_nPendingInstalls || _Environment.m_nHostStagings)
 			return fg_Format("Applications are being installed in environment '{}'", _Environment.m_Name);
@@ -34,7 +38,7 @@ namespace NMib::NCloud::NAppManager
 		if (_Environment.m_bWindowOpen)
 			return fg_Format("Close the window of environment '{}' before removing it", _Environment.m_Name);
 
-		// Keep the data-removal flag until deletion succeeds.
+		// Keep the data-removal flag until deletion succeeds. A runtime can continue removing a named volume after its client exits.
 		if (_Environment.m_bDataRemovalStarted && !_bDeleteApplicationData)
 			return fg_Format("A removal of environment '{}' deleted part of its data. Remove it again with --delete-application-data.", _Environment.m_Name);
 
@@ -43,11 +47,16 @@ namespace NMib::NCloud::NAppManager
 
 	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_DeleteRemovedEnvironmentData(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
+		bool bContainer = _pEnvironment->m_Settings.f_Traits().m_bHasContainer;
+
 		auto fStopping = [this]
 			{
 				return mp_pThis->mp_State.m_bStoppingApp;
 			}
 		;
+
+		if (bContainer && !fStopping())
+			co_await fp_RemoveEnvironmentDataVolume(_pEnvironment);
 
 		bool bStorageDeleted = co_await fp_RunEnvironmentDataDeletion
 			(
@@ -152,6 +161,8 @@ namespace NMib::NCloud::NAppManager
 			)
 		;
 
+		bool bContainer = pEnvironment->m_Settings.f_Traits().m_bHasContainer;
+
 		// Require the encrypted parent to be open, and keep it open until the data is deleted. The files would remain in closed storage.
 		CEnvironmentLease StorageUse;
 		if (_bDeleteApplicationData)
@@ -165,6 +176,11 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
+
+		if (bContainer)
+			co_await (fp_RemoveEnvironmentContainer(pEnvironment) % "Failed to remove the container" % Auditor);
+
+		bool bEarlierDataRemoval = pEnvironment->m_bDataRemovalStarted;
 
 		if (_bDeleteApplicationData)
 		{
@@ -183,6 +199,38 @@ namespace NMib::NCloud::NAppManager
 					<< _Name
 				)
 			;
+		}
+
+		// Remove the old cleanup container before dropping the environment record and its start guard.
+		if (bContainer && bEarlierDataRemoval)
+		{
+			co_await
+				(
+					fp_GetContainer(*pEnvironment)(&CContainerActor::f_RemoveNamed, fp_GetContainerDataOptions(*pEnvironment).m_CleanupContainerName)
+					% "Failed to remove the container deleting the data"
+					% Auditor
+				)
+			;
+		}
+
+		// Save before dropping the environment so that a failed removal can be repeated
+		if (auto *pEnvironmentsState = mp_pThis->mp_State.m_StateDatabase.m_Data.f_GetMember("Environments"))
+		{
+			if (pEnvironmentsState->f_GetMember(_Name))
+				pEnvironmentsState->f_RemoveMember(_Name);
+		}
+
+		pEnvironment->m_bRemovedFromState = true;
+		auto SaveResult = co_await mp_pThis->mp_State.m_StateDatabase.f_Save().f_Wrap();
+		if (!SaveResult)
+		{
+			pEnvironment->m_bRemovedFromState = false;
+			fp_WriteEnvironmentJson(*pEnvironment);
+
+			// Another save can have stored the removal meanwhile
+			mp_pThis->mp_State.m_StateDatabase.f_Save() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to save the restored environment state");
+
+			co_return Auditor.f_Exception("Failed to save state: {}"_f << SaveResult.f_GetExceptionStr());
 		}
 
 		// Publish a final status before removing the environment because the sensor retains its last report.
@@ -247,11 +295,6 @@ namespace NMib::NCloud::NAppManager
 		co_await (fp_UpdateEnvironmentJson(_pEnvironment) % "Failed to save environment state");
 
 		co_return false;
-	}
-
-	bool CAppManagerActor::CEnvironmentManager::fp_RefusesDataDeletion()
-	{
-		return mp_pThis->mp_State.m_bStoppingApp || mp_pThis->mp_Shutdown.f_RefusesLaunches();
 	}
 
 	// Delete host-owned environment storage after stopping the instance.

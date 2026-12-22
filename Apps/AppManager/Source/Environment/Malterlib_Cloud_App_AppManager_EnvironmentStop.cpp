@@ -196,6 +196,17 @@ namespace NMib::NCloud::NAppManager
 		// client-owned VM to its session.
 		co_await fp_StopEnvironmentInstance(_pEnvironment, bGuestShutdown);
 
+		// Keep the stopped container so its writable layer survives a later reuse.
+		{
+			auto StopResult = co_await fp_StopEnvironmentContainer(_pEnvironment).f_Wrap();
+			if (!StopResult)
+			{
+				StopError = StopResult.f_GetExceptionStr();
+				_pEnvironment->f_SetStatus(StopError, CAppManagerInterface::EStatusSeverity_Error);
+				co_return StopResult.f_GetException();
+			}
+		}
+
 		if (bWindowGuestShutdownFailed && _pEnvironment->m_bWindowOpen)
 		{
 			StopError = "The virtual machine of environment '{}' runs in a window and did not shut down. Close the window to stop it."_f << _pEnvironment->m_Name;
@@ -316,6 +327,9 @@ namespace NMib::NCloud::NAppManager
 		for (auto &HostID : HostIDs)
 			mp_pThis->mp_State.m_DistributionManager(&CActorDistributionManager::f_KickHost, HostID) > Disconnects;
 
+		// A container that survives termination can still hold encrypted storage open when the application tries to close it.
+		co_await fp_KillEnvironmentContainer(_pEnvironment).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to kill environment container");
+
 		if (_pEnvironment->m_Actor)
 		{
 			co_await fg_TempCopy(_pEnvironment->m_Actor)(&CEnvironmentActor::f_ForceStop).f_Wrap()
@@ -362,9 +376,15 @@ namespace NMib::NCloud::NAppManager
 	{
 		for (auto &pEnvironment : m_Environments)
 		{
+			// A container that survived AppManager can reconnect without a corresponding instance actor. Include it in force-stop.
+			bool bContainerRuns
+				= pEnvironment->m_Settings.f_Traits().m_bHasContainer
+				&& (pEnvironment->m_AgentInterface || pEnvironment->m_bStarted || pEnvironment->m_bStarting || pEnvironment->m_bStopping)
+			;
+
 			if (pEnvironment->m_bForceStopping)
 				pEnvironment->m_OnForceStopFinished.f_Insert().f_Future() > o_ForceStops;
-			else if (pEnvironment->m_Actor)
+			else if (pEnvironment->m_Actor || bContainerRuns)
 				fp_ForceStopGuestEnvironment(pEnvironment) > o_ForceStops;
 		}
 	}

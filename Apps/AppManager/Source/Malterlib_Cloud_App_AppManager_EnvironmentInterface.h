@@ -133,6 +133,7 @@ namespace NMib::NCloud::NAppManager
 			NStr::CStr m_RunAsGroup;
 			bool m_bRunAsUserHasShell = false;
 			bool m_bFailOnExisting = false;              /// When set, only TempVersion, lost+found, .home and .tmp may already exist.
+			NStr::CStr m_VersionExtraInfo;               /// Encoded metadata for platform-specific installation, such as low-port capabilities.
 		};
 
 		struct CApplicationStateChange

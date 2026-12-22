@@ -196,8 +196,9 @@ namespace NMib::NCloud::NAppManager
 			{
 				"Names"_o= _o["--launch-environment"]
 				, "Type"_o= ""
-				, "Description"_o= "Launch the application inside the named environment (a virtual machine managed by this AppManager).\n"
-				"Set to an empty string to launch directly on the host (the default). See --environment-add."
+				, "Description"_o= "Launch the application inside the named environment (a container or virtual machine managed by this AppManager).\n"
+				"Set to an empty string to launch directly on the host (the default). See --environment-add.\n"
+				"An installed application can only move between the host and Local environments. To move it into or out of a container or virtual machine, remove it and add it again."
 			}
 		;
 		auto SettingsOption_DistributedApp = "DistributedApp?"_o=

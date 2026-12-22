@@ -24,6 +24,12 @@ namespace NMib::NCloud::NAppManager
 				fp_OnStateChange(_State);
 			}
 		;
+		Launch.m_Params.m_fOnOutput = [this](EProcessLaunchOutputType _OutputType, CStr const &_Output)
+			{
+				if (_OutputType == EProcessLaunchOutputType_StdErr)
+					fp_OnErrorOutput(_Output);
+			}
+		;
 
 		Launch.m_ToLog = CProcessLaunchActor::ELogFlag_All;
 		if (mp_Options.m_bLogLaunchesToStdErr)
@@ -31,6 +37,7 @@ namespace NMib::NCloud::NAppManager
 		Launch.m_LogName = "Environment/{}/Agent"_f << mp_Options.m_Config.m_Name;
 
 		mp_bFinished = false;
+		mp_ErrorOutput.f_Clear();
 		mp_Launch = fg_ConstructActor<CDistributedAppInterfaceLaunchActor>
 			(
 				_AgentAddress
@@ -51,6 +58,7 @@ namespace NMib::NCloud::NAppManager
 				, "Environment/{}"_f << mp_Options.m_Config.m_Name
 				, _Launch.m_LaunchID
 				, false
+				, _Launch.m_RequestTicketMagic
 			)
 		;
 
@@ -66,6 +74,14 @@ namespace NMib::NCloud::NAppManager
 		mp_LaunchSubscription = fg_Move(*Subscription);
 
 		co_return {};
+	}
+
+	TCFuture<void> CEnvironmentAgentProcess::f_WaitForExit(fp64 _Timeout)
+	{
+		if (!mp_Launch || mp_bFinished)
+			co_return {};
+
+		co_return co_await mp_OnFinished.f_Insert().f_Future().f_Timeout(_Timeout, "Timed out waiting for the environment agent client to exit");
 	}
 
 	TCFuture<void> CEnvironmentAgentProcess::f_Stop()
@@ -112,6 +128,28 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+	bool CEnvironmentAgentProcess::f_IsLaunched() const
+	{
+		return !!mp_Launch;
+	}
+
+	void CEnvironmentAgentProcess::fp_OnErrorOutput(CStr const &_Output)
+	{
+		constexpr aint c_MaxLength = 2048;
+
+		mp_ErrorOutput += _Output;
+
+		aint iStart = mp_ErrorOutput.f_GetLen() - c_MaxLength;
+		if (iStart <= 0)
+			return;
+
+		// Skip continuation bytes when truncating the tail so it starts on a UTF-8 character boundary.
+		while (iStart < mp_ErrorOutput.f_GetLen() && (uint8(mp_ErrorOutput.f_GetStr()[iStart]) & 0xC0) == 0x80)
+			++iStart;
+
+		mp_ErrorOutput = mp_ErrorOutput.f_Extract(iStart);
+	}
+
 	void CEnvironmentAgentProcess::fp_OnStateChange(CProcessLaunchStateChangeVariant const &_State)
 	{
 		CStr Error;
@@ -119,11 +157,23 @@ namespace NMib::NCloud::NAppManager
 		{
 		case NProcess::EProcessLaunchState_Launched: return;
 		case NProcess::EProcessLaunchState_LaunchFailed: Error = "Failed to start the environment launch process: {}"_f << _State.f_Get<NProcess::EProcessLaunchState_LaunchFailed>(); break;
-		case NProcess::EProcessLaunchState_Exited: Error = "Agent exited with {}"_f << _State.f_Get<NProcess::EProcessLaunchState_Exited>(); break;
+		case NProcess::EProcessLaunchState_Exited:
+			{
+				auto ExitCode = _State.f_Get<NProcess::EProcessLaunchState_Exited>();
+				Error = "Environment launch process exited with status {}"_f << ExitCode;
+
+				if (CStr ErrorOutput = mp_ErrorOutput.f_Trim(); ExitCode != 0 && !ErrorOutput.f_IsEmpty())
+					Error += ": {}"_f << fg_AppManager_SanitizeGuestError(ErrorOutput, 16 * 1024);
+			}
+			break;
 		}
 
 		mp_Options.m_Events.m_fOnExited(Error) > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to report the exit of an environment agent");
 
 		mp_bFinished = true;
+
+		auto Waiters = fg_Move(mp_OnFinished);
+		for (auto &Promise : Waiters)
+			Promise.f_SetResult();
 	}
 }
