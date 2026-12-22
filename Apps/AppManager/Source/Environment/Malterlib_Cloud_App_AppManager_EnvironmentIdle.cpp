@@ -146,21 +146,20 @@ namespace NMib::NCloud::NAppManager
 		if (_pEnvironment->m_bWindowOpen)
 			co_return DMibErrorInstance("Environment '{}' is open in a window. Close the window, and start the environment if it doesn't start by itself."_f << _pEnvironment->m_Name);
 
-		// Restarts that are requested while this one waits join it.
-		if (_pEnvironment->m_bRestartWhenIdlePending)
+		// Coalesce restart requests while waiting for idle. A later stop supersedes the pending restart when it next checks its stop
+		// sequence.
+		umint nStops = _pEnvironment->m_nStops;
+		if (_pEnvironment->m_RestartWhenIdlePending && *_pEnvironment->m_RestartWhenIdlePending == nStops)
 			co_return {};
 
-		_pEnvironment->m_bRestartWhenIdlePending = true;
-		auto ClearRestartPending = g_OnScopeExit / [_pEnvironment]
+		_pEnvironment->m_RestartWhenIdlePending = nStops;
+		auto ClearRestartPending = g_OnScopeExit / [_pEnvironment, nStops]
 			{
-				_pEnvironment->m_bRestartWhenIdlePending = false;
+				if (_pEnvironment->m_RestartWhenIdlePending && *_pEnvironment->m_RestartWhenIdlePending == nStops)
+					_pEnvironment->m_RestartWhenIdlePending.f_Clear();
 			}
 		;
 
-		// A manual restart takes over the pending restart. A manual stop, window session, removal or AppManager shutdown cancels it, since the
-		// shutdown stops the environment itself. A manual stop cancels it from its start, before it marks the environment stopped manually, also one
-		// that was pending when the restart was requested. A settings change while the restart waits doesn't cancel it.
-		umint nStops = _pEnvironment->m_nStops;
 		umint nManualStopRequests = _pEnvironment->m_nManualStopRequests;
 		auto fSuperseded = [&]
 			{
@@ -252,7 +251,7 @@ namespace NMib::NCloud::NAppManager
 			// Coalesce requests that arrive before the stop. Clear the pending restart when the stop starts, so a later agent update can
 			// request another restart once stopping is over.
 			ClearRestartPending.f_Clear();
-			_pEnvironment->m_bRestartWhenIdlePending = false;
+			_pEnvironment->m_RestartWhenIdlePending.f_Clear();
 
 			RestartPending = _pEnvironment->f_HoldForRestart();
 

@@ -30,6 +30,7 @@ namespace NMib::NCloud::NAppManager
 			template <typename tf_CStream>
 			void f_Stream(tf_CStream &_Stream);
 
+			NStr::CStr m_AutoUpdateConfig;                                                         /// The host's AutoUpdate object encoded as EJSON. Empty selects monitoring only.
 			NContainer::TCMap<NStr::CStr, NContainer::TCVector<NStr::CStr>> m_OSDependencies;      /// Maps OS selectors to the environment packages required before launches.
 			NContainer::TCMap<NStr::CStr, NContainer::TCVector<NStr::CStr>> m_AgentOSDependencies; /// Maps OS selectors to the dependencies of the agent's own application.
 		};
@@ -188,6 +189,8 @@ namespace NMib::NCloud::NAppManager
 		virtual NConcurrency::TCFuture<NStr::CStr> f_RequestApplicationConnectionTicket(NStr::CStr _LaunchID) = 0;
 
 		virtual NConcurrency::TCFuture<void> f_ReportEnvironmentUpdateState(bool _bUpdating, NStr::CStr _Description) = 0;
+
+		virtual NConcurrency::TCFuture<void> f_RequestEnvironmentRestart(NStr::CStr _Reason) = 0;
 
 		static constexpr ch8 const *mc_pDefaultNamespace = "com.malterlib/Cloud/AppManagerEnvironmentHost";
 	};

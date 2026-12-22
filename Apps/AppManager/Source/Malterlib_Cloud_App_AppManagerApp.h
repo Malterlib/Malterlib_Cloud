@@ -77,6 +77,8 @@ namespace NMib::NCloud
 		bool m_bFinished = false;
 	};
 
+	NStr::CStr fg_AppManager_EnvironmentAgentAutoUpdateConfig(bool _bAgentPatchesOS, NEncoding::CEJsonSortedYaml const &_HostConfig);
+	bool fg_AppManager_EnvironmentAgentAutomaticReboot(bool _bAgentPatchesOS, NEncoding::CEJsonSortedYaml const &_HostConfig);
 	NStr::CStr fg_AppManager_SanitizeGuestText(NStr::CStr const &_Text, umint _MaxLength);
 	NStr::CStr fg_AppManager_SanitizeGuestError(NStr::CStr const &_Error, umint _MaxLength);
 

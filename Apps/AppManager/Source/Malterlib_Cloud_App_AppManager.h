@@ -184,6 +184,7 @@ namespace NMib::NCloud::NAppManager
 			TCFuture<void> f_ReportApplicationState(CAppManagerEnvironmentInterface::CApplicationStateChange _Change) override;
 			TCFuture<CStr> f_RequestApplicationConnectionTicket(CStr _LaunchID) override;
 			TCFuture<void> f_ReportEnvironmentUpdateState(bool _bUpdating, CStr _Description) override;
+			TCFuture<void> f_RequestEnvironmentRestart(CStr _Reason) override;
 
 			DMibDelegatedActorImplementation(CAppManagerActor);
 		};

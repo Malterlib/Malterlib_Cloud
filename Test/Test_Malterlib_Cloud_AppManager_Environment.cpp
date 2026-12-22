@@ -21,6 +21,15 @@ namespace
 {
 	fp64 g_Timeout = 120.0 * NMib::NTest::gc_TimeoutMultiplier;
 
+	bool fg_AgentPatchesOS(NMib::NCloud::CAppManagerInterface::EEnvironmentType _Type, bool _bReadOnly)
+	{
+		NMib::NCloud::NAppManager::CEnvironmentSettings Settings;
+		Settings.m_Type = _Type;
+		Settings.m_bContainerReadOnly = _bReadOnly;
+
+		return Settings.f_Traits().m_bAgentPatchesOS;
+	}
+
 #ifdef DPlatformFamily_macOS
 	// Returns the size of the last APFS container in the partitions of a disk image, or 0 without one.
 	uint64 fg_GetAPFSContainerSize(CStr const &_ImagePath)
@@ -4738,6 +4747,61 @@ void CAppManager_Environment_Tests::f_DoTests()
 		DMibExpect(fg_AppManager_SanitizeGuestError("ab\x1B" "defgh", 8), ==, "ab?defgh");
 		DMibExpect(fg_AppManager_SanitizeGuestError("ab\x1B" "defghij\x1Blm", 8), ==, "ab\n...\nhij?lm");
 		DMibExpect(fg_AppManager_SanitizeGuestError("abcdef\xC3\xA5" "12345", 8), ==, "ab\n...\n12345");
+	};
+
+	DMibTestSuite("Agent AutoUpdate Config")
+	{
+		CEJsonSortedYaml HostConfig;
+		HostConfig["AutoUpdate"]["SecurityUpdates"] = true;
+		HostConfig["AutoUpdate"]["AutomaticReboot"] = true;
+
+		{
+			DMibTestPath("Container");
+
+			CStr Config = fg_AppManager_EnvironmentAgentAutoUpdateConfig(fg_AgentPatchesOS(CAppManagerInterface::EEnvironmentType_Container, false), HostConfig);
+			DMibAssertFalse(Config.f_IsEmpty());
+
+			auto Json = CEJsonSorted::fs_FromString(Config);
+			DMibExpectTrue(Json.f_GetMemberValue("SecurityUpdates", false).f_Boolean());
+			DMibExpectTrue(Json.f_GetMemberValue("AutomaticReboot", false).f_Boolean());
+		}
+
+		{
+			DMibTestPath("VM");
+			DMibExpectFalse(fg_AppManager_EnvironmentAgentAutoUpdateConfig(fg_AgentPatchesOS(CAppManagerInterface::EEnvironmentType_VM, false), HostConfig).f_IsEmpty());
+		}
+
+		{
+			DMibTestPath("Local");
+			DMibExpectTrue(fg_AppManager_EnvironmentAgentAutoUpdateConfig(fg_AgentPatchesOS(CAppManagerInterface::EEnvironmentType_Local, false), HostConfig).f_IsEmpty());
+		}
+
+		{
+			DMibTestPath("Read Only Container");
+			DMibExpectTrue(fg_AppManager_EnvironmentAgentAutoUpdateConfig(fg_AgentPatchesOS(CAppManagerInterface::EEnvironmentType_Container, true), HostConfig).f_IsEmpty());
+		}
+
+		{
+			DMibTestPath("No AutoUpdate");
+			DMibExpectTrue(fg_AppManager_EnvironmentAgentAutoUpdateConfig(fg_AgentPatchesOS(CAppManagerInterface::EEnvironmentType_Container, false), CEJsonSortedYaml()).f_IsEmpty());
+		}
+	};
+
+	DMibTestSuite("Agent Automatic Reboot")
+	{
+		CEJsonSortedYaml RebootConfig;
+		RebootConfig["AutoUpdate"]["SecurityUpdates"] = true;
+		RebootConfig["AutoUpdate"]["AutomaticReboot"] = true;
+
+		CEJsonSortedYaml NoRebootConfig;
+		NoRebootConfig["AutoUpdate"]["SecurityUpdates"] = true;
+
+		DMibExpectTrue(fg_AppManager_EnvironmentAgentAutomaticReboot(fg_AgentPatchesOS(CAppManagerInterface::EEnvironmentType_Container, false), RebootConfig));
+		DMibExpectTrue(fg_AppManager_EnvironmentAgentAutomaticReboot(fg_AgentPatchesOS(CAppManagerInterface::EEnvironmentType_VM, false), RebootConfig));
+		DMibExpectFalse(fg_AppManager_EnvironmentAgentAutomaticReboot(fg_AgentPatchesOS(CAppManagerInterface::EEnvironmentType_Container, true), RebootConfig));
+		DMibExpectFalse(fg_AppManager_EnvironmentAgentAutomaticReboot(fg_AgentPatchesOS(CAppManagerInterface::EEnvironmentType_Local, false), RebootConfig));
+		DMibExpectFalse(fg_AppManager_EnvironmentAgentAutomaticReboot(fg_AgentPatchesOS(CAppManagerInterface::EEnvironmentType_Container, false), NoRebootConfig));
+		DMibExpectFalse(fg_AppManager_EnvironmentAgentAutomaticReboot(fg_AgentPatchesOS(CAppManagerInterface::EEnvironmentType_VM, false), CEJsonSortedYaml()));
 	};
 
 #ifndef DPlatformFamily_Windows

@@ -254,4 +254,36 @@ namespace NMib::NCloud::NAppManager
 
 		co_return {};
 	}
+
+	TCFuture<void> CAppManagerActor::CAppManagerEnvironmentHostInterfaceImplementation::f_RequestEnvironmentRestart(CStr _Reason)
+	{
+		auto pThis = m_pThis;
+
+		auto pEnvironment = pThis->mp_pEnvironmentManager->f_EnvironmentFromHostID(fg_GetCallingHostInfo().f_GetRealHostID());
+		if (!pEnvironment)
+			co_return DErrorInstance("Environment agent not associated with your host");
+
+		// Check the current host setting on every request because the agent can still have an older configuration.
+		if (!fg_AppManager_EnvironmentAgentAutomaticReboot(pEnvironment->m_Settings.f_Traits().m_bAgentPatchesOS, pThis->mp_State.m_ConfigDatabase.m_Data))
+			co_return DErrorInstance("Automatic restarts are not enabled for this environment");
+
+		if (!pEnvironment->m_RestartWhenIdlePending || *pEnvironment->m_RestartWhenIdlePending != pEnvironment->m_nStops)
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Environment '{}' requested a restart: {}", pEnvironment->m_Name, fg_AppManager_SanitizeGuestText(_Reason, 256));
+
+		// Reply without waiting for the restart, which could close the agent's connection.
+		fg_CallSafe
+			(
+				TCFunctionMovable<TCFuture<void> ()>
+				(
+					[pThis, pEnvironment]() -> TCFuture<void>
+					{
+						co_return co_await pThis->mp_pEnvironmentManager->f_RestartEnvironmentWhenIdle(pEnvironment);
+					}
+				)
+			)
+			> fg_LogError("Malterlib/Cloud/AppManager", "Failed to restart environment after agent request")
+		;
+
+		co_return {};
+	}
 }

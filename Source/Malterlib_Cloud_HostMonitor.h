@@ -171,6 +171,11 @@ namespace NMib::NCloud
 			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> (bool _bPatching)> m_fOnPatchingChanged;
 			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> m_fCheckPatchingAdmitted;
 			EAutomaticUpdatesFlag m_AutomaticUpdateFlags = EAutomaticUpdatesFlag::mc_None;
+			bool m_bKernelManagedExternally = false; ///< Use the library-only needrestart check for an externally managed kernel.
+			bool m_bRefreshPackageIndexes = false;   ///< Refresh package indexes before checking pending updates.
+			bool m_bPatchCheckRequired = false;      ///< Missing apt-check makes pending patches unknown.
+			bool m_bRepairPackageManager = true;     ///< Check and repair interrupted dpkg work even without automatic upgrades.
+			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<NConcurrency::CActorSubscription> ()> m_fPackageManagerTurn; /// Acquire the package manager turn for index refresh.
 		};
 
 		struct [[nodiscard]] CInitResult
@@ -215,6 +220,8 @@ namespace NMib::NCloud
 
 		NStorage::TCUniquePointer<CInternal> mp_pInternal;
 	};
+
+	bool fg_HostMonitor_ParseAptCheck(NStr::CStr const &_Output, uint32 &o_nPatches, uint32 &o_nSecurityPatches);
 
 	struct CHostMonitorRebootSchedule
 	{

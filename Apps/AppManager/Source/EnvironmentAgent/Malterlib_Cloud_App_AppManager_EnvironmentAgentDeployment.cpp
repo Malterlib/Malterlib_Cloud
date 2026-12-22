@@ -23,6 +23,7 @@ namespace NMib::NCloud::NAppManager
 
 						Settings.m_bEnvironmentAgent = Json.f_GetMemberValue("EnvironmentAgent", false).f_Boolean();
 						Settings.m_bEnvironmentContainer = Json.f_GetMemberValue("EnvironmentContainer", false).f_Boolean();
+						Settings.m_bEnvironmentLocal = Json.f_GetMemberValue("EnvironmentLocal", false).f_Boolean();
 						if (auto *pValue = Json.f_GetMember("EnvironmentHostID", EJsonType_String))
 							Settings.m_EnvironmentHostID = pValue->f_String();
 						if (auto *pValue = Json.f_GetMember("UserGroupNameTransform", EJsonType_String))

@@ -155,6 +155,7 @@ namespace NMib::NCloud::NAppManager
 		CEJsonSorted SettingsJson(EJsonType_Object);
 		SettingsJson["EnvironmentAgent"] = true;
 		SettingsJson["EnvironmentContainer"] = Traits.m_bHasContainer;
+		SettingsJson["EnvironmentLocal"] = !Traits.m_bRunsInGuest;
 		SettingsJson["EnvironmentHostID"] = mp_pThis->mp_State.m_HostID;
 		SettingsJson["UserGroupNameTransform"] = mp_pThis->mp_pUniqueUserGroup->m_UserGroupNameTransform;
 

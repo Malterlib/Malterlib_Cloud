@@ -63,6 +63,32 @@ namespace NMib::NCloud
 		return "{}-{}"_f << Computer << Environment;
 	}
 
+	NStr::CStr fg_AppManager_EnvironmentAgentAutoUpdateConfig(bool _bAgentPatchesOS, NEncoding::CEJsonSortedYaml const &_HostConfig)
+	{
+		using namespace NMib::NEncoding;
+
+		if (!_bAgentPatchesOS)
+			return {};
+
+		if (auto pAutoUpdate = _HostConfig.f_GetMember("AutoUpdate", EJsonType_Object))
+			return CEJsonSorted::fs_FromCompatible(*pAutoUpdate).f_ToString();
+
+		return {};
+	}
+
+	bool fg_AppManager_EnvironmentAgentAutomaticReboot(bool _bAgentPatchesOS, NEncoding::CEJsonSortedYaml const &_HostConfig)
+	{
+		using namespace NMib::NEncoding;
+
+		if (!_bAgentPatchesOS)
+			return false;
+
+		if (auto pAutoUpdate = _HostConfig.f_GetMember("AutoUpdate", EJsonType_Object))
+			return pAutoUpdate->f_GetMemberValue("AutomaticReboot", false).f_Boolean();
+
+		return false;
+	}
+
 	NStr::CStr fg_AppManager_SanitizeGuestText(NStr::CStr const &_Text, umint _MaxLength)
 	{
 		umint Length = _Text.f_GetLen();
@@ -151,11 +177,10 @@ namespace NMib::NCloud::NAppManager
 
 		CAppManagerEnvironmentInterface::CAgentConfig AgentConfig;
 
-		// The agent installs the OS dependencies of its own application inside the environment. Reading installed version info makes them
-		// available even if metadata settings were disabled when the distribution was added. Omit them for read-only containers, which cannot
-		// install packages. After the agent application changes, the running agent installs the dependencies of its replacement, which it needs at
-		// the restart. A Local agent installs them on the host without the host access permission, as a host application installs its own: they come
-		// from the trusted package of an installed application, which configuring the environment needs access to.
+		AgentConfig.m_AutoUpdateConfig = fg_AppManager_EnvironmentAgentAutoUpdateConfig(_Environment.m_Settings.f_Traits().m_bAgentPatchesOS, mp_pThis->mp_State.m_ConfigDatabase.m_Data);
+
+		// Use the configured agent source's package metadata. Its host-side application settings can omit the tools the guest monitor
+		// needs.
 		auto pAgentApplication = fp_FindEnvironmentAgentApplication(_Environment);
 		if (pAgentApplication && !_Environment.m_Settings.f_Traits().m_bReadOnlyRoot)
 		{

@@ -365,6 +365,7 @@ namespace NMib::NCloud::NAppManager
 			Traits.m_bRunsInGuest = true;
 			Traits.m_bHasWindow = true;
 			Traits.m_bHasMachineBundle = true;
+			Traits.m_bAgentPatchesOS = true;
 			Traits.m_bAgentKeepsLaunchID = true;
 			Traits.m_bAgentShutsDownMachine = true;
 			break;
@@ -374,6 +375,7 @@ namespace NMib::NCloud::NAppManager
 			Traits.m_bRunsInGuest = true;
 			Traits.m_bHasContainer = true;
 			Traits.m_bReadOnlyRoot = m_bContainerReadOnly;
+			Traits.m_bAgentPatchesOS = !m_bContainerReadOnly;
 			Traits.m_bReportsMounts = true;
 			Traits.m_bHasImagePull = true;
 			Traits.m_bHasShell = true;

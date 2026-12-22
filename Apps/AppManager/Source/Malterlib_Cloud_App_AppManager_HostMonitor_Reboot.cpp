@@ -53,16 +53,16 @@ namespace NMib::NCloud::NAppManager
 
 	NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> CAppManagerActor::CHostMonitorController::fp_RebootNeededFunctor(CEJsonSorted const &_AutoUpdateConfig)
 	{
-		return g_ActorFunctor / [this, Schedule = fg_ParseRebootSchedule(_AutoUpdateConfig)]() -> TCFuture<void>
+		return g_ActorFunctor / [this, Schedule = fg_ParseRebootSchedule(_AutoUpdateConfig), Generation = mp_Generation]() -> TCFuture<void>
 			{
-				co_return co_await fp_OnRebootNeeded(Schedule);
+				co_return co_await fp_OnRebootNeeded(Schedule, Generation);
 			}
 		;
 	}
 
-	TCFuture<void> CAppManagerActor::CHostMonitorController::fp_OnRebootNeeded(CHostMonitorRebootSchedule _Schedule)
+	TCFuture<void> CAppManagerActor::CHostMonitorController::fp_OnRebootNeeded(CHostMonitorRebootSchedule _Schedule, umint _Generation)
 	{
-		if (mp_bRebootScheduled)
+		if (mp_bRebootScheduled || _Generation != mp_Generation || mp_pThis->mp_State.m_bStoppingApp)
 			co_return {};
 
 		mp_bRebootScheduled = true;
@@ -85,17 +85,55 @@ namespace NMib::NCloud::NAppManager
 
 			auto TimeoutAbortable = co_await fg_TimeoutAbortable(RebootInSeconds);
 
-			mp_RebootTimerSubscription = fg_Move(TimeoutAbortable.m_Subscription);
+			// Abort a timer that became obsolete while it was being registered, including when replacement or shutdown cannot find it to
+			// cancel.
+			if (_Generation != mp_Generation || mp_pThis->mp_State.m_bStoppingApp)
+				co_await TimeoutAbortable.m_Subscription->f_Destroy();
+			else
+				mp_RebootTimerSubscription = fg_Move(TimeoutAbortable.m_Subscription);
 
 			co_await fg_Move(TimeoutAbortable.m_Future);
 		}
 		else
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Requesting an automatic restart now");
 
-		mp_pThis->mp_State.m_StateDatabase.m_Data["LastHostMonitorReboot"] = CTime::fs_NowUTC();
-		co_await (mp_pThis->mp_State.m_StateDatabase.f_Save() % "Failed to save state database");
+		// Prevent an old monitor's restart request from clearing the scheduled flag owned by the new monitor.
+		auto OnResume = co_await fg_OnResume
+			(
+				[&]() -> CExceptionPointer
+				{
+					if (_Generation != mp_Generation)
+						return DMibErrorInstance("The host monitor was replaced");
 
-		co_await mp_pThis->fp_Reboot(false);
+					return {};
+				}
+			)
+		;
+
+		if (mp_pThis->mp_pEnvironmentAgent)
+		{
+			mp_pThis->mp_State.m_StateDatabase.m_Data["PendingHostMonitorReboot"] = CTime::fs_NowUTC();
+			if (auto SaveResult = co_await mp_pThis->mp_State.m_StateDatabase.f_Save().f_Wrap(); !SaveResult)
+			{
+				mp_bRebootScheduled = false;
+
+				co_return DMibErrorInstance("Failed to save state database: {}"_f << SaveResult.f_GetExceptionStr());
+			}
+
+			auto Result = co_await mp_pThis->mp_pEnvironmentAgent->f_RequestRestart().f_Wrap();
+
+			mp_bRebootScheduled = false;
+
+			if (!Result)
+				co_return Result.f_GetException();
+		}
+		else
+		{
+			mp_pThis->mp_State.m_StateDatabase.m_Data["LastHostMonitorReboot"] = CTime::fs_NowUTC();
+			co_await (mp_pThis->mp_State.m_StateDatabase.f_Save() % "Failed to save state database");
+
+			co_await mp_pThis->fp_Reboot(false);
+		}
 
 		co_return {};
 	}
@@ -104,6 +142,23 @@ namespace NMib::NCloud::NAppManager
 	{
 		if (mp_RebootTimerSubscription)
 			co_await fg_Exchange(mp_RebootTimerSubscription, nullptr)->f_Destroy().f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to cancel the automatic restart timer");
+
+		co_return {};
+	}
+
+	// Use the saved request time in the loop guard when the agent next starts. The request itself does not prove a restart occurred.
+	TCFuture<void> CAppManagerActor::CHostMonitorController::f_CountRequestedEnvironmentRestart()
+	{
+		auto &StateDatabase = mp_pThis->mp_State.m_StateDatabase;
+
+		auto *pPending = StateDatabase.m_Data.f_GetMember("PendingHostMonitorReboot", EEJsonType_Date);
+		if (!pPending)
+			co_return {};
+
+		CTime PendingTime = pPending->f_Date();
+		StateDatabase.m_Data["LastHostMonitorReboot"] = PendingTime;
+		StateDatabase.m_Data.f_RemoveMember("PendingHostMonitorReboot");
+		co_await StateDatabase.f_Save().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to save the previous restart request time at agent startup");
 
 		co_return {};
 	}

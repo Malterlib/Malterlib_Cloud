@@ -132,7 +132,7 @@ namespace NMib::NCloud::NAppManager
 		umint m_nStartsKeepingStopMark = 0;          /// Starts that may need to restore the manual-stop flag.
 		umint m_nSucceededExplicitStarts = 0;        /// Successful explicit start and restart requests, which supersede restoration of the manual-stop flag.
 		umint m_nSucceededStartsAtStopMarkClear = 0; /// Snapshot of successful explicit requests when a start or restart begins clearing the manual-stop flag.
-		bool m_bRestartWhenIdlePending = false;      /// Requests join this restart while it waits for the environment to become idle.
+		TCOptional<umint> m_RestartWhenIdlePending;  /// Stop sequence at the pending idle restart, used to merge requests.
 
 		TCMap<uint64, TCFunctionMovable<void (CStr const &_Error)>> m_AgentCallEnds; /// Ends the waits of f_EndWithAgent.
 		uint64 m_iAgentCall = 0;

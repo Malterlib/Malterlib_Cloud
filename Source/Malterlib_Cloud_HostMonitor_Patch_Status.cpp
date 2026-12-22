@@ -43,10 +43,15 @@ namespace NMib::NCloud
 			TCActor<CProcessLaunchActor> LaunchActor(fg_Construct());
 			auto AutoDestroy = co_await fg_AsyncDestroy(LaunchActor);
 
+			TCVector<CStr> Arguments = {"-p"};
+
+			if (m_Config.m_bKernelManagedExternally)
+				Arguments.f_InsertLast("-l");
+
 			CProcessLaunchActor::CSimpleLaunch Launch
 				{
 					c_NeedRestartExecutable
-					, {"-p"}
+					, Arguments
 					, CFile::fs_GetPath(c_NeedRestartExecutable)
 					, CProcessLaunchActor::ESimpleLaunchFlag_None
 				}
@@ -74,11 +79,32 @@ namespace NMib::NCloud
 #endif
 	}
 
+	// Read the total and security update counts from the last line of stderr because warnings can precede it. The integer conversion
+	// accepts numeric prefixes.
+	bool fg_HostMonitor_ParseAptCheck(CStr const &_Output, uint32 &o_nPatches, uint32 &o_nSecurityPatches)
+	{
+		CStr Output = _Output.f_Trim();
+		TCVector<CStr> Counts = Output.f_Extract(Output.f_FindCharsReverse("\n") + 1).f_Split<true>(";");
+		if (Counts.f_GetLen() != 2)
+			return false;
+
+		constexpr uint32 c_Invalid = TCLimitsInt<uint32>::mc_Max;
+		uint32 nPatches = Counts[0].f_ToInt(c_Invalid);
+		uint32 nSecurityPatches = Counts[1].f_ToInt(c_Invalid);
+		if (nPatches == c_Invalid || nSecurityPatches == c_Invalid)
+			return false;
+
+		o_nPatches = nPatches;
+		o_nSecurityPatches = nSecurityPatches;
+
+		return true;
+	}
+
 #ifdef DPlatformFamily_Linux
 	static constexpr CStr gc_AptCheckExecutable = gc_Str<"/usr/lib/update-notifier/apt-check">;
 #endif
 
-	auto CHostMonitor::CInternal::f_Patch_PatchesNeeded() -> TCFuture<CPatchesNeeded>
+	auto CHostMonitor::CInternal::f_Patch_PatchesNeeded(bool _bRefreshPackageIndexes) -> TCFuture<CPatchesNeeded>
 	{
 #ifndef DPlatformFamily_Linux
 		co_return {};
@@ -99,8 +125,37 @@ namespace NMib::NCloud
 
 		CPatchesNeeded PatchesNeeded;
 
+		// When patch counts are required, treat a missing apt-check as unavailable rather than counting zero updates.
+		if (!bAptCheckExists && (_bRefreshPackageIndexes || m_Config.m_bPatchCheckRequired))
+			PatchesNeeded.m_Unavailable = "{} is not installed"_f << gc_AptCheckExecutable;
+
 		if (bAptCheckExists)
 		{
+			if (_bRefreshPackageIndexes)
+			{
+				CActorSubscription Turn;
+				if (m_Config.m_fPackageManagerTurn)
+				{
+					auto TurnResult = co_await m_Config.m_fPackageManagerTurn().f_Wrap();
+					if (TurnResult)
+						Turn = fg_Move(*TurnResult);
+					else
+						DMibLogWithCategory(Malterlib/Cloud/HostMonitor, Error, "Failed to wait for the package manager: {}", TurnResult.f_GetExceptionStr());
+				}
+
+				// Ask apt to report a refresh error instead of continuing with stale or incomplete indexes.
+				auto RefreshResult = co_await f_RunApt("apt-get", {"-o", "APT::Update::Error-Mode=any", "update"}, mc_IndexRefreshTimeout).f_Wrap();
+
+				if (Turn)
+					co_await fg_Exchange(Turn, nullptr)->f_Destroy().f_Wrap() > fg_LogError("Malterlib/Cloud/HostMonitor", "Failed to release the package manager turn");
+
+				if (!RefreshResult)
+				{
+					PatchesNeeded.m_Unavailable = "Failed to refresh the package indexes: {}"_f << RefreshResult.f_GetExceptionStr();
+					co_return fg_Move(PatchesNeeded);
+				}
+			}
+
 			TCActor<CProcessLaunchActor> LaunchActor(fg_Construct());
 			auto AutoDestroy = co_await fg_AsyncDestroy(LaunchActor);
 
@@ -115,14 +170,11 @@ namespace NMib::NCloud
 
 			Launch.m_ToLog = CProcessLaunchActor::ELogFlag_Error;
 
-			auto PatchesNeededStrings = (co_await LaunchActor(&CProcessLaunchActor::f_LaunchSimple, fg_Move(Launch))).f_GetStdErr().f_Trim().f_Split<true>(";");
+			CStr Output = (co_await LaunchActor(&CProcessLaunchActor::f_LaunchSimple, fg_Move(Launch))).f_GetStdErr();
 
 			// The apt-check total includes security updates. It can trigger an upgrade through the normal update flag alone.
-			if (PatchesNeededStrings.f_GetLen() >= 1)
-				PatchesNeeded.m_nNormalPatches = PatchesNeededStrings[0].f_ToInt(uint32(0));
-
-			if (PatchesNeededStrings.f_GetLen() >= 2)
-				PatchesNeeded.m_nSecurityPatches = PatchesNeededStrings[1].f_ToInt(uint32(0));
+			if (!fg_HostMonitor_ParseAptCheck(Output, PatchesNeeded.m_nNormalPatches, PatchesNeeded.m_nSecurityPatches))
+				PatchesNeeded.m_Unavailable = "Unexpected output of {}: {}"_f << gc_AptCheckExecutable << Output.f_Trim().f_Left(1024);
 		}
 
 		co_return PatchesNeeded;
@@ -150,9 +202,9 @@ namespace NMib::NCloud
 		;
 
 		// Check for unfinished dpkg work even when automatic upgrades are disabled.
-		bool bDpkgRecoveryNeeded = co_await f_Patch_DpkgRecoveryNeeded();
+		bool bDpkgRecoveryNeeded = m_Config.m_bRepairPackageManager && co_await f_Patch_DpkgRecoveryNeeded();
 
-		auto PatchesNeeded = fPatchesNeeded(co_await f_Patch_PatchesNeeded().f_Wrap());
+		auto PatchesNeeded = fPatchesNeeded(co_await f_Patch_PatchesNeeded(m_Config.m_bRefreshPackageIndexes).f_Wrap());
 
 		// The flags determine what can trigger an upgrade. Once triggered, dist-upgrade can install both normal and security updates.
 		auto fUpgradeCalledFor = [&](CPatchesNeeded const &_PatchesNeeded)
@@ -178,12 +230,10 @@ namespace NMib::NCloud
 				}
 			}
 
-			// The check before the package manager turn can see the update journal of an OS dependency installation that held the turn,
-			// which dpkg writes during ordinary changes, and can miss a dpkg run that was interrupted after it, which the upgrade repairs.
-			// So the repair follows the check under the turn.
-			bDpkgRecoveryNeeded = co_await f_Patch_DpkgRecoveryNeeded();
+			// Probe dpkg again while holding the package manager turn. The earlier probe could see a live install's journal or miss an
+			// interruption that occurred afterwards.
+			bDpkgRecoveryNeeded = m_Config.m_bRepairPackageManager && co_await f_Patch_DpkgRecoveryNeeded();
 
-			// The application can begin to shut down while the probe runs
 			bool bStillAdmitted = true;
 			if ((bUpgrade || bDpkgRecoveryNeeded) && m_Config.m_fCheckPatchingAdmitted)
 			{
@@ -200,6 +250,10 @@ namespace NMib::NCloud
 				auto InstallResult = co_await (bUpgrade ? f_Patch_InstallPatches() : f_Patch_RepairDpkg()).f_Wrap();
 				if (!InstallResult)
 					DMibLogWithCategory(Malterlib/Cloud/HostMonitor, Error, "Automatic package repair or upgrade failed. {}", InstallResult.f_GetExceptionStr());
+
+				// Probe again under the same package manager turn after repair or upgrade. Otherwise an unrelated installation can create
+				// journal entries that look like an interrupted run.
+				bDpkgRecoveryNeeded = m_Config.m_bRepairPackageManager && co_await f_Patch_DpkgRecoveryNeeded();
 			}
 
 			if (m_Config.m_fOnPatchingChanged)
@@ -208,7 +262,8 @@ namespace NMib::NCloud
 			if (m_bPatchingEnded)
 				co_return DMibErrorInstance("Host monitor patching has stopped");
 
-			PatchesNeeded = fPatchesNeeded(co_await f_Patch_PatchesNeeded().f_Wrap());
+			bool bRefreshAgain = !bUpgrade && !PatchesNeeded.m_Unavailable.f_IsEmpty() && m_Config.m_bRefreshPackageIndexes;
+			PatchesNeeded = fPatchesNeeded(co_await f_Patch_PatchesNeeded(bRefreshAgain).f_Wrap());
 
 			if (bUpgrade || !bStillAdmitted)
 				break;
@@ -218,12 +273,7 @@ namespace NMib::NCloud
 				break;
 		}
 
-		// A repair that failed or didn't run, like one that a package manager run of an administrator held off, leaves the installation
-		// interrupted, which the sensor reports.
-		if (bDpkgRecoveryNeeded)
-			bDpkgRecoveryNeeded = co_await f_Patch_DpkgRecoveryNeeded();
-
-		bool bRebootRequired = co_await f_Patch_RebootNeeded();
+		bool bRebootRequired = co_await f_Patch_RebootNeeded() || m_bPatchesInstalledWithExternalKernel;
 
 		// Keep the start time if the check reports an error. A zero count clears the timer, including the default zero when optional apt-check is absent.
 		bool bSecurityPatchesNeeded = PatchesNeeded.m_Unavailable.f_IsEmpty() ? PatchesNeeded.m_nSecurityPatches > 0 : m_PatchDatabaseState.m_ProblemStart_SecurityPatches.f_IsValid();

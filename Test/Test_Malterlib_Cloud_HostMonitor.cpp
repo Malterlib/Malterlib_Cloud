@@ -281,6 +281,32 @@ void CHostMonitor_Tests::f_TestTimeZone(bool _bLocal)
 
 void CHostMonitor_Tests::f_DoTests()
 {
+	DMibTestSuite("Apt Check Output")
+	{
+		auto fParse = [](CStr const &_Output) -> CStr
+			{
+				uint32 nPatches = 0;
+				uint32 nSecurityPatches = 0;
+				if (!fg_HostMonitor_ParseAptCheck(_Output, nPatches, nSecurityPatches))
+					return "Unknown";
+
+				return "{} {}"_f << nPatches << nSecurityPatches;
+			}
+		;
+
+		CStr Warnings
+			= "/usr/lib/update-notifier/apt-check:351: Warning: W:Unable to read /var/lib/ubuntu-advantage/apt-esm/etc/apt/apt.conf.d/ - DirectoryExists (2: No such file or directory)\n"
+				"  apt_pkg.init()\n"
+		;
+
+		DMibExpect(fParse("12;3"), ==, "12 3");
+		DMibExpect(fParse("0;0\n"), ==, "0 0");
+		DMibExpect(fParse(Warnings + "4;0"), ==, "4 0");
+		DMibExpect(fParse(Warnings), ==, "Unknown");
+		DMibExpect(fParse("E: The list of sources could not be read;1"), ==, "Unknown");
+		DMibExpect(fParse(""), ==, "Unknown");
+	};
+
 	DMibTestCategory("RebootSchedule")
 	{
 		DMibTestSuite("UTC")

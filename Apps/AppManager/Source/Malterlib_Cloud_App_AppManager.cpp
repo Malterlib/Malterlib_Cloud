@@ -332,6 +332,12 @@ namespace NMib::NCloud::NAppManager
 		co_await fp_InitSensor();
 		co_await fp_InitLog();
 
+		if (mp_pEnvironmentAgent)
+		{
+			co_await mp_pEnvironmentAgent->f_RemoveContainerRebootMarkers();
+			co_await mp_pHostMonitor->f_CountRequestedEnvironmentRestart();
+		}
+
 		if (!mp_pEnvironmentAgent)
 		{
 			CEJsonSorted AutoUpdateConfig;

@@ -45,6 +45,7 @@ namespace NMib::NCloud::NAppManager
 		bool m_bHasContainer = false;       /// Runs in a container of a container runtime, which can outlive the AppManager.
 		bool m_bHasMachineBundle = false;
 		bool m_bReadOnlyRoot = false;       /// Can't install packages.
+		bool m_bAgentPatchesOS = false;
 		bool m_bAgentKeepsLaunchID = false; /// The agent registers with the launch ID of its installation instead of one per launch or container.
 		bool m_bAgentShutsDownMachine = false;
 	};

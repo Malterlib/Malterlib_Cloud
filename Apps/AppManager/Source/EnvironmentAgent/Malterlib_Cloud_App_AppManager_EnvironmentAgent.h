@@ -13,8 +13,12 @@ namespace NMib::NCloud::NAppManager
 	{
 		CEnvironmentAgentRole(CAppManagerActor *_pThis, CAgentDeploymentSettings const &_Deployment);
 
+		bool f_IsContainer() const;
+		bool f_IsLocal() const;
 		bool f_IsHostConnected() const;
+		CStr const &f_DataRoot() const;
 
+		TCFuture<void> f_RemoveContainerRebootMarkers();
 		TCFuture<void> f_EnsureDataRoot();
 		TCFuture<void> f_EnsureApplicationAccounts();
 
@@ -22,6 +26,7 @@ namespace NMib::NCloud::NAppManager
 		void f_ForwardApplicationStateChange(CAppManagerEnvironmentInterface::CApplicationStateChange &&_Change);
 		TCFuture<CStr> f_RequestApplicationConnectionTicket(CStr _LaunchID);
 		TCFuture<void> f_ReportBusy();
+		TCFuture<void> f_RequestRestart();
 
 		void f_DestroyStageReceives(TCFutureVector<void> &o_Destroys);
 		TCFuture<void> f_DestroyHostConnection();
@@ -81,6 +86,7 @@ namespace NMib::NCloud::NAppManager
 		static TCFuture<void> fsp_DeleteStageDirectory(CStr _StageDirectory);
 
 		void fp_StartHostSocketForwarder();
+
 		CStr fp_ApplicationDirectory(CStr const &_Name);
 		TCFuture<CStr> fp_InstalledApplicationDirectory(CStr _Name);
 		TCFuture<void> fp_PrepareLaunch(TCSharedPointer<CApplication> _pApplication, TCVector<CStr> _LowPortExecutables, bool _bManagedStorage);
@@ -97,6 +103,7 @@ namespace NMib::NCloud::NAppManager
 		CStr mp_HostID;             /// The host ID of the AppManager that deployed the agent.
 		CStr mp_DataRoot;           /// The root of the application storage that the environment manages, empty without one.
 		bool mp_bContainer = false; /// A container uses the kernel of its host or outer VM.
+		bool mp_bLocal = false;     /// A Local agent shares the OS of the host, which the host AppManager maintains.
 
 		TCDistributedActorInstance<CInterface> mp_Interface;
 		TCTrustedActorSubscription<CAppManagerEnvironmentHostInterface> mp_HostActors;

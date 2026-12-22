@@ -12,6 +12,7 @@ namespace NMib::NCloud::NAppManager
 	{
 		bool m_bEnvironmentAgent = false;
 		bool m_bEnvironmentContainer = false;
+		bool m_bEnvironmentLocal = false;
 		CStr m_EnvironmentHostID;
 		TCOptional<CStr> m_UserGroupNameTransform;
 		CStr m_EnvironmentDataRoot;

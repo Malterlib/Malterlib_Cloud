@@ -60,6 +60,9 @@
 		}
 		MalterlibTargetNameType "Normal"
 		MalterlibCloudVersionInfo_Executable ""
+
+		// Supply the patch-count and restart-check tools that minimal Ubuntu images can omit.
+		MalterlibCloudVersionInfo_OSDependencies {ubuntu: ["update-notifier-common", "needrestart"]}
 	}
 	Target
 	{

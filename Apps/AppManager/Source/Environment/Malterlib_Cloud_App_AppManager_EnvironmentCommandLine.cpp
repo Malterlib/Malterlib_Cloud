@@ -414,10 +414,9 @@ namespace NMib::NCloud::NAppManager
 			(
 				{
 					"Names"_o= _o["--environment-pull"]
-					, "Description"_o= "Pulls the newest container image for the environment and recreates the container from it.\n"
-					"This resets changes made inside the container filesystem, including packages installed by an\n"
-					"agent inside it; data in the mounted storage is unaffected. The environment is restarted\n"
-					"when it was running. Docker on Linux keeps the replaced image until 'docker image prune' removes it."
+					, "Description"_o= "Pull the configured image and request container replacement after the pull succeeds.\n"
+					"Colima can apply pending VM settings first and independently replace the container.\n"
+					"Replacement discards the writable layer and keeps persistent application data."
 					, "Options"_o=
 					{
 						fg_NameOption()

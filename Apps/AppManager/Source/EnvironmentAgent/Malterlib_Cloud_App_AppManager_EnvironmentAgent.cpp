@@ -13,14 +13,30 @@ namespace NMib::NCloud::NAppManager
 		, mp_HostID(_Deployment.m_EnvironmentHostID)
 		, mp_DataRoot(_Deployment.m_EnvironmentDataRoot)
 		, mp_bContainer(_Deployment.m_bEnvironmentContainer)
+		, mp_bLocal(_Deployment.m_bEnvironmentLocal)
 	{
 		if (fg_IsDaemonRun())
 			fp_StartHostSocketForwarder();
 	}
 
+	bool CAppManagerActor::CEnvironmentAgentRole::f_IsContainer() const
+	{
+		return mp_bContainer;
+	}
+
+	bool CAppManagerActor::CEnvironmentAgentRole::f_IsLocal() const
+	{
+		return mp_bLocal;
+	}
+
 	bool CAppManagerActor::CEnvironmentAgentRole::f_IsHostConnected() const
 	{
 		return !!mp_HostActor;
+	}
+
+	CStr const &CAppManagerActor::CEnvironmentAgentRole::f_DataRoot() const
+	{
+		return mp_DataRoot;
 	}
 
 	void CAppManagerActor::CEnvironmentAgentRole::fp_StartHostSocketForwarder()
@@ -53,6 +69,32 @@ namespace NMib::NCloud::NAppManager
 		{
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to forward the connection to the host: {}", _Exception);
 		}
+	}
+
+	// Clear container reboot markers before monitoring starts again. The container can retain /run after an environment restart.
+	TCFuture<void> CAppManagerActor::CEnvironmentAgentRole::f_RemoveContainerRebootMarkers()
+	{
+		if (!mp_bContainer)
+			co_return {};
+
+		auto BlockingActorCheckout = fg_BlockingActor();
+
+		co_await
+			(
+				g_Dispatch(BlockingActorCheckout) / []()
+				{
+					for (auto &File : {CStr("/run/reboot-required"), CStr("/run/reboot-required.pkgs"), CStr("/var/run/reboot-required"), CStr("/var/run/reboot-required.pkgs")})
+					{
+						if (CFile::fs_FileExists(File))
+							CFile::fs_DeleteFile(File);
+					}
+				}
+			)
+			.f_Wrap()
+			> fg_LogError("Malterlib/Cloud/AppManager", "Failed to clear the container's reboot markers")
+		;
+
+		co_return {};
 	}
 
 	void CAppManagerActor::CEnvironmentAgentRole::f_ForwardApplicationStateChange(CAppManagerEnvironmentInterface::CApplicationStateChange &&_Change)
@@ -173,8 +215,21 @@ namespace NMib::NCloud::NAppManager
 			co_return {};
 
 		co_return co_await mp_HostActor.f_CallActor(&CAppManagerEnvironmentHostInterface::f_ReportEnvironmentUpdateState)
-			(mp_pThis->mp_nOSDependencyInstalls != 0, CStr("Installing OS updates"))
+			(mp_pThis->mp_pHostMonitor->f_IsEnvironmentPatching() || mp_pThis->mp_nOSDependencyInstalls, CStr("Installing OS updates"))
 			.f_Timeout(60.0, "Timed out reporting package maintenance to the environment host")
+		;
+	}
+
+	TCFuture<void> CAppManagerActor::CEnvironmentAgentRole::f_RequestRestart()
+	{
+		if (!mp_HostActor)
+			co_return DMibErrorInstance("Not connected to the environment host");
+
+		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Requesting an environment restart to complete OS updates");
+
+		co_return co_await mp_HostActor.f_CallActor(&CAppManagerEnvironmentHostInterface::f_RequestEnvironmentRestart)
+			(CStr("OS updates require a restart"))
+			.f_Timeout(60.0, "Timed out requesting the environment restart")
 		;
 	}
 
@@ -182,11 +237,16 @@ namespace NMib::NCloud::NAppManager
 	{
 		auto pThis = m_pThis;
 
-		// Number each configuration as it arrives because package installation can delay its completion.
+		// Number each configuration as it arrives because package installation can delay its completion. Guard against applying older
+		// monitor settings after a newer request, including settings deferred until patching ends.
 		umint ConfigurationSequence = ++pThis->mp_pEnvironmentAgent->mp_ConfigurationSequence;
+		uint64 iRequest = pThis->mp_pHostMonitor->f_ReceiveConfig(_Config.m_AutoUpdateConfig);
 
-		// The agent can run without its OS dependencies. Leave a failed installation retryable by the next configuration. Launches
-		// wait for the configuration while it installs them, which a standard setup finishes well within the configuration's hour.
+		// Report current package maintenance before waiting for the package manager on reconnect. Disconnecting cleared the host's busy
+		// state.
+		if (pThis->mp_pHostMonitor->f_IsEnvironmentPatching() || pThis->mp_nOSDependencyInstalls)
+			co_await pThis->mp_pEnvironmentAgent->f_ReportBusy().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to report the environment update state");
+
 		if (!_Config.m_AgentOSDependencies.f_IsEmpty())
 		{
 			TCSharedPointer<bool> pInstalls = fg_Construct(false);
@@ -207,7 +267,7 @@ namespace NMib::NCloud::NAppManager
 			if (Result && *pInstalls)
 				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Finished checking OS dependencies for the agent");
 			else if (!Result)
-				DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to install the agent OS dependencies: {}", Result.f_GetExceptionStr());
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Could not install OS dependencies used by the agent's monitor. {}", Result.f_GetExceptionStr());
 		}
 
 		// Skip the old environment package list when a newer configuration has supplied its own list.
@@ -219,9 +279,16 @@ namespace NMib::NCloud::NAppManager
 				DependencyError = "Failed to install OS dependencies for the environment. {}"_f << Result.f_GetExceptionStr();
 		}
 
-		// The host loses the update state on disconnect, so report it again on configuration after reconnect.
-		if (pThis->mp_nOSDependencyInstalls)
-			co_await pThis->mp_pEnvironmentAgent->f_ReportBusy().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to report the environment update state");
+		// Bound the configuration reply's wait for monitor setup. Setup can continue after the timeout.
+		if (ConfigurationSequence == pThis->mp_pEnvironmentAgent->mp_ConfigurationSequence)
+		{
+			auto Result = co_await pThis->mp_pHostMonitor->f_ConfigureFromHost(fg_Move(_Config.m_AutoUpdateConfig), iRequest)
+				.f_Timeout(60.0, "Timed out waiting for host monitor setup. Setup continues.")
+				.f_Wrap()
+			;
+			if (!Result)
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to configure the host monitor of the environment agent: {}", Result.f_GetExceptionStr());
+		}
 
 		if (!DependencyError.f_IsEmpty())
 			co_return DMibErrorInstance(DependencyError);

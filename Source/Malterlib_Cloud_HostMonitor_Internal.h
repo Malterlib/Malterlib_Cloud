@@ -119,11 +119,11 @@ namespace NMib::NCloud
 		TCFuture<void> f_PeriodicUpdate_Memory(bool _bCanSkip);
 
 		TCFuture<bool> f_Patch_RebootNeeded();
-		TCFuture<CPatchesNeeded> f_Patch_PatchesNeeded();
+		TCFuture<CPatchesNeeded> f_Patch_PatchesNeeded(bool _bRefreshPackageIndexes);
 		TCFuture<void> f_Patch_InstallPatches();
 		TCFuture<void> f_Patch_RepairDpkg();
 		TCFuture<bool> f_Patch_DpkgRecoveryNeeded();
-		TCFuture<void> f_RunApt(CStr _Application, TCVector<CStr> _Params);
+		TCFuture<CStr> f_RunApt(CStr _Application, TCVector<CStr> _Params, fp64 _Timeout = 0.0);
 
 		CExceptionPointer f_ConfigFile_CheckFilePrerequisites(CMonitoredConfigFile * &o_pConfigFile, CStr const &_ConfigID, CStr const &_FileName);
 
@@ -140,6 +140,9 @@ namespace NMib::NCloud
 		;
 
 		TCFuture<void> f_OpenConfigLogReporter();
+
+		// Bound index refresh so a slow mirror cannot hold the package manager turn and delay dependency installation indefinitely.
+		static constexpr fp64 mc_IndexRefreshTimeout = 10_minutes;
 
 		CHostMonitor *m_pThis;
 
@@ -166,6 +169,7 @@ namespace NMib::NCloud
 		TCOptional<CDistributedAppSensorReporter::CSensorReporter> m_OsVersionStatusReporter;
 		TCOptional<CDistributedAppSensorReporter::CSensorReporter> m_OsPatchStatusReporter;
 		TCOptional<CStopwatch> m_PatchStopwatch;
+		bool m_bPatchesInstalledWithExternalKernel = false;
 		TCMap<uint64, TCActor<NProcess::CProcessLaunchActor>> m_PackageManagerLaunches;
 		uint64 m_iPackageManagerLaunch = 0;
 		bool m_bPatchingEnded = false;
