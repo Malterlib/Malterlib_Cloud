@@ -12,6 +12,11 @@ namespace NMib::NCloud::NAppManager
 	void CAppManagerActor::fp_ApplicationStartBackup(TCSharedPointer<CApplication> const &_pApplication)
 	{
 		auto &Application = *_pApplication;
+
+		// The backup client and application retain each other until the stop or AppManager's destruction ends the client.
+		if (mp_State.m_bStoppingApp || mp_Shutdown.f_RefusesLaunches())
+			return;
+
 		CBackupManagerClient::CConfig BackupConfig;
 
 		auto &ManifestConfig = BackupConfig.m_ManifestConfig;

@@ -1,12 +1,19 @@
 // Copyright © Unbroken AB
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-#include <Mib/Concurrency/AsyncDestroy>
-
 #include "Malterlib_Cloud_App_AppManager.h"
 
 namespace NMib::NCloud::NAppManager
 {
+	// Check the distributed app's stopping flag here because the process launcher can receive its shutdown request later.
+	auto CAppManagerActor::fp_LaunchSimpleEndedAtShutdown(CProcessLaunchActor::CSimpleLaunch _Launch) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
+	{
+		if (mp_State.m_bStoppingApp || mp_Shutdown.f_RefusesLaunches())
+			co_return DMibErrorInstance("The AppManager is shutting down");
+
+		co_return co_await mp_Shutdown.f_Launcher()(&CProcessLauncherActor::f_LaunchEndedAtShutdown, fg_Move(_Launch));
+	}
+
 	CStr CAppManagerActor::fsp_FindPackageArchive(CStr const &_Source)
 	{
 		if (!CFile::fs_FileExists(_Source, EFileAttrib_Directory))
@@ -79,14 +86,9 @@ namespace NMib::NCloud::NAppManager
 
 	auto CAppManagerActor::fp_ReadArchiveMetadata(CStr _Package) -> TCFuture<CPackageMetadata>
 	{
-		// Use the first match so lookup agrees with version uploads. A truncated archive can have both, fails its extraction, and the operator
-		// retries with the complete archive and --force-install, which replaces what the failed extraction left.
-		TCActor<CProcessLaunchActor> ReadActor(fg_Construct());
-		auto DestroyRead = co_await fg_AsyncDestroy(ReadActor);
-		TCActor<CProcessLaunchActor> ListActor(fg_Construct());
-		auto DestroyList = co_await fg_AsyncDestroy(ListActor);
-
-		auto fReadArchive = [&](TCActor<CProcessLaunchActor> const &_LaunchActor, TCVector<CStr> &&_Arguments) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
+		// Use the first matching metadata entry to agree with version uploads. Run both archive reads through the launcher so shutdown can
+		// end them.
+		auto fReadArchive = [&](TCVector<CStr> &&_Arguments) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>
 			{
 				CProcessLaunchActor::CSimpleLaunch Launch
 					{
@@ -97,14 +99,14 @@ namespace NMib::NCloud::NAppManager
 					}
 				;
 
-				return _LaunchActor(&CProcessLaunchActor::f_LaunchSimple, fg_Move(Launch));
+				return fp_LaunchSimpleEndedAtShutdown(fg_Move(Launch));
 			}
 		;
 
 		auto [LaunchResult, ListResult] = co_await
 			(
-				(fReadArchive(ReadActor, {"-xqOf", _Package, "*VersionInfo.json"}) % "Failed to extract VersionInfo.json from the package")
-				+ (fReadArchive(ListActor, {"-tvvf", _Package}) % "Failed to list the files of the package")
+				(fReadArchive({"-xqOf", _Package, "*VersionInfo.json"}) % "Failed to extract VersionInfo.json from the package")
+				+ (fReadArchive({"-tvvf", _Package}) % "Failed to list the files of the package")
 			)
 		;
 

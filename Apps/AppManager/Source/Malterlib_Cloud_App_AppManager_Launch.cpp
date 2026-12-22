@@ -104,6 +104,11 @@ namespace NMib::NCloud::NAppManager
 			co_await fp_UpdateApplicationJson(_pApplication);
 		}
 
+		// Check immediately before launching because an application that starts after shutdown collects its stop list could escape both
+		// stop passes.
+		if (mp_State.m_bStoppingApp || mp_Shutdown.f_RefusesLaunches())
+			co_return DMibErrorInstance("The AppManager is shutting down");
+
 		fp_AppLaunchStateChanged(_pApplication, "Launching", CAppManagerInterface::EStatusSeverity_Warning);
 
 		if (Application.m_Settings.m_bBackupEnabled && !Application.m_BackupClient)

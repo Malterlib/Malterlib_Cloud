@@ -25,6 +25,7 @@ namespace NMib::NCloud::NAppManager
 					, bNullPackage = State.m_bNullApplication
 					, pUniqueUserGroup = mp_pUniqueUserGroup
 					, RootDirectory = mp_State.m_RootDirectory
+					, pAbort = mp_pAbortFileReplacements
 				]
 				() mutable -> TCVector<CStr>
 				{
@@ -73,6 +74,7 @@ namespace NMib::NCloud::NAppManager
 							, pUniqueUserGroup
 							, fOnInfo
 							, EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup
+							, pAbort.f_Get()
 						)
 					;
 

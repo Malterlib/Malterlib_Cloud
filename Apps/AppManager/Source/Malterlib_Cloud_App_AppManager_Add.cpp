@@ -100,8 +100,7 @@ namespace NMib::NCloud::NAppManager
 		if (!State.m_Params.m_FromLocalFile.f_IsEmpty())
 			co_await fp_AddApplication_ReadLocalPackage(pState);
 
-		// A download goes into the encrypted storage, so an add that downloads sets it up before the download
-		co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, State.m_Params.m_bForceOverwriteEncryption) % Auditor);
+		co_await fp_AddApplication_SetUpEncryption(pState);
 
 		auto CleanupDownload = g_BlockingActorSubscription / [pDownloadDirectory = State.m_pDownloadDirectory, pSucceeded = State.m_pDownloadSucceeded]
 			{
@@ -149,9 +148,10 @@ namespace NMib::NCloud::NAppManager
 
 		fp_OnApplicationAdded(pApplication);
 
+		// For a self-update source, save the pending update before launch so the next start can still apply it if shutdown refuses launch.
+		pApplication->m_bJustUpdated = true;
 		co_await (fp_UpdateApplicationJson(pApplication) % "Failed to save state" % Auditor);
 
-		pApplication->m_bJustUpdated = true;
 		CAppLaunchResult AppLaunchResult = co_await (fp_LaunchApp(pApplication, false) % "Failed to launch app. Will retry periodically" % Auditor);
 
 		State.m_Params.m_fOnInfo("Application was successfully added");
@@ -353,6 +353,24 @@ namespace NMib::NCloud::NAppManager
 			pApplication->m_Settings.m_VersionManagerApplication = PackageInfo.m_Application;
 
 		State.m_SourcePath = State.m_Params.m_FromLocalFile;
+
+		co_return {};
+	}
+
+	// A download goes into the encrypted storage, so an add that downloads sets it up before the download
+	TCFuture<void> CAppManagerActor::fp_AddApplication_SetUpEncryption(TCSharedPointer<CAddApplicationState> _pState)
+	{
+		auto &State = *_pState;
+		auto &Auditor = State.m_Auditor;
+		auto pApplication = State.m_pApplication;
+
+		// Shutdown refuses version downloads and ends the read of a package archive, so an add that installs a package is refused during shutdown
+		// before it sets up encryption that the refusal would leave mounted. Shutdown also closes only the encrypted storage of the applications it
+		// collected when it began, so an add that sets up encrypted storage is refused too.
+		if (mp_State.m_bStoppingApp && (!State.m_bNullApplication || !pApplication->m_Settings.m_EncryptionStorage.f_IsEmpty()))
+			co_return Auditor.f_Exception("The AppManager is shutting down");
+
+		co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, State.m_Params.m_bForceOverwriteEncryption) % Auditor);
 
 		co_return {};
 	}

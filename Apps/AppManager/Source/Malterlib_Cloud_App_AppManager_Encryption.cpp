@@ -96,6 +96,7 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		CSymmetricKey Key;
+
 		if (_Operation == EEncryptOperation_Close)
 		{
 			if (pEncryptionApplication->m_DirectoryMonitorSubscription)
@@ -109,6 +110,19 @@ namespace NMib::NCloud::NAppManager
 			auto &KeyManagerInfo = *mp_KeyManagerSubscription.m_Actors.f_FindAny();
 			static constexpr umint c_KeyBits = 512;
 			Key = co_await KeyManagerInfo.m_Actor.f_CallActor(&CKeyManager::f_RequestKey)(pEncryptionApplication->m_Name, c_KeyBits / 8);
+
+			// Check after the key arrives because the shutdown stop pass may already have skipped storage that was closed. A setup or open
+			// script already running can finish and leave storage mounted.
+			if (mp_State.m_bStoppingApp || mp_Shutdown.f_RefusesLaunches())
+			{
+				co_return DMibErrorInstance
+					(
+						"The AppManager is shutting down, so the encrypted storage of '{}' is not {}"_f
+						<< pEncryptionApplication->m_Name
+						<< (_Operation == EEncryptOperation_Setup ? "set up" : "opened")
+					)
+				;
+			}
 		}
 
 		ch8 const *pScript = nullptr;

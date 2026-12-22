@@ -144,6 +144,9 @@ namespace NMib::NCloud
 		static auto fs_NamespaceHosts(tf_CNamespace &&_Namespace, tf_CHosts &&_Hosts);
 
 		static auto fs_SignalApplicationChanges(TCDistributedActor<CAppManagerInterface> _Interface, TCSharedPointer<CTestStateChanges> _pChanges) -> TCFuture<TCActorSubscriptionWithID<>>;
+#ifndef DPlatformFamily_Windows
+		static TCFuture<bool> fs_KillCommandIfRunning(CStr _CommandIDPath);
+#endif
 
 		TCFuture<void> f_SetupTrust();
 		TCFuture<void> f_InstallTestApp(CStr _Name = "TestApp", CStr _Tag = "TestTag", CStr _Group = "TestGroup", CStr _VersionManagerApplication = "TestApp");

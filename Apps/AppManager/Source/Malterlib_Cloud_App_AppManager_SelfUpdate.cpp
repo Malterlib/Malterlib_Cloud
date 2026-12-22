@@ -29,8 +29,14 @@ namespace NMib::NCloud::NAppManager
 
 		TCAsyncResult<bool> UpdateResult = co_await
 			(
-				g_Dispatch(BlockingActorCheckout)
-				/ [SourceDir = _pApplication->f_GetDirectory(), AutoUpdateDelay = mp_AutoUpdateDelay, UpdateNotificationTimeout = mp_pUpdateNotifier->m_Timeout]() -> bool
+				g_Dispatch(BlockingActorCheckout) /
+				[
+					SourceDir = _pApplication->f_GetDirectory()
+					, AutoUpdateDelay = mp_AutoUpdateDelay
+					, UpdateNotificationTimeout = mp_pUpdateNotifier->m_Timeout
+					, ShutdownTimeoutOverride = mp_ShutdownTimeoutOverride
+				]
+				() -> bool
 				{
 					CStr ProgramDir = CFile::fs_GetProgramDirectory();
 					CStr ProgramPath = CFile::fs_GetProgramPath();
@@ -117,6 +123,9 @@ namespace NMib::NCloud::NAppManager
 					// configuration and can launch an older build that lacks these options.
 					if (UpdateNotificationTimeout != mc_DefaultUpdateNotificationTimeout && (bDaemonDebug || bDaemonStandalone))
 						ExtraLaunchParams.f_Insert("--update-notification-timeout={}"_f << UpdateNotificationTimeout);
+
+					if (ShutdownTimeoutOverride && (bDaemonDebug || bDaemonStandalone))
+						ExtraLaunchParams.f_Insert("--shutdown-timeout={}"_f << *ShutdownTimeoutOverride);
 
 					if (!ExtraLaunchParams.f_IsEmpty())
 						Params.m_Environment["ExtraLaunchParams"] = CProcessLaunchParams::fs_GetParamsBash(ExtraLaunchParams);

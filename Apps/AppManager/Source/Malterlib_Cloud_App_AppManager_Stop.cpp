@@ -5,6 +5,17 @@
 
 namespace NMib::NCloud::NAppManager
 {
+	void CAppManagerActor::fp_AbortPendingDistributedAppWaits(CApplication &_Application, CStr const &_Error)
+	{
+		auto OnRegister = fg_Move(_Application.m_OnRegisterDistributedApp);
+		for (auto &Promise : OnRegister)
+			Promise.f_SetException(DMibErrorInstance(_Error));
+
+		auto OnStarted = fg_Move(_Application.m_OnStartedDistributedApp);
+		for (auto &Promise : OnStarted)
+			Promise.f_SetException(DMibErrorInstance(_Error));
+	}
+
 	TCFuture<uint32> CAppManagerActor::CApplication::f_Stop(EStopFlag _Flags)
 	{
 		return m_pThis->fp_StopApplication(TCSharedPointer<CApplication>(fg_Explicit(this)), _Flags);
@@ -162,9 +173,18 @@ namespace NMib::NCloud::NAppManager
 			StopResult = co_await _pApplication->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInterfaceLaunchActor>>()(&CProcessLaunchActor::f_StopProcess).f_Wrap();
 		else if (_pApplication->m_ProcessLaunch.f_IsOfType<TCActor<CDistributedAppInProcessActor>>())
 		{
-			auto Result = co_await fg_TempCopy(_pApplication->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>()).f_Destroy().f_Wrap();
+			// Treat an expired teardown deadline as a failed stop so an update cannot replace files an in-process application may still
+			// use.
+			auto InProcessLaunch = _pApplication->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>();
+			auto StopAppResult = co_await InProcessLaunch(&CDistributedAppInProcessActor::f_StopApp).f_Wrap();
+			auto Result = co_await fg_Move(InProcessLaunch).f_Destroy().f_Wrap();
 			if (!Result)
 				StopResult.f_SetException(fg_Move(Result));
+			else if (!StopAppResult)
+			{
+				StopResult.f_SetException(fg_Move(StopAppResult));
+				_pApplication->f_Clear();
+			}
 			else
 				StopResult.f_SetResult(0);
 		}

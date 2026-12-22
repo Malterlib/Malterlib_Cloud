@@ -226,7 +226,8 @@ namespace NMib::NCloud::NAppManager
 	// _FilesVersionInfo is the version info of the files in _ApplicationDir, which names the low port executables.
 	// _ReassignFileOwners selects with EApplicationSetting_RunAsUser and EApplicationSetting_RunAsGroup the parts of the account of _Settings
 	// that the regular files and the package directories of _Files get, for entries that an install or update brings, a changed account or a
-	// forced update of the permissions; otherwise those entries keep the owners an administrator can have given them.
+	// forced update of the permissions; otherwise those entries keep the owners an administrator can have given them. Setting *_pAbort ends the
+	// pass over the files with an error.
 	void CAppManagerActor::fsp_UpdateApplicationFilePermissions
 		(
 			CStr const &_ApplicationDir
@@ -237,8 +238,14 @@ namespace NMib::NCloud::NAppManager
 			, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 			, TCFunction<void (CStr const &_Info)> const &_fLogInfo
 			, EApplicationSetting _ReassignFileOwners
+			, NAtomic::TCAtomic<bool> const *_pAbort
 		)
 	{
+		// Stop before creating another entry when the abort flag is set. Shutdown can unmount the parent's encrypted storage, so its path
+		// can then refer to the unencrypted mount point.
+		if (_pAbort && _pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+			DMibError("The update of the application file permissions was aborted");
+
 		CStr LinkDirectory = _Settings.m_ParentApplication.f_IsEmpty() ? _ApplicationDir : CFile::fs_GetPath(_ApplicationDir);
 
 		// Home and temporary directories can point to storage managed by an administrator. Preserve those links and leave ownership of
@@ -267,6 +274,12 @@ namespace NMib::NCloud::NAppManager
 		TCSet<CStr> ReassignedEntries;
 		for (auto &File : _Files)
 		{
+			if (User.f_IsEmpty() && Group.f_IsEmpty())
+				break;
+
+			if (_pAbort && _pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+				DMibError("The update of the application file permissions was aborted");
+
 			// Assign the requested account to newly unpacked directories and retained package entries when ownership is being reassigned.
 			// Real parent directories can need ownership changes even when the package does not list them.
 			if (CFile::fs_FileExists(_ApplicationDir / File, EFileAttrib_Link))
@@ -281,9 +294,9 @@ namespace NMib::NCloud::NAppManager
 				ReassignedEntries[File];
 		}
 
-		fg_AppManager_SetApplicationDirectoryOwners(LinkDirectory, _ApplicationDir, Directories, User, Group);
+		fg_AppManager_SetApplicationDirectoryOwners(LinkDirectory, _ApplicationDir, Directories, User, Group, _pAbort);
 		if (!ReassignedEntries.f_IsEmpty())
-			fg_AppManager_SetApplicationDirectoryOwners(LinkDirectory, _ApplicationDir, ReassignedEntries, ReassignUser, ReassignGroup);
+			fg_AppManager_SetApplicationDirectoryOwners(LinkDirectory, _ApplicationDir, ReassignedEntries, ReassignUser, ReassignGroup, _pAbort);
 
 #ifdef DPlatformFamily_Linux
 		// Changing an executable's owner clears its capabilities. Grant cap_net_bind_service to eligible executables in the installed version's list.
@@ -292,6 +305,9 @@ namespace NMib::NCloud::NAppManager
 		{
 			for (auto &Executable : pLowPortExetutables->f_Array())
 			{
+				if (_pAbort && _pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+					DMibError("The update of the application file permissions was aborted");
+
 				if (!Executable.f_IsString())
 					continue;
 
@@ -359,6 +375,56 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+	// Refuse a start once shutdown begins. If shutdown starts while saving cleared launch blocks, restore them. Return the original blocks
+	// so the caller can also restore them if shutdown interrupts the subsequent launch.
+	TCFuture<CAppManagerActor::CPreventLaunchFlags> CAppManagerActor::fp_ClearPreventLaunchUnlessStopping(TCSharedPointer<CApplication> _pApplication)
+	{
+		if (mp_State.m_bStoppingApp)
+			co_return DMibErrorInstance("The AppManager is shutting down");
+
+		CPreventLaunchFlags Previous;
+		Previous.m_bUser = _pApplication->m_bPreventLaunch_User;
+		Previous.m_bUpdate = _pApplication->m_bPreventLaunch_Update;
+		Previous.m_bDelayAfterFailure = _pApplication->m_bPreventLaunch_DelayAfterFailure;
+
+		co_await fp_ClearPreventLaunch(_pApplication);
+
+		if (!mp_State.m_bStoppingApp)
+			co_return fg_Move(Previous);
+
+		co_await fp_RestorePreventLaunch(_pApplication, Previous);
+
+		co_return DMibErrorInstance("The AppManager is shutting down");
+	}
+
+	TCFuture<void> CAppManagerActor::fp_RestorePreventLaunch(TCSharedPointer<CApplication> _pApplication, CPreventLaunchFlags _Previous)
+	{
+		if (!_Previous.m_bUser && !_Previous.m_bUpdate && !_Previous.m_bDelayAfterFailure)
+			co_return {};
+
+		_pApplication->m_bPreventLaunch_User = _pApplication->m_bPreventLaunch_User || _Previous.m_bUser;
+		_pApplication->m_bPreventLaunch_Update = _pApplication->m_bPreventLaunch_Update || _Previous.m_bUpdate;
+		_pApplication->m_bPreventLaunch_DelayAfterFailure = _pApplication->m_bPreventLaunch_DelayAfterFailure || _Previous.m_bDelayAfterFailure;
+
+		co_await (fp_UpdateApplicationJson(_pApplication) % "Failed to save application state");
+		co_return {};
+	}
+
+	// Restore the previous launch blocks when shutdown interrupts an explicit start or restart. Log a failed save without replacing the
+	// launch result.
+	auto CAppManagerActor::fp_RestorePreventLaunchAfterShutdownEndedLaunch(TCSharedPointer<CApplication> _pApplication, CPreventLaunchFlags _Previous, CDistributedAppAuditor _Auditor)
+		-> TCFuture<void>
+	{
+		if (!mp_State.m_bStoppingApp)
+			co_return {};
+
+		auto Result = co_await fp_RestorePreventLaunch(_pApplication, _Previous).f_Wrap();
+		if (!Result)
+			_Auditor.f_Warning(fg_Format("Failed to restore the launch blocks of '{}': {}", _pApplication->m_Name, Result.f_GetExceptionStr()));
+
+		co_return {};
+	}
+
 	NConcurrency::TCFuture<void> CAppManagerActor::CAppManagerInterfaceImplementation::f_Start(NStr::CStr _Name)
 	{
 		auto pThis = m_pThis;
@@ -393,15 +459,21 @@ namespace NMib::NCloud::NAppManager
 		if (!pApplication->m_ProcessLaunch.f_IsOfType<void>())
 			co_return Auditor.f_Exception("Application already started");
 
-		co_await pThis->fp_ClearPreventLaunch(pApplication);
+		CPreventLaunchFlags PreviousPreventLaunch = co_await (pThis->fp_ClearPreventLaunchUnlessStopping(pApplication) % Auditor);
 
 		auto LaunchAppResult = co_await pThis->fp_LaunchApp(pApplication, true).f_Wrap();
 
 		if (!LaunchAppResult)
+		{
+			co_await pThis->fp_RestorePreventLaunchAfterShutdownEndedLaunch(pApplication, PreviousPreventLaunch, Auditor);
 			co_return Auditor.f_Exception(fg_Format("Failed to launch app. Might retry periodically. {}", LaunchAppResult.f_GetExceptionStr()));
+		}
 
 		if (LaunchAppResult->m_StartupError)
+		{
+			co_await pThis->fp_RestorePreventLaunchAfterShutdownEndedLaunch(pApplication, PreviousPreventLaunch, Auditor);
 			co_return Auditor.f_Exception(fg_Format("Application startup failed: {}", LaunchAppResult->m_StartupError));
+		}
 
 		Auditor.f_Info(fg_Format("Started '{}'", _Name));
 
@@ -495,6 +567,10 @@ namespace NMib::NCloud::NAppManager
 		auto InProgressScope = co_await (pThis->fp_SetInProgressWithWait(pApplication, "Start") % Auditor);
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
+		// Refuse a restart before stopping the application if shutdown is already in progress. Recheck after the stop.
+		if (pThis->mp_State.m_bStoppingApp)
+			co_return Auditor.f_Exception("The AppManager is shutting down");
+
 		TCAsyncResult<uint32> ExitStatus = co_await pApplication->f_Stop(EStopFlag_None).f_Wrap();
 
 		NStr::CStr Error = pThis->fp_GetApplicationStopErrors(ExitStatus, pApplication->m_Name);
@@ -508,15 +584,21 @@ namespace NMib::NCloud::NAppManager
 		if (pApplication->m_bDeleted)
 			co_return Auditor.f_Exception("Application has been deleted, aborting");
 
-		co_await pThis->fp_ClearPreventLaunch(pApplication);
+		CPreventLaunchFlags PreviousPreventLaunch = co_await (pThis->fp_ClearPreventLaunchUnlessStopping(pApplication) % Auditor);
 
 		TCAsyncResult<CAppLaunchResult> Result = co_await pThis->fp_LaunchApp(pApplication, true).f_Wrap();
 
 		if (!Result)
+		{
+			co_await pThis->fp_RestorePreventLaunchAfterShutdownEndedLaunch(pApplication, PreviousPreventLaunch, Auditor);
 			co_return Auditor.f_Exception(fg_Format("Failed to launch app. Might retry periodically. {}", Result.f_GetExceptionStr()));
+		}
 
 		if (Result->m_StartupError)
+		{
+			co_await pThis->fp_RestorePreventLaunchAfterShutdownEndedLaunch(pApplication, PreviousPreventLaunch, Auditor);
 			co_return Auditor.f_Exception(fg_Format("Application startup failed: {}", Result->m_StartupError));
+		}
 
 		Auditor.f_Info(fg_Format("Restarted '{}'", _Name));
 

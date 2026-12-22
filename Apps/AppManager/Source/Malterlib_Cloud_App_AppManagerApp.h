@@ -40,6 +40,7 @@ namespace NMib::NCloud
 			, NContainer::TCSet<NStr::CStr> const &_RelativeDirectories
 			, NStr::CStr const &_User
 			, NStr::CStr const &_Group
+			, NAtomic::TCAtomic<bool> const *_pAbort = nullptr
 		)
 	;
 	bool fg_AppManager_ApplicationFileNeedsOwners(NStr::CStr const &_Path, NStr::CStr const &_User, NStr::CStr const &_Group);
@@ -50,6 +51,7 @@ namespace NMib::NCloud
 			, NStr::CStr const &_SourceDirectory
 			, NContainer::TCVector<NStr::CStr> const &_OldFiles
 			, NContainer::TCVector<NStr::CStr> const &_Files
+			, NAtomic::TCAtomic<bool> const *_pAbort = nullptr
 		)
 		-> NContainer::TCVector<NStr::CStr>
 	;

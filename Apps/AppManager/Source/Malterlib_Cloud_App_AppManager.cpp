@@ -77,7 +77,8 @@ namespace NMib::NCloud::NAppManager
 		if (m_bCancel)
 			return DMibErrorInstance("Update was cancelled").f_ExceptionPointer();
 
-		if (m_bCancelOnAppManagerStop)
+		// Let an update already replacing files save matching state if replacement completes during shutdown.
+		if (m_bCancelOnAppManagerStop && !m_bReplacingFiles)
 			return DMibErrorInstance("AppManager stopped").f_ExceptionPointer();
 
 		return nullptr;
@@ -313,6 +314,22 @@ namespace NMib::NCloud::NAppManager
 			co_return pException;
 		}
 
+		if (auto pValue = _Params.f_GetMember("ShutdownTimeout"))
+		{
+			fp64 ShutdownTimeout = pValue->f_Float();
+			if (ShutdownTimeout.f_IsInvalid() || ShutdownTimeout < 1.0)
+			{
+				CExceptionPointer pException = DMibErrorInstance("--shutdown-timeout must be at least 1 second");
+				fp_InitialStartupFailed(pException);
+				co_return pException;
+			}
+
+			if (ShutdownTimeout != mp_Settings.m_KillHostsTimeoutOnShutdown)
+				mp_ShutdownTimeoutOverride = ShutdownTimeout;
+
+			mp_Settings.m_KillHostsTimeoutOnShutdown = ShutdownTimeout;
+		}
+
 		mp_KnownPlatforms[DMalterlibCloudPlatform];
 
 		auto InitResult = co_await fp_InitApp().f_Wrap();
@@ -321,6 +338,33 @@ namespace NMib::NCloud::NAppManager
 			fp_InitialStartupFailed(InitResult.f_GetException());
 
 		co_return fg_Move(InitResult);
+	}
+
+	TCFuture<void> CAppManagerActor::fp_WaitForApplicationRegistration(CApplication &_Application)
+	{
+		if (mp_Shutdown.f_IsShuttingDown())
+		{
+			TCPromise<void> Promise;
+			return Promise <<= DMibErrorInstance("The AppManager is shutting down");
+		}
+
+		return _Application.m_OnRegisterDistributedApp.f_Insert().f_Future();
+	}
+
+	TCFuture<void> CAppManagerActor::fp_WaitForApplicationStartResult(TCSharedPointer<CApplication> const &_pApplication)
+	{
+		if (mp_Shutdown.f_IsShuttingDown())
+		{
+			TCPromise<void> Promise;
+			return Promise <<= DMibErrorInstance("The AppManager is shutting down");
+		}
+
+		return mp_Shutdown.f_EndAtShutdown
+			(
+				_pApplication->m_AppInterface.f_CallActor(&CDistributedAppInterfaceClient::f_GetAppStartResult)()
+				.f_Timeout(60.0 * 60.0, "Timed out waiting for application start result (1 hour)")
+			)
+		;
 	}
 }
 

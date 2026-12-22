@@ -368,6 +368,8 @@ namespace NMib::NCloud::NAppManager
 			o_Application.m_bPreventLaunch_User = pValue->f_Boolean();
 		if (auto pValue = o_Json.f_GetMember("PreventLaunchUpdate", EJsonType_Boolean))
 			o_Application.m_bPreventLaunch_Update = pValue->f_Boolean();
+		if (auto pValue = o_Json.f_GetMember("SelfUpdatePending", EJsonType_Boolean))
+			o_Application.m_bJustUpdated = pValue->f_Boolean();
 
 		if (auto pRegisterInfo = o_Json.f_GetMember("RegisterInfo", EJsonType_Object))
 		{
@@ -531,6 +533,7 @@ namespace NMib::NCloud::NAppManager
 
 		ApplicationJson["PreventLaunchUser"] = Application.m_bPreventLaunch_User;
 		ApplicationJson["PreventLaunchUpdate"] = Application.m_bPreventLaunch_Update;
+		ApplicationJson["SelfUpdatePending"] = Settings.m_bSelfUpdateSource && Application.m_bJustUpdated;
 		ApplicationJson["AppManagerVersion"] = Settings.m_AppManagerVersion;
 		ApplicationJson["LaunchInProcess"] = Settings.m_bLaunchInProcess;
 

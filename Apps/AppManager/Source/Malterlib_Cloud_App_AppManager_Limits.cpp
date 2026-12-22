@@ -66,10 +66,13 @@ namespace NMib::NCloud::NAppManager
 #endif
 	}
 
-	// Coalesce requests that arrive while a limits update is running. Recompute the totals after the script exits so the follow-up uses current
-	// resources.
+	// Coalesce requests that arrive while a limits update is running. Recompute the totals after the script exits so the follow-up uses current resources.
+	// During shutdown, a new script could outlive AppManager.
 	void CAppManagerActor::fp_UpdateLimits()
 	{
+		if (mp_State.m_bStoppingApp || mp_Shutdown.f_RefusesLaunches())
+			return;
+
 		if (mp_bUpdatingLimits)
 		{
 			mp_bUpdateLimitsAgain = true;

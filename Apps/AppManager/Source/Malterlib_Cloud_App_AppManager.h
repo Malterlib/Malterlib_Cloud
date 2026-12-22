@@ -22,6 +22,7 @@
 
 #include "Malterlib_Cloud_App_AppManagerApp.h"
 #include "Malterlib_Cloud_App_AppManager_CoordinationInterface.h"
+#include "Malterlib_Cloud_App_AppManager_Shutdown.h"
 
 namespace NMib::NCloud::NAppManager
 {
@@ -338,6 +339,7 @@ namespace NMib::NCloud::NAppManager
 		{
 			TCActor<CFileTransferReceive> m_DownloadVersionReceive;
 			CActorSubscription m_Subscription;
+			TCOptional<TCFuture<void>> m_ReceiveDestroy; ///< The destroy of the receive actor that shutdown started, which the download waits for
 		};
 
 		struct CCloudManagerState
@@ -563,8 +565,10 @@ namespace NMib::NCloud::NAppManager
 			bool m_bUnencrypted = false;
 			bool m_bCancel = false;
 			bool m_bCancelOnAppManagerStop = false;
+			bool m_bReplacingFiles = false;    /// Began replacing the application files, so shutdown doesn't cancel the update.
 			bool m_bSetLastTried = false;
 			bool m_bPendingSelfUpdate = false; /// Reports a self-update that a previous AppManager process installed.
+			bool m_bReplacedSelfUpdateSource = false;
 			bool m_bSuperseded = false;
 			bool m_bBypassCoordination = false;
 			bool m_bFailureRecorded = false;   /// The failure is visible in application info while the error script still runs.
@@ -644,6 +648,13 @@ namespace NMib::NCloud::NAppManager
 			TCPromise<CAppLaunchResult> m_Launched; /// Owned by launcher callbacks and their waits so dropping them without a result fails the launch.
 		};
 
+		struct CPreventLaunchFlags
+		{
+			bool m_bUser = false;
+			bool m_bUpdate = false;
+			bool m_bDelayAfterFailure = false;
+		};
+
 		struct CDistributedAppSensorReporterImplementation : public CDistributedAppSensorReporter
 		{
 			TCFuture<CSensorReporter> f_OpenSensorReporter(CSensorInfo _SensorInfo) override;
@@ -710,11 +721,17 @@ namespace NMib::NCloud::NAppManager
 
 		TCFuture<void> fp_InitSensor();
 		TCFuture<void> fp_InitLog();
+		TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fp_LaunchSimpleEndedAtShutdown(CProcessLaunchActor::CSimpleLaunch _Launch);
 
 		TCFuture<void> fp_StartApp(NEncoding::CEJsonSorted const _Params) override;
+		TCFuture<void> fp_StopApplicationsAtShutdown(TCVector<TCSharedPointer<CApplication>> _Applications);
 		TCFuture<void> fp_StopApp() override;
+		void fp_StopApp_EndWork();
+		TCSet<CStr> fp_StopApp_FindUpdatingApplications();
 		TCFuture<void> fp_StopApp_DestroyInterfaces();
 		TCFuture<void> fp_Destroy() override;
+		TCFuture<void> fp_Destroy_ForceStop();
+		static TCFuture<void> fsp_DestroyLaunch(TCActor<CProcessLaunchActor> _Launch);
 		TCFuture<void> fp_PauseReporting();
 		TCFuture<void> fp_ReadState();
 		static void fsp_ReadApplicationSettings(CEJsonSortedYaml &o_Json, CApplicationSettings &o_Settings);
@@ -742,6 +759,9 @@ namespace NMib::NCloud::NAppManager
 		void fp_OnLaunchFailed(TCSharedPointer<CApplication> const &_pApplication, CStr const &_Error);
 
 		auto fp_LaunchSelfUpdateSource(TCSharedPointer<CApplication> _pApplication) -> TCFuture<CAppLaunchResult>;
+		TCFuture<void> fp_LaunchSelfUpdateSource_DropReplacedUpdate(TCSharedPointer<CApplication> _pApplication);
+		TCFuture<void> fp_LaunchSelfUpdateSource_ReportWithoutRestart(TCSharedPointer<CApplication> _pApplication);
+		void fp_MoveSelfUpdateRecord(CStr const &_Name, CStr const &_From, CStr const &_To);
 
 		auto fp_LaunchInProcess(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CLaunchState> _pState) -> TCFuture<CAppLaunchResult>;
 		auto fp_LaunchProcess(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CLaunchState> _pState) -> TCFuture<CAppLaunchResult>;
@@ -780,6 +800,7 @@ namespace NMib::NCloud::NAppManager
 				, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 				, TCFunction<void (CStr const &_Info)> const &_fLogInfo
 				, EApplicationSetting _ReassignFileOwners
+				, NAtomic::TCAtomic<bool> const *_pAbort
 			)
 		;
 		TCFuture<void> fp_UpdateAppManagerApplicationVersion(TCSharedPointer<CApplication> _pApplication, uint32 _OldVersion);
@@ -811,6 +832,10 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<uint32> fp_CommandLine_StopApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_RestartApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 
+		void fp_AbortPendingDistributedAppWaits(CApplication &_Application, CStr const &_Error);
+		TCFuture<void> fp_WaitForApplicationRegistration(CApplication &_Application);
+		TCFuture<void> fp_WaitForApplicationStartResult(TCSharedPointer<CApplication> const &_pApplication);
+
 		TCFuture<uint32> fp_CommandLine_ListAvailableVersions(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_VersionManagerList(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_CloudManagerList(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
@@ -827,6 +852,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_AddApplication_CheckPermissions(TCSharedPointer<CAddApplicationState> _pState);
 		TCFuture<void> fp_AddApplication_SelectVersion(TCSharedPointer<CAddApplicationState> _pState);
 		TCFuture<void> fp_AddApplication_ReadLocalPackage(TCSharedPointer<CAddApplicationState> _pState);
+		TCFuture<void> fp_AddApplication_SetUpEncryption(TCSharedPointer<CAddApplicationState> _pState);
 		TCFuture<void> fp_AddApplication_Download(TCSharedPointer<CAddApplicationState> _pState);
 		TCFuture<TCVector<CStr>> fp_AddApplication_InstallOnHost(TCSharedPointer<CAddApplicationState> _pState);
 		void fp_AddApplication_ApplyVersion(CAddApplicationState &_State, CVersionManager::CVersionIDAndPlatform const &_VersionID, CVersionManager::CVersionInformation const &_VersionInfo);
@@ -878,6 +904,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_UpdateApplication_PostUpdate(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState);
 		TCFuture<bool> fp_UpdateApplication_StartNewApp(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState);
 		TCFuture<void> fp_UpdateApplication_DeferToNextRestart(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CCanDestroyTracker> _pCanDestroy);
+		TCFuture<void> fp_UpdateApplication_DeferSelfUpdateToNextStart(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState);
 		static CEJsonSortedYaml fsp_PendingSelfUpdateRecord(CUpdateApplicationState const &_State);
 		static CPendingSelfupdate fsp_PendingSelfUpdateFromRecord(CEJsonSortedYaml const &_Record);
 		TCFuture<void> fp_UpdateApplication_PostLaunch(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState);
@@ -916,6 +943,9 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_VersionManagerAdded(TCDistributedActor<CVersionManager> _VersionManager, CTrustedActorInfo _Info);
 		void fp_VersionManagerRemoved(TCWeakDistributedActor<CActor> const &_VersionManager);
 
+		auto fp_StartVersionDownload(TCDistributedActor<CVersionManager> _Manager, CVersionManager::CStartDownloadVersion _StartDownload)
+			-> TCFuture<CVersionManager::CStartDownloadVersion::CResult>
+		;
 		auto fp_DownloadApplicationFromManager(TCDistributedActor<CVersionManager> _Manager, CStr _ApplicationName, CVersionManager::CVersionIDAndPlatform _VersionID, CStr _DestinationDir)
 			-> TCFuture<CVersionManager::CVersionInformation>
 		;
@@ -1045,6 +1075,9 @@ namespace NMib::NCloud::NAppManager
 
 		void fp_InitialStartupFailed(CExceptionPointer const &_pException);
 		TCFuture<void> fp_ClearPreventLaunch(TCSharedPointer<CApplication> _pApplication);
+		TCFuture<CPreventLaunchFlags> fp_ClearPreventLaunchUnlessStopping(TCSharedPointer<CApplication> _pApplication);
+		TCFuture<void> fp_RestorePreventLaunch(TCSharedPointer<CApplication> _pApplication, CPreventLaunchFlags _Previous);
+		TCFuture<void> fp_RestorePreventLaunchAfterShutdownEndedLaunch(TCSharedPointer<CApplication> _pApplication, CPreventLaunchFlags _Previous, CDistributedAppAuditor _Auditor);
 
 		void fp_ApplicationStartBackup(TCSharedPointer<CApplication> const &_pApplication);
 
@@ -1102,6 +1135,7 @@ namespace NMib::NCloud::NAppManager
 		bool mp_bEnableEncryptionStatusSensors = true;
 
 		fp64 mp_AutoUpdateDelay = mc_DefaultAutoUpdateDelay;
+		TCOptional<fp64> mp_ShutdownTimeoutOverride; /// Nondefault --shutdown-timeout to pass through a standalone or debug self-update.
 
 		TCActor<CDatabaseActor> mp_DatabaseActor;
 
@@ -1135,6 +1169,7 @@ namespace NMib::NCloud::NAppManager
 		TCSet<TCSharedPointerSupportWeak<COnAppUpdateInfoChange>> mp_OnAppUpdateInfoChange;
 
 		TCSharedPointer<CCanDestroyTracker> mp_pCanDestroy = fg_Construct();
+		CShutdownController mp_Shutdown;
 
 		TCPromise<void> mp_InitialStartupResult;
 		TCFuture<void> mp_InitialStartupResultFuture;
@@ -1152,6 +1187,8 @@ namespace NMib::NCloud::NAppManager
 
 		TCActor<CDistributedAppLogStoreLocal> mp_LogStore;
 		TCDistributedActorInstance<CDistributedAppLogReporterImplementation> mp_LogReporterInterface;
+
+		TCSharedPointer<NAtomic::TCAtomic<bool>> mp_pAbortFileReplacements = fg_Construct(false); /// Host file loops check this flag between entries.
 
 		CDistributedAppSensorReporter::CSensorReporter mp_EncryptionSensorReporter;
 		CSequencer mp_EncryptionSensorReporterSequencer{"EncryptionSensorReporter"};

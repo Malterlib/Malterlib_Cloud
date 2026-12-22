@@ -212,24 +212,26 @@ namespace NMib::NCloud::NAppManager
 
 				auto Future = fp_SendToSubscriber(mp_Subscriptions.fs_GetKey(Subscription), _Notification, true);
 
-				// The callbacks of the subscriber can be slow to return, so the update waits at most m_Timeout for its notification to be handled.
-				// The notification is still sent in its turn after that.
-				// The permission check runs in the turn too, so a callback of a subscriber that is still running also holds up the updates of applications
-				// that the subscriber has no access to, at most for that time: subscribers that wait for their notifications return from them promptly.
-				// A subscriber whose callback never returns while its connection stays open keeps a queued delivery per notification, which is one per
-				// update stage: subscribers are trusted AppManager peers and tools that return from their callbacks, and a lost connection ends the
-				// subscription with its queue.
-				if (Subscription.m_bWaitForResult)
+				// This bounds the update's wait. A slow callback still holds its place in the subscriber's sequence.
+				if (Subscription.m_bWaitForResult && !mp_pThis->mp_Shutdown.f_IsShuttingDown())
 					fg_Move(Future).f_Timeout(m_Timeout, "Timed out waiting for OnUpdate callback to {}"_f << Subscription.m_CallingHostInfo.f_GetRealHostID()) > OnUpdateResultsVector;
 				else
 					fg_Move(Future) > fg_LogWarning("UpdateNotifications", "Send non-waiting update notification failed");
 			}
 		}
 
-		auto Result = co_await fg_AllDone(OnUpdateResultsVector).f_Wrap();
+		if (OnUpdateResultsVector.f_IsEmpty())
+			co_return {};
+
+		auto Result = co_await mp_pThis->mp_Shutdown.f_EndAtShutdown(fg_AllDone(OnUpdateResultsVector)).f_Wrap();
 
 		if (!Result)
-			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to send update notification: {}", Result.f_GetExceptionStr());
+		{
+			if (mp_pThis->mp_Shutdown.f_IsShuttingDown())
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Didn't wait for an update notification at shutdown: {}", Result.f_GetExceptionStr());
+			else
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to send update notification: {}", Result.f_GetExceptionStr());
+		}
 
 		co_return {};
 	}

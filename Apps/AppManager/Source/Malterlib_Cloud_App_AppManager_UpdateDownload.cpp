@@ -130,11 +130,22 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		auto VersionInfo = co_await fp_DownloadApplication(State.m_pApplication->m_Settings.m_VersionManagerApplication, State.m_VersionID, DownloadDirectory);
+		auto DownloadResult = co_await fp_DownloadApplication(State.m_pApplication->m_Settings.m_VersionManagerApplication, State.m_VersionID, DownloadDirectory).f_Wrap();
+
+		if (auto pException = State.f_CheckAbort())
+		{
+			if (!DownloadResult)
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "The download of a cancelled update ended with: {}", DownloadResult.f_GetExceptionStr());
+
+			co_return pException;
+		}
+
+		if (!DownloadResult)
+			co_return DownloadResult.f_GetException();
 
 		State.m_fOnInfo(fg_Format("Application downloaded, unpacking"));
 
-		co_return fg_Move(VersionInfo);
+		co_return fg_Move(*DownloadResult);
 	}
 
 	auto CAppManagerActor::fp_UpdateApplication_MakeNewSettings(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState) -> TCFuture<void>

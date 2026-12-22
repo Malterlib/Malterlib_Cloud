@@ -163,6 +163,10 @@ namespace NMib::NCloud::NAppManager
 
 				auto &Application = *_pApplication;
 
+				// Delay retries after synchronous launch failures so dependency processing cannot retry indefinitely without suspending.
+				if (!Application.m_bStopped && !Application.m_bDeleted && !Application.m_bPreventLaunch_DelayAfterFailure && !Application.f_IsLaunched())
+					fp_ScheduleRelaunchApp(_pApplication);
+
 				if (Application.m_LaunchStatus.f_IsEmpty())
 					fp_AppLaunchStateChanged(_pApplication, fg_Format("Failed launch: {}", _Result.f_GetExceptionStr()), CAppManagerInterface::EStatusSeverity_Error);
 

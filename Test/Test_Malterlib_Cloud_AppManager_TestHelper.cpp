@@ -3,6 +3,7 @@
 
 #include "Test_Malterlib_Cloud_AppManager.h"
 #include <Mib/Cloud/App/TestApp>
+#include <Mib/Process/Platform>
 
 #ifdef DPlatformFamily_Windows
 #	include "Windows.h"
@@ -226,6 +227,46 @@ namespace NMib::NCloud
 			)
 		;
 	}
+
+#ifndef DPlatformFamily_Windows
+	TCFuture<bool> CAppManagerTestHelper::fs_KillCommandIfRunning(CStr _CommandIDPath)
+	{
+		co_return co_await
+			(
+				g_Dispatch / [_CommandIDPath]() -> TCFuture<bool>
+				{
+					co_await ECoroutineFlag_CaptureExceptions;
+
+					if (!CFile::fs_FileExists(_CommandIDPath))
+						co_return false;
+
+					umint CommandID = CFile::fs_ReadStringFromFile(_CommandIDPath).f_Trim().f_ToIntExact(umint(0));
+					if (CommandID == 0)
+						co_return false;
+
+					if (!NProcess::NPlatform::fg_Process_IsRunning(CommandID))
+					{
+						CFile::fs_DeleteFile(_CommandIDPath);
+						co_return false;
+					}
+
+					try
+					{
+						NProcess::NPlatform::fg_Process_Terminate(CommandID);
+					}
+					catch (NException::CException const &)
+					{
+						if (NProcess::NPlatform::fg_Process_IsRunning(CommandID))
+							throw;
+					}
+
+					CFile::fs_DeleteFile(_CommandIDPath);
+					co_return true;
+				}
+			)
+		;
+	}
+#endif
 
 	CStr const &CAppManagerTestHelper::CAppManagerInfo::f_GetHostID() const
 	{

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include <Mib/Encoding/JsonShortcuts>
+#include <Mib/Concurrency/LogError>
 #include <Mib/Cryptography/RandomID>
 #include "Malterlib_Cloud_App_AppManager.h"
 
@@ -41,11 +42,13 @@ namespace NMib::NCloud::NAppManager
 			{
 				m_bReplied = true;
 				fg_Move(m_LaunchActor).f_Destroy().f_DiscardResult();
+				m_AbortRegistration.f_Clear();
 			}
 
 			TCPromise<void> m_Promise;
 			TCActor<CProcessLaunchActor> m_LaunchActor;
 			CActorSubscription m_LaunchSubscription;
+			CActorSubscription m_AbortRegistration;
 			CStr m_ErrorOutput;
 			CStr m_StdOutput;
 			CStr m_AllOutput;
@@ -57,6 +60,10 @@ namespace NMib::NCloud::NAppManager
 
 		if (_Script.m_Script.f_IsEmpty())
 			return pState->m_Promise <<= g_Void;
+
+		// Refuse new scripts as soon as shutdown begins, before the cancellation pass reaches running scripts.
+		if (mp_State.m_bStoppingApp || mp_Shutdown.f_RefusesLaunches())
+			return pState->m_Promise <<= DMibErrorInstance("The AppManager is shutting down");
 
 		CStr Description = _Script.m_Description;
 
@@ -71,6 +78,23 @@ namespace NMib::NCloud::NAppManager
 				pState->m_Promise.f_SetException(DMibErrorInstance(_Error));
 				pState->f_Replied();
 			}
+		;
+
+		// End the script's process group. A child left running can keep the script's output open after bash exits.
+		pState->m_AbortRegistration = mp_Shutdown.f_RegisterAbort
+			(
+				[pState, fReportError]
+				{
+					if (pState->m_LaunchActor)
+					{
+						fg_TempCopy(pState->m_LaunchActor)(&CProcessLaunchActor::f_TerminateProcessTree)
+							> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end the update script at shutdown")
+						;
+					}
+
+					fReportError("The AppManager is shutting down");
+				}
+			)
 		;
 
 		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "[{}] Launch update script", Description);
@@ -160,6 +184,7 @@ namespace NMib::NCloud::NAppManager
 
 		LaunchParams.m_bMergeEnvironment = true;
 		LaunchParams.m_bAllowExecutableLocate = true;
+		LaunchParams.m_bCreateNewProcessGroup = true;
 
 		pState->m_LaunchActor(&CProcessLaunchActor::f_Launch, LaunchParams, fg_ThisActor(this)) > [pState, Description, fReportError](TCAsyncResult<CActorSubscription> &&_Subscription)
 			{

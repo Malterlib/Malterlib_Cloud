@@ -291,6 +291,9 @@ namespace NMib::NCloud::NAppManager
 		auto InProgressScope = co_await (fp_SetInProgressWithWait(pApplication, "UpdateApplication") % Auditor);
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
+		if (mp_State.m_bStoppingApp)
+			co_return Auditor.f_Exception("The AppManager is shutting down");
+
 		CSelectedUpdateVersion Version;
 		if (_FromFileName.f_IsEmpty())
 			Version = co_await fp_UpdateApplication_SelectVersion(pApplication, _Update, _VersionInfo, Auditor);
@@ -319,6 +322,9 @@ namespace NMib::NCloud::NAppManager
 		pState->m_pStopwatch = fg_Construct(true);
 		pState->m_StartUpdateTime = NTime::CTime::fs_NowUTC();
 		pState->m_SourcePath = _FromFileName;
+
+		if (mp_State.m_bStoppingApp)
+			co_return Auditor.f_Exception("The AppManager is shutting down");
 
 		mp_RunningUpdates[pState];
 
@@ -360,6 +366,18 @@ namespace NMib::NCloud::NAppManager
 
 		if (Error.f_Find("AppManager stopped") >= 0 && pState->m_pApplication->m_UpdateStage <= EUpdateStage::EUpdateStage_SyncStart)
 			co_return Auditor.f_Exception("Reschedule update after next restart");
+
+		if (pState->m_bReplacedSelfUpdateSource && mp_State.m_bStoppingApp && pApplication->m_bJustUpdated && !pApplication->m_bDeleted)
+		{
+			auto DeferResult = co_await fp_UpdateApplication_DeferSelfUpdateToNextStart(pState).f_Wrap();
+			if (DeferResult)
+			{
+				pState->m_fOnInfo(fg_Format("The self update runs when the AppManager starts again: {}", Error));
+				co_return Auditor.f_Exception("The self update runs when the AppManager starts again");
+			}
+
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to record the deferred self update: {}", DeferResult.f_GetExceptionStr());
+		}
 
 		auto [EventResult, ScriptResult] = co_await ((fp_OnUpdateEvent(pState, EUpdateStage::EUpdateStage_Failed, Error) + fp_UpdateApplication_RunErrorScript(pState, Error)).f_Wrap());
 

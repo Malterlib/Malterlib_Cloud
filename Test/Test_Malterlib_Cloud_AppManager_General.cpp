@@ -312,6 +312,7 @@ namespace
 		TCPromise<void> m_Release;
 		NTime::CStopwatch m_HeldStopwatch;
 		TCSharedPointer<CTestStateChanges> m_pChanges;
+		TCOptional<CAppManagerInterface::EUpdateStage> m_HoldStage;
 		umint m_nHandling = 0;
 		umint m_nMaxHandling = 0;
 		bool m_bHold = true;
@@ -330,7 +331,7 @@ namespace
 				++_pHeld->m_nHandling;
 				_pHeld->m_nMaxHandling = fg_Max(_pHeld->m_nMaxHandling, _pHeld->m_nHandling);
 
-				bool bHold = _pHeld->m_bHold && _Notification.m_Application == "TestApp";
+				bool bHold = _pHeld->m_bHold && _Notification.m_Application == "TestApp" && (!_pHeld->m_HoldStage || *_pHeld->m_HoldStage == _Notification.m_Stage);
 				if (bHold)
 				{
 					_pHeld->m_bHold = false;
@@ -396,6 +397,239 @@ namespace
 		}
 		return false;
 	}
+
+	TCFuture<TCTuple<CVersionManager::CVersionID, CEJsonSorted>> fg_ShutdownDuringUpdateNotification(CStr _HelperName, CAppManagerInterface::EUpdateStage _HoldStage)
+	{
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper(_HelperName, Options, gs_Timeout);
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		co_await AppManagerTestHelper.f_Setup(1);
+
+		auto &State = *AppManagerTestHelper.m_pState;
+		auto &AppManagerInfo = *State.m_AppManagerInfos.f_FindAny();
+
+		TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+
+		TCSharedPointer<CHeldSubscriber> pHeld = fg_Construct(pChanges);
+		pHeld->m_HoldStage = _HoldStage;
+		auto ReleaseHeld = g_OnScopeExit / [pHeld]
+			{
+				fg_ReleaseHeldSubscriber(pHeld);
+			}
+		;
+
+		TCActorSubscriptionWithID<> HeldSubscription = co_await AppManagerInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_SubscribeUpdateNotifications)
+			(
+				CAppManagerInterface::CSubscribeUpdateNotifications
+				{
+					.m_fOnNotification = fg_HeldSubscriberCallback(pHeld)
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out subscribing to update notifications")
+		;
+
+		auto &PackageInfo = State.m_PackageInfo;
+		++PackageInfo.m_VersionID.m_VersionID.m_Revision;
+		co_await
+			(
+				g_Dispatch / [=, VersionManagerHelper = State.m_VersionManagerHelper, VersionManager = State.m_VersionManager, TestAppArchive = State.m_TestAppArchive]() -> TCFuture<void>
+				{
+					co_await VersionManagerHelper.f_Upload(VersionManager, "TestApp", PackageInfo.m_VersionID, PackageInfo.m_VersionInfo, TestAppArchive);
+					co_return {};
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out uploading test app")
+		;
+		auto HeldVersionID = PackageInfo.m_VersionID.m_VersionID;
+
+		co_await pChanges->f_WaitFor
+			(
+				"the held callback"
+				, gs_Timeout
+				, [&]
+				{
+					return pHeld->m_bHeld;
+				}
+			)
+		;
+
+		NTime::CStopwatch Stopwatch(true);
+		co_await AppManagerInfo.m_Launch->f_Destroy().f_Timeout(gs_Timeout, "Timed out stopping the AppManager");
+		AppManagerInfo.m_Launch.f_Clear();
+		DMibExpect(Stopwatch.f_GetTime(), <, 30.0);
+
+		HeldSubscription.f_Clear();
+
+		CStr StateFile = AppManagerInfo.m_RootDirectory / "AppManagerState.json";
+		CEJsonSorted Application = co_await
+			(
+				g_Dispatch / [StateFile]() -> TCFuture<CEJsonSorted>
+				{
+					co_await ECoroutineFlag_CaptureExceptions;
+
+					CEJsonSorted StateJson = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(StateFile));
+					co_return fg_Move(StateJson["Applications"]["TestApp"]);
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out reading state")
+		;
+
+		co_return fg_Tuple(HeldVersionID, fg_Move(Application));
+	}
+
+#ifndef DPlatformFamily_Windows
+	TCFuture<TCTuple<CVersionManager::CVersionID, CEJsonSorted>> fg_ShutdownDuringUpdateScript(CStr _HelperName, bool _bPostUpdate)
+	{
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper(_HelperName, Options, gs_Timeout);
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		co_await AppManagerTestHelper.f_Setup(1);
+
+		auto &State = *AppManagerTestHelper.m_pState;
+		auto &AppManagerInfo = *State.m_AppManagerInfos.f_FindAny();
+
+		CStr TestDirectory = AppManagerTestHelper.f_RootDirectory() / "HeldScript";
+		CStr ScriptPath = TestDirectory / "UpdateScript.sh";
+		CStr ScriptStartedPath = TestDirectory / "UpdateScript.Started";
+		CStr CommandIDPath = TestDirectory / "UpdateScript.CommandID";
+
+		TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+		co_await AppManagerTestHelper.f_SignalFileChanges(pChanges, "UpdateScript.Started");
+
+		co_await
+			(
+				g_Dispatch / [TestDirectory, ScriptPath, ScriptStartedPath, CommandIDPath]() -> TCFuture<void>
+				{
+					co_await ECoroutineFlag_CaptureExceptions;
+
+					CFile::fs_CreateDirectory(TestDirectory);
+
+					CFile::fs_WriteStringToFile
+						(
+							ScriptPath
+							, "#!/bin/bash\n"
+							"sleep 600 &\n"
+							"echo $! > '{}'\n"
+							"touch '{}'\n"
+							"wait\n"_f
+							<< CommandIDPath
+							<< ScriptStartedPath
+							, false
+						)
+					;
+					co_return {};
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out creating the script")
+		;
+
+		{
+			CAppManagerInterface::CApplicationChangeSettings ChangeSettings;
+			CAppManagerInterface::CApplicationSettings Settings;
+			if (_bPostUpdate)
+				Settings.m_UpdateScriptPostUpdate = ScriptPath;
+			else
+				Settings.m_UpdateScriptPreUpdate = ScriptPath;
+
+			co_await AppManagerInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_ChangeSettings)
+				("TestApp", ChangeSettings, Settings)
+				.f_Timeout(gs_Timeout, "Timed out setting the update script")
+			;
+		}
+
+		// Clean up a surviving child even if the test fails before shutdown. Its open output can keep the test running.
+		auto KillCommand = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					CStr Path = CommandIDPath;
+					co_await CAppManagerTestHelper::fs_KillCommandIfRunning(Path).f_Timeout(gs_Timeout, "Timed out killing the command of the script");
+					co_return {};
+				}
+			)
+		;
+
+		auto &PackageInfo = State.m_PackageInfo;
+		++PackageInfo.m_VersionID.m_VersionID.m_Revision;
+		co_await
+			(
+				g_Dispatch / [=, VersionManagerHelper = State.m_VersionManagerHelper, VersionManager = State.m_VersionManager, TestAppArchive = State.m_TestAppArchive]() -> TCFuture<void>
+				{
+					co_await VersionManagerHelper.f_Upload(VersionManager, "TestApp", PackageInfo.m_VersionID, PackageInfo.m_VersionInfo, TestAppArchive);
+					co_return {};
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out uploading test app")
+		;
+		auto HeldVersionID = PackageInfo.m_VersionID.m_VersionID;
+
+		// The script writes the marker directly, so watch the file to wake the test when the script starts.
+		NTime::CStopwatch Stopwatch(true);
+		bool bScriptStarted = false;
+		while (true)
+		{
+			umint Generation = pChanges->m_Generation;
+			bScriptStarted = co_await
+				(
+					g_Dispatch / [ScriptStartedPath]()
+					{
+						return CFile::fs_FileExists(ScriptStartedPath);
+					}
+				)
+			;
+			if (bScriptStarted || !co_await pChanges->f_WaitForChange(Generation, gs_Timeout - Stopwatch.f_GetTime()))
+				break;
+		}
+		DMibAssertTrue(bScriptStarted);
+
+		Stopwatch.f_Start();
+		co_await AppManagerInfo.m_Launch->f_Destroy().f_Timeout(gs_Timeout, "Timed out stopping the AppManager");
+		AppManagerInfo.m_Launch.f_Clear();
+		DMibExpect(Stopwatch.f_GetTime(), <, 30.0);
+
+		// A terminated child may still appear as a zombie until reaped.
+		bool bCommandRunning = co_await CAppManagerTestHelper::fs_KillCommandIfRunning(CommandIDPath).f_Timeout(gs_Timeout, "Timed out checking the command of the script");
+		DMibExpectFalse(bCommandRunning);
+
+		CStr StateFile = AppManagerInfo.m_RootDirectory / "AppManagerState.json";
+		CEJsonSorted Application = co_await
+			(
+				g_Dispatch / [StateFile]() -> TCFuture<CEJsonSorted>
+				{
+					co_await ECoroutineFlag_CaptureExceptions;
+
+					CEJsonSorted StateJson = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(StateFile));
+					co_return fg_Move(StateJson["Applications"]["TestApp"]);
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out reading state")
+		;
+
+		co_return fg_Tuple(HeldVersionID, fg_Move(Application));
+	}
+#endif
 }
 
 // Run the disconnected group change first because the remaining cases depend on the membership it records.
@@ -3401,9 +3635,145 @@ void CAppManager_General_Tests::f_DoTests()
 
 			DMibExpect(pUnsubscribing->m_Notifications.f_GetLen(), ==, 1);
 		}
+		{
+			DMibTestPath("Shutdown while a callback is held");
+
+			TCSharedPointer<CHeldSubscriber> pHeld = fg_Construct(pChanges);
+			auto ReleaseHeld = g_OnScopeExit / [pHeld]
+				{
+					fg_ReleaseHeldSubscriber(pHeld);
+				}
+			;
+
+			TCActorSubscriptionWithID<> HeldSubscription = co_await AppManagerInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_SubscribeUpdateNotifications)
+				(
+					CAppManagerInterface::CSubscribeUpdateNotifications
+					{
+						.m_fOnNotification = fg_HeldSubscriberCallback(pHeld)
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out subscribing to update notifications")
+			;
+
+			co_await fUploadVersion();
+
+			co_await pChanges->f_WaitFor
+				(
+					"the held callback"
+					, gs_Timeout
+					, [&]
+					{
+						return pHeld->m_bHeld;
+					}
+				)
+			;
+
+			NTime::CStopwatch Stopwatch(true);
+			co_await AppManagerInfo.m_Launch->f_Destroy().f_Timeout(gs_Timeout, "Timed out stopping the AppManager");
+			AppManagerInfo.m_Launch.f_Clear();
+			DMibExpect(Stopwatch.f_GetTime(), <, 30.0);
+
+			HeldSubscription.f_Clear();
+			ObserverSubscription.f_Clear();
+		}
 
 		co_return {};
 	};
+
+	DMibTestSuite("Shutdown During Post-Launch Notification") -> TCFuture<void>
+	{
+		auto [HeldVersionID, Application] = co_await fg_ShutdownDuringUpdateNotification("AppManagerPostLaunchShutdownTests", CAppManagerInterface::EUpdateStage_PostLaunch);
+
+		auto *pFinished = Application.f_GetMember("LastInstalledVersionFinished", EJsonType_Object);
+		DMibAssertTrue(pFinished != nullptr);
+		DMibExpect(CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pFinished).m_VersionID, ==, HeldVersionID);
+
+		auto *pError = Application.f_GetMember("LastTriedInstalledVersionError", EJsonType_String);
+		DMibExpectTrue(!pError || pError->f_String().f_IsEmpty());
+
+		co_return {};
+	};
+
+	DMibTestSuite("Shutdown During Start-New-App Notification") -> TCFuture<void>
+	{
+		auto [HeldVersionID, Application] = co_await fg_ShutdownDuringUpdateNotification("AppManagerStartNewAppShutdownTests", CAppManagerInterface::EUpdateStage_StartNewApp);
+
+		auto *pInstalled = Application.f_GetMember("LastInstalledVersion", EJsonType_Object);
+		DMibAssertTrue(pInstalled != nullptr);
+		DMibExpect(CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pInstalled).m_VersionID, ==, HeldVersionID);
+
+		auto *pMigrated = Application.f_GetMember("LastMigratedVersion", EJsonType_Object);
+		DMibAssertTrue(pMigrated != nullptr);
+		DMibExpect(CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pMigrated).m_VersionID, ==, HeldVersionID);
+
+		auto *pFinished = Application.f_GetMember("LastInstalledVersionFinished", EJsonType_Object);
+		DMibAssertTrue(pFinished != nullptr);
+		DMibExpect(CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pFinished).m_VersionID, !=, HeldVersionID);
+
+		auto *pError = Application.f_GetMember("LastTriedInstalledVersionError", EJsonType_String);
+		DMibAssertTrue(pError != nullptr);
+		DMibExpectTrue(pError->f_String().f_Find("Application stopped") >= 0);
+
+		auto *pPreventLaunch = Application.f_GetMember("PreventLaunchUpdate", EJsonType_Boolean);
+		DMibExpectTrue(!pPreventLaunch || !pPreventLaunch->f_Boolean());
+
+		co_return {};
+	};
+
+	DMibTestSuite("Shutdown During Save-State Notification") -> TCFuture<void>
+	{
+		// Hold the notification after replacement to check that saving application state does not depend on the subscriber.
+		auto [HeldVersionID, Application] = co_await fg_ShutdownDuringUpdateNotification("AppManagerSaveStateShutdownTests", CAppManagerInterface::EUpdateStage_SaveApplicationState);
+
+		auto *pInstalled = Application.f_GetMember("LastInstalledVersion", EJsonType_Object);
+		DMibAssertTrue(pInstalled != nullptr);
+		DMibExpect(CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pInstalled).m_VersionID, ==, HeldVersionID);
+
+		auto *pMigrated = Application.f_GetMember("LastMigratedVersion", EJsonType_Object);
+		DMibAssertTrue(pMigrated != nullptr);
+		DMibExpect(CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pMigrated).m_VersionID, ==, HeldVersionID);
+
+		auto *pPreventLaunch = Application.f_GetMember("PreventLaunchUpdate", EJsonType_Boolean);
+		DMibExpectTrue(!pPreventLaunch || !pPreventLaunch->f_Boolean());
+
+		co_return {};
+	};
+
+#ifndef DPlatformFamily_Windows
+	DMibTestSuite("Shutdown During Pre-Update Script") -> TCFuture<void>
+	{
+		auto [HeldVersionID, Application] = co_await fg_ShutdownDuringUpdateScript("AppManagerPreUpdateScriptShutdownTests", false);
+
+		auto *pInstalled = Application.f_GetMember("LastInstalledVersion", EJsonType_Object);
+		DMibAssertTrue(pInstalled != nullptr);
+		DMibExpect(CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pInstalled).m_VersionID, !=, HeldVersionID);
+
+		auto *pPreventLaunch = Application.f_GetMember("PreventLaunchUpdate", EJsonType_Boolean);
+		DMibAssertTrue(pPreventLaunch != nullptr);
+		DMibExpectTrue(pPreventLaunch->f_Boolean());
+
+		co_return {};
+	};
+
+	DMibTestSuite("Shutdown During Post-Update Script") -> TCFuture<void>
+	{
+		auto [HeldVersionID, Application] = co_await fg_ShutdownDuringUpdateScript("AppManagerPostUpdateScriptShutdownTests", true);
+
+		auto *pInstalled = Application.f_GetMember("LastInstalledVersion", EJsonType_Object);
+		DMibAssertTrue(pInstalled != nullptr);
+		DMibExpect(CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pInstalled).m_VersionID, ==, HeldVersionID);
+
+		auto *pMigrated = Application.f_GetMember("LastMigratedVersion", EJsonType_Object);
+		DMibAssertTrue(pMigrated != nullptr);
+		DMibExpect(CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pMigrated).m_VersionID, !=, HeldVersionID);
+
+		auto *pPreventLaunch = Application.f_GetMember("PreventLaunchUpdate", EJsonType_Boolean);
+		DMibAssertTrue(pPreventLaunch != nullptr);
+		DMibExpectFalse(pPreventLaunch->f_Boolean());
+
+		co_return {};
+	};
+#endif
 }
 
 DMibTestRegister(CAppManager_General_Tests, Malterlib::Cloud);

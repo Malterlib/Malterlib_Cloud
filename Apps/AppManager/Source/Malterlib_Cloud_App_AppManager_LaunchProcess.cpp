@@ -81,16 +81,27 @@ namespace NMib::NCloud::NAppManager
 			)
 		;
 
-		auto Launched = co_await Application.m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>()
-			(&CDistributedAppInProcessActor::f_Launch, ApplicationDirectory, fg_Move(fFactory), fg_TempCopy(Application.m_Settings.m_ExecutableParameters))
-			.f_Wrap()
+		auto &InProcessLaunch = Application.m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>();
+		if (mp_Shutdown.f_IsShuttingDown())
+			mp_Shutdown.f_SetInProcessDestroyDeadline(InProcessLaunch);
+
+		TCPromiseFuturePair<CStr> Launch;
+		InProcessLaunch(&CDistributedAppInProcessActor::f_Launch, ApplicationDirectory, fg_Move(fFactory), fg_TempCopy(Application.m_Settings.m_ExecutableParameters))
+			> fg_Move(Launch.m_Promise)
 		;
+		auto Launched = co_await mp_Shutdown.f_EndAtShutdown(fg_Move(Launch.m_Future)).f_Wrap();
 
 		if (!Launched)
 		{
 			fp_AppLaunchStateChanged(_pApplication, fg_Format("Failed launch: {}", Launched.f_GetExceptionStr()), CAppManagerInterface::EStatusSeverity_Error);
 
-			if (!_pApplication->m_bStopped)
+			// Preserve a registered application's interface so shutdown can call its pre-stop hook even while startup is pending.
+			if (mp_State.m_bStoppingApp)
+			{
+				if (_pApplication->m_AppInterface)
+					_pApplication->m_bDistributedStartupFinished = true;
+			}
+			else if (!_pApplication->m_bStopped)
 				fp_ScheduleRelaunchApp(_pApplication);
 
 			co_return Launched.f_GetException();
@@ -101,7 +112,7 @@ namespace NMib::NCloud::NAppManager
 
 		if (!_pApplication->m_AppInterface)
 		{
-			auto Result = co_await _pApplication->m_OnRegisterDistributedApp.f_Insert().f_Future().f_Timeout(60.0 * 60.0, "Timed out waiting for application to register (1 hour)").f_Wrap();
+			auto Result = co_await fp_WaitForApplicationRegistration(*_pApplication).f_Timeout(60.0 * 60.0, "Timed out waiting for application to register (1 hour)").f_Wrap();
 
 			if (_pApplication->m_bDeleted)
 				co_return {};
@@ -120,10 +131,7 @@ namespace NMib::NCloud::NAppManager
 
 		fp_AppLaunchStateChanged(_pApplication, "Launched (waiting for app to fully start)", CAppManagerInterface::EStatusSeverity_Warning);
 
-		auto StartResult = co_await _pApplication->m_AppInterface.f_CallActor(&CDistributedAppInterfaceClient::f_GetAppStartResult)()
-			.f_Timeout(60.0 * 60.0, "Timed out waiting for application start result (1 hour)")
-			.f_Wrap()
-		;
+		auto StartResult = co_await fp_WaitForApplicationStartResult(_pApplication).f_Wrap();
 
 		if (_pApplication->m_bDeleted)
 			co_return {};
@@ -284,11 +292,7 @@ namespace NMib::NCloud::NAppManager
 			if (_pApplication->m_AppInterface)
 				RegisterPromise.m_Promise.f_SetResult();
 			else
-			{
-				_pApplication->m_OnRegisterDistributedApp.f_Insert().f_Future().f_Timeout(60.0 * 60.0, "Timed out waiting for application to register (1 hour)")
-					> fg_Move(RegisterPromise.m_Promise)
-				;
-			}
+				fp_WaitForApplicationRegistration(*_pApplication).f_Timeout(60.0 * 60.0, "Timed out waiting for application to register (1 hour)") > fg_Move(RegisterPromise.m_Promise);
 
 			fg_Move(RegisterPromise.m_Future) > [this, _pApplication, pState = _pState](TCAsyncResult<void> &&_Result)
 				{
@@ -325,8 +329,7 @@ namespace NMib::NCloud::NAppManager
 
 		fp_AppLaunchStateChanged(_pApplication, "Launched (waiting for app to fully start)", CAppManagerInterface::EStatusSeverity_Warning);
 		DMibFastCheck(!!_pApplication->m_AppInterface);
-		_pApplication->m_AppInterface.f_CallActor(&CDistributedAppInterfaceClient::f_GetAppStartResult)().f_Timeout(60.0 * 60.0, "Timed out waiting for application start result (1 hour)")
-			> [this, _pApplication, pState = _pState](TCAsyncResult<void> &&_Result)
+		fp_WaitForApplicationStartResult(_pApplication) > [this, _pApplication, pState = _pState](TCAsyncResult<void> &&_Result)
 			{
 				CStr Error = fp_OnDistributedStartupFinished(_pApplication, pState->m_pLaunch, _Result);
 				if (!pState->m_Launched.f_IsSet())

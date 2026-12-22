@@ -152,6 +152,17 @@ namespace NMib::NCloud::NAppManager
 	TCFuture<void> CAppManagerActor::fp_UpdateApplication_DeferToNextRestart(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, TCSharedPointer<CCanDestroyTracker> _pCanDestroy)
 	{
 		mp_State.m_StateDatabase.m_Data["PendingSelfUpdateProcess"] = fsp_PendingSelfUpdateRecord(*_pState);
+		mp_State.m_StateDatabase.m_Data.f_RemoveMember("DeferredSelfUpdateProcess");
+
+		co_await (fp_SaveStateDatabase() % "Failed save state database");
+		co_return {};
+	}
+
+	// Save the attempt when shutdown interrupts a migrated self-update before launch. The next self-update can report it from a
+	// replacement process or from the current AppManager if no restart is needed.
+	TCFuture<void> CAppManagerActor::fp_UpdateApplication_DeferSelfUpdateToNextStart(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState)
+	{
+		mp_State.m_StateDatabase.m_Data["DeferredSelfUpdateProcess"] = fsp_PendingSelfUpdateRecord(*_pState);
 
 		co_await (fp_SaveStateDatabase() % "Failed save state database");
 		co_return {};
@@ -192,10 +203,14 @@ namespace NMib::NCloud::NAppManager
 		Application.m_LastMigratedVersion = Application.m_LastInstalledVersion;
 		Application.m_LastMigratedVersionInfo = Application.m_LastInstalledVersionInfo;
 
+		Application.m_bJustUpdated = true;
+		if (Application.m_Settings.m_bSelfUpdateSource)
+			_pState->m_bReplacedSelfUpdateSource = true;
+
 		co_await (fp_UpdateApplicationJson(_pState->m_pApplication) % "Failed to save application state");
 
 		auto pCanDestroy = mp_pCanDestroy;
-		if (!pCanDestroy)
+		if (!pCanDestroy || mp_State.m_bStoppingApp)
 			co_return DErrorInstance("Application stopped");
 
 		bool bQuitManager = co_await (fp_UpdateApplication_StartNewApp(_pState) % "Failed to start new app. Will retry periodically");
@@ -366,6 +381,21 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
+		// Clear the launch flag so an interrupted replacement cannot apply a mixture of builds to AppManager.
+		if (State.m_pApplication->m_bJustUpdated)
+		{
+			State.m_pApplication->m_bJustUpdated = false;
+			co_await (fp_UpdateApplicationJson(State.m_pApplication) % "Failed to save application state");
+
+			if (auto pException = State.f_CheckAbort())
+				co_return pException;
+		}
+
+		if (mp_State.m_bStoppingApp)
+			co_return DMibErrorInstance("AppManager stopped");
+
+		State.m_bReplacingFiles = true;
+
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
 
@@ -373,10 +403,16 @@ namespace NMib::NCloud::NAppManager
 			// files or directories.
 			auto InstalledFiles = co_await
 				(
-					g_Dispatch(BlockingActorCheckout)
-					/ [OutputDirectory = State.m_pApplication->f_GetDirectory(), TemporaryDirectory = State.m_TempraryPath, OldFiles = State.m_pApplication->m_Files, Files = State.m_Files]
+					g_Dispatch(BlockingActorCheckout) /
+					[
+						OutputDirectory = State.m_pApplication->f_GetDirectory()
+						, TemporaryDirectory = State.m_TempraryPath
+						, OldFiles = State.m_pApplication->m_Files
+						, Files = State.m_Files
+						, pAbort = mp_pAbortFileReplacements
+					]
 					{
-						return fg_AppManager_ReplaceApplicationFiles(OutputDirectory, TemporaryDirectory, OldFiles, Files);
+						return fg_AppManager_ReplaceApplicationFiles(OutputDirectory, TemporaryDirectory, OldFiles, Files, pAbort.f_Get());
 					}
 				)
 			;
@@ -402,6 +438,7 @@ namespace NMib::NCloud::NAppManager
 						, VersionInfo = State.m_pApplication->m_LastTriedInstalledVersionInfo
 						, pUniqueUserGroup = mp_pUniqueUserGroup
 						, fOnInfo = State.m_fOnInfo
+						, pAbort = mp_pAbortFileReplacements
 					]
 					{
 						fsp_UpdateApplicationFilePermissions
@@ -414,6 +451,7 @@ namespace NMib::NCloud::NAppManager
 								, pUniqueUserGroup
 								, fOnInfo
 								, EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup
+								, pAbort.f_Get()
 							)
 						;
 					}
@@ -479,7 +517,8 @@ namespace NMib::NCloud::NAppManager
 		if (bSettingsChange)
 			fp_SendAppChange_AddedOrChanged(*State.m_pApplication);
 
-		// If notification failed or the operator cancelled before this check, keep launches blocked across restarts.
+		// If notification failed or the operator cancelled before this check, keep launches blocked across restarts. Shutdown lets a
+		// replacement already in progress finish, subject to the deadline.
 		if (EventResult && !State.f_CheckAbort())
 			State.m_pApplication->m_bPreventLaunch_Update = false;
 
@@ -503,7 +542,7 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
-		co_await fp_RunUpdateScript
+		auto ScriptResult = co_await fp_RunUpdateScript
 			(
 				State.m_pApplication
 				, EUpdateScript_PostUpdate
@@ -514,7 +553,13 @@ namespace NMib::NCloud::NAppManager
 				, State.m_LastInstalledVersionInfo
 				, State.m_pStopwatch->f_GetTime()
 			)
+			.f_Wrap()
 		;
+
+		// A failed migration must not become a pending self-update. Only successfully migrated files can replace AppManager.
+		if (!ScriptResult)
+			co_return ScriptResult.f_GetException();
+
 		co_return {};
 	}
 
@@ -526,11 +571,13 @@ namespace NMib::NCloud::NAppManager
 			co_return pException;
 
 		State.m_fOnInfo("Launching updated application");
-		State.m_pApplication->m_bJustUpdated = true;
 		co_await fp_OnUpdateEvent(_pState, EUpdateStage::EUpdateStage_StartNewApp, {});
 
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
+
+		if (mp_State.m_bStoppingApp)
+			co_return DErrorInstance("Application stopped");
 
 		CStr Message;
 		CAppManagerInterface::EStatusSeverity Severity;

@@ -786,6 +786,25 @@ void CAppManager_Environment_Tests::f_DoTests()
 		}
 
 		{
+			DMibTestPath("Aborted Replacement");
+
+			CStr AbortSource = RootDirectory / "AbortSource";
+			CFile::fs_CreateDirectory(AbortSource);
+			CFile::fs_WriteStringToFile(AbortSource / "Aborted.txt", "New", false);
+
+			NAtomic::TCAtomic<bool> bAbort(true);
+			DMibExpectException
+				(
+					fg_AppManager_ReplaceApplicationFiles(ApplicationDirectory, AbortSource, {"Top.txt"}, {"Aborted.txt"}, &bAbort)
+					, DMibErrorInstance("The replacement of the application files was aborted")
+				)
+			;
+
+			DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Top.txt"), ==, "Top");
+			DMibExpectFalse(CFile::fs_FileExists(ApplicationDirectory / "Aborted.txt"));
+		}
+
+		{
 			DMibTestPath("Empty Directories");
 
 			CStr EmptySource = RootDirectory / "EmptySource";

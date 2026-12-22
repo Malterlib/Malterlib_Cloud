@@ -81,8 +81,15 @@ namespace NMib::NCloud::NAppManager
 
 		co_await
 			(
-				g_Dispatch(BlockingActorCheckout)
-				/ [=, Directory = _pApplication->f_GetDirectory(), pUniqueUserGroup = mp_pUniqueUserGroup, VersionInfo = _pApplication->m_LastInstalledVersionInfo]() mutable
+				g_Dispatch(BlockingActorCheckout) /
+				[
+					=
+					, Directory = _pApplication->f_GetDirectory()
+					, pUniqueUserGroup = mp_pUniqueUserGroup
+					, VersionInfo = _pApplication->m_LastInstalledVersionInfo
+					, pAbort = mp_pAbortFileReplacements
+				]
+				() mutable
 				{
 					if (_OldVersion < 0x101)
 					{
@@ -103,6 +110,9 @@ namespace NMib::NCloud::NAppManager
 						{
 							for (auto &File : CFile::fs_FindFiles(Directory / "*", EFileAttrib_File | EFileAttrib_Directory, true, false))
 							{
+								if (pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+									DMibError("The upgrade of the application was aborted");
+
 								if (bChangedOwner)
 								{
 									CStr CurrentOwner = CFile::fs_GetOwner(File);
@@ -129,6 +139,7 @@ namespace NMib::NCloud::NAppManager
 								, pUniqueUserGroup
 								, fOnInfo
 								, EApplicationSetting_None
+								, pAbort.f_Get()
 							)
 						;
 					}
@@ -419,6 +430,7 @@ namespace NMib::NCloud::NAppManager
 						, Directory = pApplication->f_GetDirectory()
 						, pUniqueUserGroup = mp_pUniqueUserGroup
 						, VersionInfo = pApplication->m_LastInstalledVersionInfo
+						, pAbort = mp_pAbortFileReplacements
 					]
 					{
 						// After a crash between file replacement and the state save, VersionInfo still describes the previous files; packages are
@@ -434,6 +446,7 @@ namespace NMib::NCloud::NAppManager
 								, pUniqueUserGroup
 								, fOnInfo
 								, bForce ? EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup : ChangedSettings & (EApplicationSetting_RunAsUser | EApplicationSetting_RunAsGroup)
+								, pAbort.f_Get()
 							)
 						;
 					}

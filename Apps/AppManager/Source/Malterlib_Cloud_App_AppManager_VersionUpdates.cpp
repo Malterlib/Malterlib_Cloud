@@ -3,6 +3,7 @@
 
 #include <Mib/Encoding/JsonShortcuts>
 #include <Mib/Concurrency/ActorSubscription>
+#include <Mib/Concurrency/AsyncDestroy>
 #include <Mib/Concurrency/LogError>
 #include "Malterlib_Cloud_App_AppManager.h"
 
@@ -233,6 +234,23 @@ namespace NMib::NCloud::NAppManager
 		mp_VersionManagers.f_Remove(_VersionManager);
 	}
 
+	auto CAppManagerActor::fp_StartVersionDownload(TCDistributedActor<CVersionManager> _Manager, CVersionManager::CStartDownloadVersion _StartDownload)
+		-> TCFuture<CVersionManager::CStartDownloadVersion::CResult>
+	{
+		if (mp_State.m_bStoppingApp)
+			co_return DMibErrorInstance("Failed to start download on remote server: The AppManager is shutting down");
+
+		co_return co_await
+			(
+				mp_Shutdown.f_EndAtShutdown
+				(
+					_Manager.f_CallActor(&CVersionManager::f_DownloadVersion)(fg_Move(_StartDownload)).f_Timeout(60.0, "Timed out waiting for version manager to reply")
+				)
+				% "Failed to start download on remote server"
+			)
+		;
+	}
+
 	auto CAppManagerActor::fp_DownloadApplicationFromManager
 		(
 			TCDistributedActor<CVersionManager> _Manager
@@ -244,12 +262,34 @@ namespace NMib::NCloud::NAppManager
 	{
 		using namespace NStr;
 
+		// Refuse new downloads once shutdown starts, since its cancellation pass only visits existing receivers.
+		if (mp_State.m_bStoppingApp)
+			co_return DMibErrorInstance("AppManager stopped");
+
 		auto const DownloadID = fg_RandomID(mp_Downloads);
 		auto &DownloadState = mp_Downloads[DownloadID];
-		auto Cleanup = g_OnScopeExitActor / [this, DownloadID]
-			{
-				mp_Downloads.f_Remove(DownloadID);
-			}
+
+		// Await receiver teardown so it cancels queued writes, waits for running jobs and closes files for either transfer protocol.
+		// In the generator protocol, a remote abort drains writes before starting receiver destruction because a second destroy request can return immediately.
+		auto EndDownload = co_await fg_AsyncDestroyLogError
+			(
+				[this, DownloadID]() -> TCFuture<void>
+				{
+					auto *pDownload = mp_Downloads.f_FindEqual(DownloadID);
+					if (!pDownload)
+						return g_Void;
+
+					TCFuture<void> ReceiveDestroyed;
+					if (pDownload->m_ReceiveDestroy)
+						ReceiveDestroyed = fg_Move(*pDownload->m_ReceiveDestroy);
+					else
+						ReceiveDestroyed = fg_Move(pDownload->m_DownloadVersionReceive).f_Destroy();
+
+					mp_Downloads.f_Remove(DownloadID);
+
+					return ReceiveDestroyed;
+				}
+			)
 		;
 
 		DownloadState.m_DownloadVersionReceive = fg_ConstructActor<CFileTransferReceive>
@@ -267,12 +307,7 @@ namespace NMib::NCloud::NAppManager
 			StartDownload.m_VersionIDAndPlatform = _VersionID;
 			StartDownload.m_Subscription = co_await DownloadState.m_DownloadVersionReceive.f_Bind<&CFileTransferReceive::f_GetAbortSubscription>();
 
-			auto Result = co_await
-				(
-					_Manager.f_CallActor(&CVersionManager::f_DownloadVersion)(fg_Move(StartDownload)).f_Timeout(60.0, "Timed out waiting for version manager to reply")
-					% "Failed to start download on remote server"
-				)
-			;
+			auto Result = co_await fp_StartVersionDownload(_Manager, fg_Move(StartDownload));
 
 			if (!Result.m_FilesGenerator)
 				co_return DMibErrorInstance("Internal error: invalid files generator");
@@ -294,7 +329,11 @@ namespace NMib::NCloud::NAppManager
 			;
 
 			if (DownloadState.m_Subscription)
-				(void)co_await fg_Exchange(DownloadState.m_Subscription, nullptr)->f_Destroy().f_Wrap();
+			{
+				co_await mp_Shutdown.f_EndAtShutdown(fg_Exchange(DownloadState.m_Subscription, nullptr)->f_Destroy()).f_Wrap()
+					> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end the download on the version manager")
+				;
+			}
 
 			if (!ReceiveResult)
 				co_return ReceiveResult.f_GetException();
@@ -323,19 +362,18 @@ namespace NMib::NCloud::NAppManager
 			if (_Manager->f_InterfaceVersion() >= CVersionManager::EProtocolVersion_RefactorToActorFunctorsUploadDownload)
 				StartDownload.m_Subscription = co_await DownloadState.m_DownloadVersionReceive.f_Bind<&CFileTransferReceive::f_GetAbortSubscription>();
 
-			auto Result = co_await
-				(
-					_Manager.f_CallActor(&CVersionManager::f_DownloadVersion)(fg_Move(StartDownload)).f_Timeout(60.0, "Timed out waiting for version manager to reply")
-					% "Failed to start download on remote server"
-				)
-			;
+			auto Result = co_await fp_StartVersionDownload(_Manager, fg_Move(StartDownload));
 
 			DownloadState.m_Subscription = fg_Move(Result.m_Subscription);
 
 			auto ReceiveResult = co_await DownloadState.m_DownloadVersionReceive(&CFileTransferReceive::f_GetResultDeprecated).f_Wrap();
 
 			if (DownloadState.m_Subscription)
-				(void)co_await fg_Exchange(DownloadState.m_Subscription, nullptr)->f_Destroy().f_Wrap();
+			{
+				co_await mp_Shutdown.f_EndAtShutdown(fg_Exchange(DownloadState.m_Subscription, nullptr)->f_Destroy()).f_Wrap()
+					> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end the download on the version manager")
+				;
+			}
 
 			if (!ReceiveResult)
 				co_return ReceiveResult.f_GetException();
