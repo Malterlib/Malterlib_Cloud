@@ -521,8 +521,8 @@ namespace NMib::NCloud::NAppManager
 					if (!RemoteAppManager.m_bInitialStateReceived)
 						continue;
 
-					// A peer can report an application before its known-host list. Wait for the lists to agree and continue checking reported update
-					// failures.
+					// A peer can report an application before its known-host list. Wait for the lists to agree, including after a
+					// reconnect, and continue checking reported update failures.
 					auto &RemoteHostID = mp_RemoteAppManagerState.fs_GetKey(RemoteAppManager);
 					auto *pKnownApplications = RemoteAppManager.m_KnownApplications.f_FindEqual(RemoteKey.f_WithoutType());
 					if (pKnownApplications && *pKnownApplications == RemoteKnownHosts)

@@ -41,6 +41,12 @@ namespace NMib::NCloud::NAppManager
 	{
 	}
 
+	// Track known hosts only for keys that include a VersionManager application. Update-turn arbitration still uses keys with an empty version source.
+	bool CAppManagerActor::CRemoteApplicationKey::f_TracksKnownHosts() const
+	{
+		return !m_VersionManagerApplication.f_IsEmpty();
+	}
+
 	CAppManagerActor::CRemoteApplicationWithTypeKey::CRemoteApplicationWithTypeKey(CAppManagerCoordinationInterface::CAppInfo const &_AppInfo, bool _bBypassCoordination)
 		: CRemoteApplicationKey(_AppInfo)
 		, m_UpdateType(_bBypassCoordination ? EDistributedAppUpdateType_Independent : _AppInfo.m_UpdateType)
@@ -94,10 +100,7 @@ namespace NMib::NCloud::NAppManager
 
 	void CAppManagerActor::fp_OnApplicationAdded(TCSharedPointer<CApplication> const &_pApplication)
 	{
-		CRemoteApplicationKey RemoteKey{_pApplication->m_Settings};
-
-		if (mp_KnownRemoteApplications[RemoteKey](mp_State.m_HostID).f_WasCreated())
-			fp_NewRemoteKnownApplication(RemoteKey, mp_State.m_HostID);
+		fp_AddKnownHost(CRemoteApplicationKey{_pApplication->m_Settings}, mp_State.m_HostID);
 
 		fp_SendAppToRemoteAppManagers(_pApplication);
 		fp_SendAppChange_AddedOrChanged(*_pApplication);

@@ -89,6 +89,7 @@ namespace NMib::NCloud::NAppManager
 						co_return {};
 
 					auto &RemoteAppManager = *pRemoteAppManager;
+					TCMap<CRemoteApplicationKey, TCSet<CStr>> NewKnownHosts;
 
 					if (_bInitial)
 					{
@@ -105,10 +106,7 @@ namespace NMib::NCloud::NAppManager
 								auto &ChangeData = Change.f_Get<CAppManagerCoordinationInterface::EAppChange_Update>();
 								RemoteAppManager.m_AppInfos[ChangeData.m_Application].m_AppInfo = ChangeData;
 
-								CRemoteApplicationKey RemoteKey{ChangeData};
-
-								if (mp_KnownRemoteApplications[RemoteKey](HostID).f_WasCreated())
-									fp_NewRemoteKnownApplication(RemoteKey, HostID);
+								fp_AddKnownHost(CRemoteApplicationKey{ChangeData}, HostID, NewKnownHosts);
 								break;
 							}
 						case CAppManagerCoordinationInterface::EAppChange_Remove:
@@ -125,7 +123,16 @@ namespace NMib::NCloud::NAppManager
 								RemoteKey.m_Group = ChangeData.m_Group;
 								RemoteKey.m_VersionManagerApplication = ChangeData.m_VersionManagerApplication;
 
-								RemoteAppManager.m_KnownApplications[RemoteKey] += ChangeData.m_KnownHosts;
+								if (!RemoteKey.f_TracksKnownHosts())
+									break;
+
+								// Merge the hosts peers advertise. A peer can learn membership while disconnected and share it after
+								// reconnecting. A peer that missed a removal can also advertise the retired host again.
+								for (auto &KnownHost : ChangeData.m_KnownHosts)
+								{
+									RemoteAppManager.m_KnownApplications[RemoteKey][KnownHost];
+									fp_AddKnownHost(RemoteKey, KnownHost, NewKnownHosts);
+								}
 								break;
 							}
 						case CAppManagerCoordinationInterface::EAppChange_RemoveKnownHosts:
@@ -149,6 +156,8 @@ namespace NMib::NCloud::NAppManager
 							}
 						}
 					}
+
+					fp_PublishNewKnownHosts(NewKnownHosts);
 
 					fp_OnAppUpdateInfoChange();
 					co_return {};
@@ -219,7 +228,7 @@ namespace NMib::NCloud::NAppManager
 			for (auto &pApplication : mp_Applications)
 			{
 				CRemoteApplicationKey RemoteKey{pApplication->m_Settings};
-				if (_Removal.f_Matches(RemoteKey))
+				if (RemoteKey.f_TracksKnownHosts() && _Removal.f_Matches(RemoteKey))
 					return "Host '{}' is this AppManager, which still runs application '{}' in update group '{}'"_f << HostID << pApplication->m_Name << RemoteKey.m_Group;
 			}
 
@@ -463,20 +472,48 @@ namespace NMib::NCloud::NAppManager
 		return AppInfo;
 	}
 
-	void CAppManagerActor::fp_NewRemoteKnownApplication(CRemoteApplicationKey const &_RemoteKey, CStr const &_HostID)
+	void CAppManagerActor::fp_AddKnownHost(CRemoteApplicationKey const &_RemoteKey, CStr const &_HostID, TCMap<CRemoteApplicationKey, TCSet<CStr>> &o_NewKnownHosts)
 	{
-		CAppManagerCoordinationInterface::CAppChange_AddKnownHosts AppChange;
-		AppChange.m_Group = _RemoteKey.m_Group;
-		AppChange.m_VersionManagerApplication = _RemoteKey.m_VersionManagerApplication;
-		AppChange.m_KnownHosts[_HostID];
+		if (!_RemoteKey.f_TracksKnownHosts())
+			return;
+
+		if (mp_KnownRemoteApplications[_RemoteKey](_HostID).f_WasCreated())
+			o_NewKnownHosts[_RemoteKey][_HostID];
+	}
+
+	void CAppManagerActor::fp_AddKnownHost(CRemoteApplicationKey const &_RemoteKey, CStr const &_HostID)
+	{
+		TCMap<CRemoteApplicationKey, TCSet<CStr>> NewKnownHosts;
+		fp_AddKnownHost(_RemoteKey, _HostID, NewKnownHosts);
+		fp_PublishNewKnownHosts(NewKnownHosts);
+	}
+
+	void CAppManagerActor::fp_PublishNewKnownHosts(TCMap<CRemoteApplicationKey, TCSet<CStr>> const &_NewKnownHosts)
+	{
+		if (_NewKnownHosts.f_IsEmpty())
+			return;
 
 		TCVector<CAppManagerCoordinationInterface::CAppChange> Changes;
-		Changes.f_Insert(fg_Move(AppChange));
+		auto &KnownHostsState = mp_State.m_StateDatabase.m_Data["KnownRemoteApplications"];
+
+		for (auto &KnownHosts : _NewKnownHosts)
+		{
+			auto &RemoteKey = _NewKnownHosts.fs_GetKey(KnownHosts);
+
+			auto &Change = Changes.f_Insert().f_Set<CAppManagerCoordinationInterface::EAppChange_AddKnownHosts>();
+			Change.m_Group = RemoteKey.m_Group;
+			Change.m_VersionManagerApplication = RemoteKey.m_VersionManagerApplication;
+			Change.m_KnownHosts = KnownHosts;
+
+			auto &ApplicationState = KnownHostsState[RemoteKey.m_Group][RemoteKey.m_VersionManagerApplication];
+			for (auto &KnownHost : KnownHosts)
+				ApplicationState[KnownHost] = true;
+		}
 
 		fp_BroadcastRemoteAppChanges(Changes);
 
-		mp_State.m_StateDatabase.m_Data["KnownRemoteApplications"][_RemoteKey.m_Group][_RemoteKey.m_VersionManagerApplication][_HostID] = true;
-		fp_SaveStateDatabase().f_DiscardResult();
+		// The save can be interrupted at shutdown. A peer that still remembers these hosts can advertise them again after reconnecting.
+		fp_SaveStateDatabase() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to save known hosts");
 	}
 
 	void CAppManagerActor::fp_BroadcastRemoteAppChange(CAppManagerCoordinationInterface::CAppChange &&_Change)
@@ -504,12 +541,11 @@ namespace NMib::NCloud::NAppManager
 		Change.m_Application = Application.m_Name;
 		Change = Application.f_GetRemoteAppInfo();
 
-		fp_BroadcastRemoteAppChange(fg_Move(Change));
-
 		CRemoteApplicationKey RemoteKey{Change};
 
-		if (mp_KnownRemoteApplications[RemoteKey](mp_State.m_HostID).f_WasCreated())
-			fp_NewRemoteKnownApplication(RemoteKey, mp_State.m_HostID);
+		fp_BroadcastRemoteAppChange(fg_Move(Change));
+
+		fp_AddKnownHost(RemoteKey, mp_State.m_HostID);
 	}
 
 	void CAppManagerActor::fp_SendRemovedAppToRemoteAppManagers(TCSharedPointer<CApplication> const &_pApplication)

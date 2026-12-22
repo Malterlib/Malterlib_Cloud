@@ -76,11 +76,13 @@ namespace NMib::NCloud::NAppManager
 				fsp_ReadApplicationVersions(ApplicationJson, Application, PendingSelfUpdate);
 				fsp_ReadApplicationState(ApplicationJson, Application);
 
-				mp_KnownRemoteApplications[CRemoteApplicationKey{Application.m_Settings}][mp_State.m_HostID];
+				if (fp_AddOwnHostToKnownRemoteApplications(Application.m_Settings))
+					bChangedDatabase = true;
 			}
 		}
 
-		fp_ReadKnownRemoteApplications();
+		if (fp_ReadKnownRemoteApplications())
+			bChangedDatabase = true;
 
 		if (!PendingSelfUpdate.m_Name.f_IsEmpty())
 			fp_StartPendingSelfUpdateReporting(PendingSelfUpdate);
@@ -384,16 +386,47 @@ namespace NMib::NCloud::NAppManager
 		}
 	}
 
-	void CAppManagerActor::fp_ReadKnownRemoteApplications()
+	bool CAppManagerActor::fp_AddOwnHostToKnownRemoteApplications(CApplicationSettings const &_Settings)
 	{
-		auto *pKnownRemoteHosts = mp_State.m_StateDatabase.m_Data.f_GetMember("KnownRemoteApplications");
-		if (!pKnownRemoteHosts)
-			return;
+		CRemoteApplicationKey RemoteKey{_Settings};
+		if (!RemoteKey.f_TracksKnownHosts())
+			return false;
 
+		mp_KnownRemoteApplications[RemoteKey][mp_State.m_HostID];
+
+		// Persist the local host under the application's update key so it remains known after the local application leaves that group.
+		auto &KnownHostsState = mp_State.m_StateDatabase.m_Data["KnownRemoteApplications"][RemoteKey.m_Group][RemoteKey.m_VersionManagerApplication];
+		if (KnownHostsState.f_GetMember(mp_State.m_HostID))
+			return false;
+
+		KnownHostsState[mp_State.m_HostID] = true;
+
+		return true;
+	}
+
+	bool CAppManagerActor::fp_ReadKnownRemoteApplications()
+	{
+		auto *pKnownRemoteHosts = mp_State.m_StateDatabase.m_Data.f_GetMember("KnownRemoteApplications", EJsonType_Object);
+		if (!pKnownRemoteHosts)
+			return false;
+
+		bool bChangedDatabase = false;
+		TCVector<CStr> EmptyGroups;
 		for (auto &Group : pKnownRemoteHosts->f_Object())
 		{
 			CRemoteApplicationKey RemoteKey;
 			RemoteKey.m_Group = Group.f_Name();
+
+			// Drop old entries with no VersionManager application so unrelated local packages cannot share a known-host list.
+			if (Group.f_Value().f_RemoveMember(""))
+			{
+				bChangedDatabase = true;
+				if (Group.f_Value().f_Object().f_IsEmpty())
+				{
+					EmptyGroups.f_Insert(Group.f_Name());
+					continue;
+				}
+			}
 
 			for (auto &Application : Group.f_Value().f_Object())
 			{
@@ -403,6 +436,11 @@ namespace NMib::NCloud::NAppManager
 					mp_KnownRemoteApplications[RemoteKey][KnownHost.f_Name()];
 			}
 		}
+
+		for (auto &Group : EmptyGroups)
+			pKnownRemoteHosts->f_RemoveMember(Group);
+
+		return bChangedDatabase;
 	}
 
 	TCFuture<void> CAppManagerActor::fp_UpdateApplicationJson(TCSharedPointer<CApplication> _pApplication)
