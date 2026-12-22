@@ -77,4 +77,9 @@ namespace NMib::NCloud::NAppManager
 		for (auto &fEnd : AgentCallEnds)
 			fEnd(_Error);
 	}
+
+	bool CEnvironment::f_GuestWorkClosed() const
+	{
+		return m_nGuestWorkClosed != 0;
+	}
 }

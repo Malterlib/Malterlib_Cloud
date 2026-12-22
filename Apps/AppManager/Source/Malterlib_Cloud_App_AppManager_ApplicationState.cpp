@@ -108,6 +108,16 @@ namespace NMib::NCloud::NAppManager
 		if (auto pValue = o_Json.f_GetMember("RunAsUserHasShell", EJsonType_Boolean))
 			o_Settings.m_bRunAsUserHasShell = pValue->f_Boolean();
 
+		if (auto *pValue = o_Json.f_GetMember("OSDependencies", EJsonType_Object))
+		{
+			for (auto &Selector : pValue->f_Object())
+			{
+				auto &Packages = o_Settings.m_OSDependencies[Selector.f_Name()];
+				for (auto &Package : Selector.f_Value().f_Array())
+					Packages.f_Insert(Package.f_String());
+			}
+		}
+
 		if (auto *pValue = o_Json.f_GetMember("Backup"))
 			fsp_ReadBackupSettings(*pValue, o_Settings);
 
@@ -366,6 +376,15 @@ namespace NMib::NCloud::NAppManager
 		for (auto &File : o_Json["Files"].f_Array())
 			o_Application.m_Files.f_Insert(File.f_String());
 
+		if (auto pValue = o_Json.f_GetMember("LowPortExecutablesToGrant", EJsonType_Object))
+		{
+			for (auto &Member : pValue->f_Object())
+			{
+				if (Member.f_Value().f_IsString())
+					o_Application.m_LowPortExecutablesToGrant[Member.f_Name()] = Member.f_Value().f_String();
+			}
+		}
+
 		if (auto pValue = o_Json.f_GetMember("AssociatedHostID", EJsonType_String))
 			o_Application.m_AssociatedHostID = pValue->f_String();
 
@@ -486,6 +505,12 @@ namespace NMib::NCloud::NAppManager
 		ApplicationJson["LastTriedInstalledVersion"] = Application.m_LastTriedInstalledVersion.f_ToJson<CEJsonSortedYaml>();
 		ApplicationJson["LastTriedInstalledVersionInfo"] = Application.m_LastTriedInstalledVersionInfo.f_ToJson<CEJsonSortedYaml>();
 		ApplicationJson["LastTriedInstalledVersionError"] = Application.m_LastTriedInstalledVersionError;
+		{
+			auto &ToGrant = ApplicationJson["LowPortExecutablesToGrant"] = CEJsonSortedYaml();
+			ToGrant.f_Object();
+			for (auto &Digest : Application.m_LowPortExecutablesToGrant)
+				ToGrant[Application.m_LowPortExecutablesToGrant.fs_GetKey(Digest)] = Digest;
+		}
 
 		ApplicationJson["WantVersion"] = Application.m_WantVersion.f_ToJson<CEJsonSortedYaml>();
 		ApplicationJson["WantVersionInfo"] = Application.m_WantVersionInfo.f_ToJson<CEJsonSortedYaml>();
@@ -526,6 +551,18 @@ namespace NMib::NCloud::NAppManager
 #ifdef DPlatformFamily_Windows
 		ApplicationJson["RunAsUserPassword"] = Settings.m_RunAsUserPassword;
 #endif
+
+		{
+			auto &Json = ApplicationJson["OSDependencies"] = CEJsonSortedYaml();
+			Json.f_Object();
+			for (auto &Packages : Settings.m_OSDependencies)
+			{
+				auto &PackagesJson = Json[Settings.m_OSDependencies.fs_GetKey(Packages)];
+				PackagesJson.f_Array().f_Clear();
+				for (auto &Package : Packages)
+					PackagesJson.f_Insert(Package);
+			}
+		}
 
 		ApplicationJson["Backup"] = fsp_BackupSettingsToJson(Settings);
 

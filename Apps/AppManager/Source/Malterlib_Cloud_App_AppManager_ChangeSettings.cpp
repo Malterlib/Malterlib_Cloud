@@ -80,7 +80,7 @@ namespace NMib::NCloud::NAppManager
 
 		auto BlockingActorCheckout = fg_BlockingActor();
 
-		co_await
+		auto LowPortExecutablesToGrant = co_await
 			(
 				g_Dispatch(BlockingActorCheckout) /
 				[
@@ -90,7 +90,7 @@ namespace NMib::NCloud::NAppManager
 					, VersionInfo = _pApplication->m_LastInstalledVersionInfo
 					, pAbort = mp_pAbortFileReplacements
 				]
-				() mutable
+				() mutable -> TCOptional<TCMap<CStr, CStr>>
 				{
 					if (_OldVersion < 0x101)
 					{
@@ -130,7 +130,7 @@ namespace NMib::NCloud::NAppManager
 							}
 						}
 
-						fsp_UpdateApplicationFilePermissions
+						return fsp_UpdateApplicationFilePermissions
 							(
 								Directory
 								, _pApplication
@@ -144,9 +144,14 @@ namespace NMib::NCloud::NAppManager
 							)
 						;
 					}
+
+					return {};
 				}
 			)
 		;
+
+		if (LowPortExecutablesToGrant)
+			_pApplication->m_LowPortExecutablesToGrant = fg_Move(*LowPortExecutablesToGrant);
 
 		if (_OldVersion < 0x101)
 		{
@@ -496,11 +501,12 @@ namespace NMib::NCloud::NAppManager
 						, VersionInfo = pApplication->m_LastInstalledVersionInfo
 						, pAbort = mp_pAbortFileReplacements
 					]
+					() -> TCMap<CStr, CStr>
 					{
 						// After a crash between file replacement and the state save, VersionInfo still describes the previous files; packages are
 						// trusted, so granting the previous version's low-port executables to the new files is accepted.
 						fsp_CreateApplicationUserGroup(NewSettings, fOnInfo, Directory / ".home", pUniqueUserGroup);
-						fsp_UpdateApplicationFilePermissions
+						return fsp_UpdateApplicationFilePermissions
 							(
 								Directory
 								, pApplication
@@ -531,6 +537,13 @@ namespace NMib::NCloud::NAppManager
 			co_return Auditor.f_Exception("Failed to save application state: {}"_f << UpdateJsonResults.f_GetExceptionStr());
 		else
 			State.m_Params.m_fOnInfo("Application state successfully stored, so any changes will persist");
+
+		// Persist the pending capability list after the ownership pass because changing ownership can clear a grant.
+		if (pApplication->m_LowPortExecutablesToGrant != *Result)
+		{
+			pApplication->m_LowPortExecutablesToGrant = fg_Move(*Result);
+			co_await (fp_UpdateApplicationJson(pApplication) % "Failed to save application state" % Auditor);
+		}
 
 		co_return {};
 	}

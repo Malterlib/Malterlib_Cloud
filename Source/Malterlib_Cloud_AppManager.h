@@ -196,6 +196,7 @@ namespace NMib::NCloud
 			NStr::CStr m_RunAsGroup;
 			bool m_bRunAsUserHasShell = false;
 
+			NContainer::TCMap<NStr::CStr, NContainer::TCVector<NStr::CStr>> m_OSDependencies;
 			NContainer::TCMap<NStr::CStr, NFile::CDirectoryManifestConfig::CDestination> m_Backup_IncludeWildcards;
 			NContainer::TCSet<NStr::CStr> m_Backup_ExcludeWildcards;
 			NContainer::TCMap<NStr::CStr, NFile::EDirectoryManifestSyncFlag> m_Backup_AddSyncFlagsWildcards;
@@ -235,9 +236,10 @@ namespace NMib::NCloud
 			void f_Stream(tf_CStream &_Stream);
 
 			NStorage::TCOptional<EEnvironmentType> m_Type;
-			NStorage::TCOptional<NStr::CStr> m_AgentApplication;  /// The agent executable comes from this application when one is selected.
-			NStorage::TCOptional<NStr::CStr> m_ParentApplication; /// Stores the environment under this application's directory, which can be encrypted.
+			NStorage::TCOptional<NStr::CStr> m_AgentApplication;                     /// The agent executable comes from this application when one is selected.
+			NStorage::TCOptional<NStr::CStr> m_ParentApplication;                    /// Stores the environment under this application's directory, which can be encrypted.
 			NStorage::TCOptional<bool> m_AutoStart;
+			NStorage::TCOptional<NContainer::TCVector<NStr::CStr>> m_OSDependencies; /// Supplements the agent application's OS dependencies.
 		};
 
 		struct CEnvironmentInfo
@@ -255,6 +257,7 @@ namespace NMib::NCloud
 			NStr::CStr m_AgentApplication;
 			NStr::CStr m_ParentApplication;
 			bool m_bAutoStart = true;
+			NContainer::TCVector<NStr::CStr> m_OSDependencies;
 
 			NContainer::TCSet<NStr::CStr> m_Applications; /// Applications configured to launch in this environment, including those currently stopped.
 		};

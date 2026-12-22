@@ -10,10 +10,10 @@ environment records and lifecycle flags. Instance actors report events to the ma
 another call has changed the state, so check synchronously when the next operation relies on the result.
 
 - **A part** is a struct on the thread of the AppManager actor, derived from `CActorInternal`. Use one for state that is checked and then
-  changed together with application state in one actor turn, such as whether an environment accepts an application.
-- **An actor** has its own state and talks to something outside the AppManager, such as a process. An actor never decides from a copy of
-  application or environment state, since the copy can be old when it is used. The exception is `CEnvironmentActor`, which keeps the settings
-  that its start began to prepare: a later change applies at the next start.
+  changed together with application state in one actor turn, such as whether an environment admits an update.
+- **An actor** has its own state and talks to something outside the AppManager, such as a process or a package manager. An actor never
+  decides from a copy of application or environment state, since the copy can be old when it is used. The exception is `CEnvironmentActor`,
+  which keeps the settings that its start began to prepare: a later change applies at the next start.
 
 | Directory | Responsibility |
 | --- | --- |
@@ -27,6 +27,7 @@ another call has changed the state, so check synchronously when the next operati
 | Actor | Does |
 | --- | --- |
 | `CEnvironmentActor` | One start of an environment. `CLocalEnvironmentActor` implements it |
+| `COSDependencyInstallerActor` | Installs OS packages, and gives turns to use the package manager |
 | `CProcessLauncherActor` | Runs commands, so that a shutdown can end them |
 
 ## Instance and runtime lifetime
@@ -41,6 +42,7 @@ container that survives AppManager can reconnect using those values.
 | `Environment` | `CEnvironmentManager`, with one file for each concern, such as starting, stopping or removing environments |
 | `EnvironmentTypes` | The environment actors and what they need |
 | `EnvironmentAgent` | `CEnvironmentAgentRole` |
+| `Scripts` | The scripts for OS packages, which are embedded in the executable. They take their values as arguments |
 
 A command-line window client owns the VM it boots. Reserve the bundle through the handoff so another start cannot use it
 concurrently. Direct host-side force-stop requires an instance AppManager owns.
@@ -56,7 +58,7 @@ instance is stopped. It calls the actor in this order:
 - `CEnvironmentManager` alone owns the lifecycle flags of an environment. The actors report events to it.
 - Host work that an environment must wait for, such as installs and scripts, holds a `CEnvironmentLease` for as long as it runs. Taking the
   lease and checking that the environment admits the work happen in the same actor turn. The waits also cover applications in progress,
-  which the environment tracks itself.
+  agent updates and agent configurations, which the environment tracks itself.
 - A check that must still hold when the next statement runs belongs in a plain function. The result of a coroutine that suspended
   resumes its caller through the actor queue, so other calls can run in between.
 - Everything that can take time must end at shutdown, which has 90 seconds in total. Launch commands through the

@@ -23,6 +23,7 @@ namespace NMib::NCloud::NAppManager
 		CHostMonitor::CConfig fp_MakeConfig(CEJsonSorted const &_AutoUpdateConfig);
 		TCFuture<void> fp_MonitorPaths();
 
+		TCFuture<void> fp_OnPatchingChanged(bool _bPatching);
 		TCFuture<void> fp_CheckPatchingAdmitted();
 
 		NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> fp_RebootNeededFunctor(CEJsonSorted const &_AutoUpdateConfig);
@@ -36,6 +37,8 @@ namespace NMib::NCloud::NAppManager
 
 		TCActor<CHostMonitor> mp_Monitor;
 		CStr mp_OsName;
+
+		CActorSubscription mp_PackageManagerTurn; /// Holds the package manager for the duration of automatic patching.
 
 		CActorSubscription mp_MainDirectoryMonitorSubscription;
 		CActorSubscription mp_MainConfigFileMonitorSubscription;

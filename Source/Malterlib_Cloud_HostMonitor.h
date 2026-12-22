@@ -166,7 +166,9 @@ namespace NMib::NCloud
 			fp64 m_ReportErrorAfter_RebootRequired = 2_weeks;
 
 			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> m_fOnRebootNeeded;
-			/// Called before a repair or an upgrade, and again before and after the upgrade itself. An error skips what remains of the installation.
+			/// Call with true before attempting automatic installation and false afterwards. If the first call fails, skip both the
+			/// installation and the second call.
+			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> (bool _bPatching)> m_fOnPatchingChanged;
 			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> m_fCheckPatchingAdmitted;
 			EAutomaticUpdatesFlag m_AutomaticUpdateFlags = EAutomaticUpdatesFlag::mc_None;
 		};

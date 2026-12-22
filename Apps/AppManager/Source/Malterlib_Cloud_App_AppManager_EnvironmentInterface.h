@@ -24,22 +24,33 @@ namespace NMib::NCloud::NAppManager
 			NStr::CStr m_PlatformFamily;
 		};
 
+		struct CAgentConfig
+		{
+			template <typename tf_CStream>
+			void f_Stream(tf_CStream &_Stream);
+
+			NContainer::TCMap<NStr::CStr, NContainer::TCVector<NStr::CStr>> m_OSDependencies;      /// Maps OS selectors to the environment packages required before launches.
+			NContainer::TCMap<NStr::CStr, NContainer::TCVector<NStr::CStr>> m_AgentOSDependencies; /// Maps OS selectors to the dependencies of the agent's own application.
+		};
+
 		struct CEnvironmentLaunch
 		{
 			template <typename tf_CStream>
 			void f_Stream(tf_CStream &_Stream);
 
 			NStr::CStr m_Name;
-			NStr::CStr m_Directory;               /// Local agents use the host directory.
+			NStr::CStr m_Directory;                                                           /// Local agents use the host directory.
 			NStr::CStr m_Executable;
 			NContainer::TCVector<NStr::CStr> m_Parameters;
 			NStr::CStr m_RunAsUser;
 			NStr::CStr m_RunAsGroup;
 			bool m_bRunAsUserHasShell = false;
-			NStr::CStrSecure m_RunAsUserPassword; /// Password for a Windows Local agent to use the host-created account.
+			NStr::CStrSecure m_RunAsUserPassword;                                             /// Password for a Windows Local agent to use the host-created account.
 			bool m_bDistributedApp = false;
 			NStr::CStr m_InterfaceAddress;
 			NStr::CStr m_LaunchID;
+			NContainer::TCMap<NStr::CStr, NContainer::TCVector<NStr::CStr>> m_OSDependencies; /// The agent installs the matching packages inside the environment.
+			NContainer::TCVector<NStr::CStr> m_LowPortExecutables;                            /// Paths are relative to the application directory.
 		};
 
 		struct CEnvironmentScript
@@ -78,6 +89,8 @@ namespace NMib::NCloud::NAppManager
 		virtual NConcurrency::TCFuture<uint32> f_TerminateApplication(NStr::CStr _Name) = 0;
 		virtual NConcurrency::TCFuture<void> f_RunScript(CEnvironmentScript _Script) = 0;
 
+		virtual NConcurrency::TCFuture<void> f_ConfigureAgent(CAgentConfig _Config) = 0;
+
 		static constexpr ch8 const *mc_pDefaultNamespace = "com.malterlib/Cloud/AppManagerEnvironment";
 	};
 
@@ -99,6 +112,8 @@ namespace NMib::NCloud::NAppManager
 		virtual NConcurrency::TCFuture<void> f_ReportApplicationState(CAppManagerEnvironmentInterface::CApplicationStateChange _Change) = 0;
 
 		virtual NConcurrency::TCFuture<NStr::CStr> f_RequestApplicationConnectionTicket(NStr::CStr _LaunchID) = 0;
+
+		virtual NConcurrency::TCFuture<void> f_ReportEnvironmentUpdateState(bool _bUpdating, NStr::CStr _Description) = 0;
 
 		static constexpr ch8 const *mc_pDefaultNamespace = "com.malterlib/Cloud/AppManagerEnvironmentHost";
 	};

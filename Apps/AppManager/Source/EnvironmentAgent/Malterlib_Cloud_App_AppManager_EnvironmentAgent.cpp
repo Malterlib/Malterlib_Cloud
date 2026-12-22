@@ -14,6 +14,11 @@ namespace NMib::NCloud::NAppManager
 	{
 	}
 
+	bool CAppManagerActor::CEnvironmentAgentRole::f_IsHostConnected() const
+	{
+		return !!mp_HostActor;
+	}
+
 	void CAppManagerActor::CEnvironmentAgentRole::f_ForwardApplicationStateChange(CAppManagerEnvironmentInterface::CApplicationStateChange &&_Change)
 	{
 		if (!mp_HostActor)
@@ -123,6 +128,69 @@ namespace NMib::NCloud::NAppManager
 			co_return DMibErrorInstance("No environment host connected");
 
 		co_return co_await mp_HostActor.f_CallActor(&CAppManagerEnvironmentHostInterface::f_RequestApplicationConnectionTicket)(_LaunchID);
+	}
+
+	// Report package maintenance to the host so it can defer reboots and environment stops.
+	TCFuture<void> CAppManagerActor::CEnvironmentAgentRole::f_ReportBusy()
+	{
+		if (!mp_HostActor)
+			co_return {};
+
+		co_return co_await mp_HostActor.f_CallActor(&CAppManagerEnvironmentHostInterface::f_ReportEnvironmentUpdateState)
+			(mp_pThis->mp_nOSDependencyInstalls != 0, CStr("Installing OS updates"))
+			.f_Timeout(60.0, "Timed out reporting package maintenance to the environment host")
+		;
+	}
+
+	TCFuture<void> CAppManagerActor::CEnvironmentAgentRole::CInterface::f_ConfigureAgent(CAgentConfig _Config)
+	{
+		auto pThis = m_pThis;
+
+		// Number each configuration as it arrives because package installation can delay its completion.
+		umint ConfigurationSequence = ++pThis->mp_pEnvironmentAgent->mp_ConfigurationSequence;
+
+		// The agent can run without its OS dependencies. Leave a failed installation retryable by the next configuration. Launches
+		// wait for the configuration while it installs them, which a standard setup finishes well within the configuration's hour.
+		if (!_Config.m_AgentOSDependencies.f_IsEmpty())
+		{
+			TCSharedPointer<bool> pInstalls = fg_Construct(false);
+			auto Result = co_await pThis->mp_OSDependencyInstaller
+				(
+					&COSDependencyInstallerActor::f_Install
+					, fg_Move(_Config.m_AgentOSDependencies)
+					, g_ActorFunctor / [pInstalls]() -> TCFuture<void>
+					{
+						*pInstalls = true;
+						DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Checking OS dependencies for the agent");
+
+						co_return {};
+					}
+				)
+				.f_Wrap()
+			;
+			if (Result && *pInstalls)
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Finished checking OS dependencies for the agent");
+			else if (!Result)
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to install the agent OS dependencies: {}", Result.f_GetExceptionStr());
+		}
+
+		// Skip the old environment package list when a newer configuration has supplied its own list.
+		CStr DependencyError;
+		if (!_Config.m_OSDependencies.f_IsEmpty() && ConfigurationSequence == pThis->mp_pEnvironmentAgent->mp_ConfigurationSequence)
+		{
+			auto Result = co_await pThis->mp_OSDependencyInstaller(&COSDependencyInstallerActor::f_Install, fg_Move(_Config.m_OSDependencies), TCActorFunctor<TCFuture<void> ()>()).f_Wrap();
+			if (!Result)
+				DependencyError = "Failed to install OS dependencies for the environment. {}"_f << Result.f_GetExceptionStr();
+		}
+
+		// The host loses the update state on disconnect, so report it again on configuration after reconnect.
+		if (pThis->mp_nOSDependencyInstalls)
+			co_await pThis->mp_pEnvironmentAgent->f_ReportBusy().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to report the environment update state");
+
+		if (!DependencyError.f_IsEmpty())
+			co_return DMibErrorInstance(DependencyError);
+
+		co_return {};
 	}
 
 	TCFuture<void> CAppManagerActor::CEnvironmentAgentRole::f_DestroyHostConnection()

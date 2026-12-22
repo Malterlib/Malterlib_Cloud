@@ -386,6 +386,13 @@ namespace NMib::NCloud::NAppManager
 
 			co_await mp_pEnvironmentManager->f_EnsureEnvironmentStarted(pEnvironment);
 
+			// Repeat the wait if a settings change queued a new configuration before the script could start.
+			do
+			{
+				co_await (mp_pEnvironmentManager->f_WaitForEnvironmentAgentConfiguration(pEnvironment) % "Cannot run update script: failed to configure the environment");
+			}
+			while (pEnvironment->m_nPendingAgentConfigurations);
+
 			if (_pApplication->m_bDeleted)
 				co_return DMibErrorInstance("Cannot run update script: application '{}' was removed"_f << _pApplication->m_Name);
 
@@ -403,10 +410,8 @@ namespace NMib::NCloud::NAppManager
 			if (!pEnvironment->m_AgentInterface)
 				co_return DMibErrorInstance("Cannot run update script: the agent of environment '{}' disconnected"_f << pEnvironment->m_Name);
 
-			// A stop that began while this call waited would interrupt the script, and the agent stays connected while applications stop. A post-update
-			// script that a stop or restart refuses here fails like one that fails by itself and leaves launch allowed, as one that shutdown refuses:
-			// the application keeps its last migrated version, which the next update passes to the script as the previous version.
-			if (pEnvironment->m_bStopping || pEnvironment->m_bStartAbortRequested)
+			// Closing guest work also refuses the next script from an update already admitted.
+			if (pEnvironment->m_bStopping || pEnvironment->m_bStartAbortRequested || pEnvironment->f_GuestWorkClosed())
 				co_return DMibErrorInstance("Cannot run update script: environment '{}' is stopping"_f << pEnvironment->m_Name);
 
 			if (mp_State.m_bStoppingApp || mp_Shutdown.f_RefusesLaunches())

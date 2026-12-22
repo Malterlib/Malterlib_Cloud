@@ -22,6 +22,8 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = fp_CheckNotStoppedManually(_pApplication, *_pEnvironment))
 			co_return pException;
 
+		CEnvironmentLaunchPreparation Preparation;
+
 		// Let the launch reply complete outside the abort check so a removal that occurs during launch can still clean up the resulting
 		// process.
 		{
@@ -37,7 +39,33 @@ namespace NMib::NCloud::NAppManager
 				)
 			;
 
-			co_await fp_PrepareEnvironmentLaunch(_pApplication, _pEnvironment);
+			auto PreparationResult = co_await fp_PrepareEnvironmentLaunch(_pApplication, _pEnvironment).f_Wrap();
+			if (!PreparationResult)
+			{
+				co_await fp_WaitForPendingAppStop(_pApplication);
+
+				co_return PreparationResult.f_GetException();
+			}
+
+			Preparation = fg_Move(*PreparationResult);
+
+			// Wait for configuration immediately before launch. Repeat the wait if a settings change queued another configuration while
+			// this one was pending.
+			auto ConfigureResult = co_await f_WaitForEnvironmentAgentConfiguration(_pEnvironment).f_Wrap();
+			while (ConfigureResult && _pEnvironment->m_nPendingAgentConfigurations)
+				ConfigureResult = co_await f_WaitForEnvironmentAgentConfiguration(_pEnvironment).f_Wrap();
+
+			co_await fp_WaitForPendingAppStop(_pApplication);
+
+			if (!ConfigureResult)
+			{
+				if (fp_LeaveLaunchToStop(*_pApplication))
+					co_return DMibErrorInstance("Application was stopped while its environment was prepared");
+
+				mp_pThis->fp_OnLaunchFailed(_pApplication, "Failed to configure environment '{}': {}"_f << _pEnvironment->m_Name << ConfigureResult.f_GetExceptionStr());
+
+				co_return ConfigureResult.f_GetException();
+			}
 		}
 
 		// Recheck after waiting for the agent to start and configure. A stop could have run before AppManager sent the launch.
@@ -53,7 +81,7 @@ namespace NMib::NCloud::NAppManager
 		_pApplication->m_LaunchID = NewLaunchID;
 		umint AppInterfaceAssignSequence = _pApplication->m_AppInterfaceAssignSequence;
 
-		auto Launch = fp_MakeEnvironmentLaunch(*_pApplication, *_pEnvironment);
+		auto Launch = fp_MakeEnvironmentLaunch(*_pApplication, *_pEnvironment, fg_Move(Preparation));
 
 		if (auto pException = fp_CheckNotStoppedManually(_pApplication, *_pEnvironment))
 			co_return pException;
@@ -173,7 +201,8 @@ namespace NMib::NCloud::NAppManager
 		return DMibErrorInstance(Status);
 	}
 
-	auto CAppManagerActor::CEnvironmentManager::fp_PrepareEnvironmentLaunch(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment) -> TCFuture<void>
+	auto CAppManagerActor::CEnvironmentManager::fp_PrepareEnvironmentLaunch(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment)
+		-> TCFuture<CEnvironmentLaunchPreparation>
 	{
 		auto OnResume = co_await fg_OnResume
 			(
@@ -199,10 +228,68 @@ namespace NMib::NCloud::NAppManager
 			co_return EnsureResult.f_GetException();
 		}
 
-		co_return {};
+		CEnvironmentLaunchPreparation Preparation;
+		Preparation.m_LowPortExecutables = co_await fp_FindLowPortExecutablesToLaunch(_pApplication, _pEnvironment);
+
+		co_return fg_Move(Preparation);
 	}
 
-	auto CAppManagerActor::CEnvironmentManager::fp_MakeEnvironmentLaunch(CApplication &_Application, CEnvironment const &_Environment) -> CAppManagerEnvironmentInterface::CEnvironmentLaunch
+	// For a Local agent, select pending grants by checking digests before sending the executable names.
+	auto CAppManagerActor::CEnvironmentManager::fp_FindLowPortExecutablesToLaunch(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment)
+		-> TCFuture<TCVector<CStr>>
+	{
+		TCVector<CStr> LowPortExecutables;
+
+#ifdef DPlatformFamily_Linux
+		if (!_pApplication->m_LowPortExecutablesToGrant.f_IsEmpty())
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			auto InstalledResult = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [Directory = _pApplication->f_GetDirectory(), ToGrant = _pApplication->m_LowPortExecutablesToGrant]()
+					{
+						return fsp_FindInstalledLowPortExecutables(Directory, ToGrant);
+					}
+				)
+				.f_Wrap()
+			;
+
+			if (InstalledResult)
+				LowPortExecutables = fg_Move(*InstalledResult);
+			else
+				fg_Move(InstalledResult) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to read the low port executables");
+		}
+#endif
+
+		co_return fg_Move(LowPortExecutables);
+	}
+
+#ifdef DPlatformFamily_Linux
+	TCVector<CStr> CAppManagerActor::CEnvironmentManager::fsp_FindInstalledLowPortExecutables(CStr const &_Directory, TCMap<CStr, CStr> const &_ToGrant)
+	{
+		TCVector<CStr> Installed;
+		for (auto &Digest : _ToGrant)
+		{
+			auto &Executable = _ToGrant.fs_GetKey(Digest);
+			try
+			{
+				if (!fg_AppManager_InstalledLowPortExecutablePath(_Directory, Executable, Digest).f_IsEmpty())
+					Installed.f_Insert(Executable);
+			}
+			catch (CException const &_Exception)
+			{
+				[[maybe_unused]] auto &Exception = _Exception;
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to read the low port executable '{}': {}", _Directory / Executable, Exception);
+			}
+		}
+
+		return Installed;
+	}
+#endif
+
+	auto CAppManagerActor::CEnvironmentManager::fp_MakeEnvironmentLaunch(CApplication &_Application, CEnvironment const &_Environment, CEnvironmentLaunchPreparation &&_Preparation)
+		-> CAppManagerEnvironmentInterface::CEnvironmentLaunch
 	{
 		CAppManagerEnvironmentInterface::CEnvironmentLaunch Launch;
 		Launch.m_Name = _Application.m_Name;
@@ -218,6 +305,8 @@ namespace NMib::NCloud::NAppManager
 		Launch.m_bDistributedApp = _Application.m_Settings.m_bDistributedApp;
 		Launch.m_InterfaceAddress = mp_pThis->mp_State.m_LocalAddress.f_Encode();
 		Launch.m_LaunchID = _Application.m_LaunchID;
+		Launch.m_OSDependencies = _Application.m_Settings.m_OSDependencies;
+		Launch.m_LowPortExecutables = fg_Move(_Preparation.m_LowPortExecutables);
 
 		return Launch;
 	}

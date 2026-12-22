@@ -56,6 +56,17 @@ namespace NMib::NCloud::NAppManager
 				"Use --environment-stop to block automatic starts until an explicit start or restart."
 			}
 		;
+		auto SettingsOption_OSDependencies = "OSDependencies?"_o=
+			{
+				"Names"_o= _o["--os-dependencies"]
+				, "Default"_o= _o[]
+				, "Type"_o= _o[""]
+				, "Description"_o= "Additional OS packages to install before launching applications in this environment.\n"
+				"The agent also installs dependencies from its own application package, except in read-only containers.\n"
+				"Pass a list such as '[\"htop\", \"strace\"]'.\n"
+				"Setting a nonempty list for a Local environment requires AppManager/EnvironmentHostAccess. Packages install on the host."
+			}
+		;
 		auto fStripDefault = [](auto &&_Template)
 			{
 				auto Return = _Template;
@@ -82,6 +93,7 @@ namespace NMib::NCloud::NAppManager
 						, SettingsOption_AgentApplication
 						, fg_ParentApplicationOption()
 						, SettingsOption_AutoStart
+						, SettingsOption_OSDependencies
 					}
 				}
 				, [this](CEJsonSorted &&_Params, NStorage::TCSharedPointer<CCommandLineControl> &&_pCommandLine)
@@ -102,6 +114,7 @@ namespace NMib::NCloud::NAppManager
 						, fStripDefault(SettingsOption_AgentApplication)
 						, fStripDefault(fg_ParentApplicationOption())
 						, fStripDefault(SettingsOption_AutoStart)
+						, fStripDefault(SettingsOption_OSDependencies)
 					}
 				}
 				, [this](CEJsonSorted &&_Params, NStorage::TCSharedPointer<CCommandLineControl> &&_pCommandLine)

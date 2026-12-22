@@ -86,10 +86,10 @@ namespace NMib::NCloud::NAppManager
 			Options.m_AllowExist[CFile::fs_GetPath(*State.m_pDownloadDirectory)];
 
 		auto BlockingActorCheckout = fg_BlockingActor();
-		auto Files = co_await
+		auto [Files, LowPortExecutablesToGrant] = co_await
 			(
 				g_Dispatch(BlockingActorCheckout) / [pApplication, Options = fg_Move(Options), fOnInfo = State.m_Params.m_fOnInfo, bNullPackage = State.m_bNullApplication]
-				() mutable -> TCVector<CStr>
+				() mutable -> TCTuple<TCVector<CStr>, TCMap<CStr, CStr>>
 				{
 					CStr Directory = Options.m_Destination;
 					auto pUniqueUserGroup = Options.m_pUniqueUserGroup;
@@ -101,7 +101,7 @@ namespace NMib::NCloud::NAppManager
 					if (!bNullPackage)
 						Files = CPackageInstaller(fg_Move(Options)).f_Install();
 
-					fsp_UpdateApplicationFilePermissions
+					auto LowPortExecutablesToGrant = fsp_UpdateApplicationFilePermissions
 						(
 							Directory
 							, pApplication
@@ -115,11 +115,13 @@ namespace NMib::NCloud::NAppManager
 						)
 					;
 
-					return Files;
+					return {fg_Move(Files), fg_Move(LowPortExecutablesToGrant)};
 				}
 				% "Failed to unpack application" % Auditor
 			)
 		;
+
+		pApplication->m_LowPortExecutablesToGrant = fg_Move(LowPortExecutablesToGrant);
 
 		co_return fg_Move(Files);
 	}

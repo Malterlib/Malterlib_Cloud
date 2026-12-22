@@ -54,7 +54,7 @@ namespace NMib::NCloud::NAppManager
 		if (!HasPermissions["Environment"])
 			co_return _Auditor.f_AccessDenied("(Environment change settings, environment name)", Permissions["Environment"]);
 
-		for (auto *pName : {"AgentApplication", "ParentApplication"})
+		for (auto *pName : {"HostAccess", "AgentApplication", "ParentApplication"})
 		{
 			if (auto *pHasPermission = HasPermissions.f_FindEqual(pName); pHasPermission && !*pHasPermission)
 				co_return _Auditor.f_AccessDenied("(Environment change settings, {})"_f << pName, Permissions[pName]);
@@ -180,6 +180,14 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		pEnvironment->m_Settings = NewSettings;
+
+		// Queue configuration before saving so host-dispatched launches and update scripts can wait for the required packages. Keep the
+		// request even if persistence fails because the new settings are already in memory.
+		if ((ChangedSettings & EEnvironmentSetting_OSDependencies) && pEnvironment->f_IsStarted())
+		{
+			_fOnInfo("Configuring the running environment agent with the changed OS dependencies");
+			fp_SendEnvironmentAgentConfig(*pEnvironment);
+		}
 
 		_fOnInfo("Saving environment state");
 		auto SaveResult = co_await fp_UpdateEnvironmentJson(pEnvironment).f_Wrap();

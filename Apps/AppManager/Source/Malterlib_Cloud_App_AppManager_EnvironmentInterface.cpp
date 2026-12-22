@@ -12,6 +12,7 @@ namespace NMib::NCloud::NAppManager
 		DPublishActorFunction(CAppManagerEnvironmentInterface::f_StopApplication);
 		DPublishActorFunction(CAppManagerEnvironmentInterface::f_TerminateApplication);
 		DPublishActorFunction(CAppManagerEnvironmentInterface::f_RunScript);
+		DPublishActorFunction(CAppManagerEnvironmentInterface::f_ConfigureAgent);
 	}
 
 	CAppManagerEnvironmentInterface::~CAppManagerEnvironmentInterface()
@@ -23,6 +24,7 @@ namespace NMib::NCloud::NAppManager
 		DPublishActorFunction(CAppManagerEnvironmentHostInterface::f_RegisterEnvironmentAgent);
 		DPublishActorFunction(CAppManagerEnvironmentHostInterface::f_ReportApplicationState);
 		DPublishActorFunction(CAppManagerEnvironmentHostInterface::f_RequestApplicationConnectionTicket);
+		DPublishActorFunction(CAppManagerEnvironmentHostInterface::f_ReportEnvironmentUpdateState);
 	}
 
 	CAppManagerEnvironmentHostInterface::~CAppManagerEnvironmentHostInterface()
@@ -51,6 +53,8 @@ namespace NMib::NCloud::NAppManager
 		_Stream % m_bDistributedApp;
 		_Stream % m_InterfaceAddress;
 		_Stream % m_LaunchID;
+		_Stream % m_OSDependencies;
+		_Stream % m_LowPortExecutables;
 	}
 	DMibDistributedStreamImplement(CAppManagerEnvironmentInterface::CEnvironmentLaunch);
 
@@ -77,4 +81,14 @@ namespace NMib::NCloud::NAppManager
 		_Stream % m_StatusSeverity;
 	}
 	DMibDistributedStreamImplement(CAppManagerEnvironmentInterface::CApplicationStateChange);
+
+	// Released agents can be older than their host. Gate new stream fields by the negotiated version or raise the minimum supported
+	// interface version for an incompatible change.
+	template <typename tf_CStream>
+	void CAppManagerEnvironmentInterface::CAgentConfig::f_Stream(tf_CStream &_Stream)
+	{
+		_Stream % m_OSDependencies;
+		_Stream % m_AgentOSDependencies;
+	}
+	DMibDistributedStreamImplement(CAppManagerEnvironmentInterface::CAgentConfig);
 }

@@ -68,7 +68,7 @@ namespace NMib::NCloud::NAppManager
 		for (auto &pEnvironment : ConfinedEnvironments)
 		{
 			if (pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_bStopping)
-				co_await (mp_pEnvironmentManager->f_StopEnvironmentNow(pEnvironment) % "Failed to stop environment before closing encryption");
+				co_await (mp_pEnvironmentManager->f_StopEnvironmentAfterAgentUpdates(pEnvironment) % "Failed to stop environment before closing encryption");
 		}
 
 		co_return {};

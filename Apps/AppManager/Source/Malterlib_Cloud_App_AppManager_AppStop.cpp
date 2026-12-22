@@ -102,6 +102,9 @@ namespace NMib::NCloud::NAppManager
 		// End application startup waits, version requests and notification waits. Subscribers still receive notifications in order.
 		mp_Shutdown.f_EndWaits();
 
+		// Close admission to new agent updates at shutdown. Environment stops end the updates that run.
+		mp_pEnvironmentManager->f_CloseGuestWorkAtShutdown();
+
 		for (auto &Download : mp_Downloads)
 		{
 			if (Download.m_ReceiveDestroy)
@@ -201,6 +204,10 @@ namespace NMib::NCloud::NAppManager
 		co_await mp_CloudManagerSubscription.f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy cloud manager interface subscription");
 
 		co_await mp_pHostMonitor->f_Destroy();
+
+		// Keep the reference so a later launch receives an error from the destroyed actor.
+		if (mp_OSDependencyInstaller)
+			co_await fg_TempCopy(mp_OSDependencyInstaller).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy the OS dependency installer");
 
 		mp_pUpdateNotifier->f_DestroySequencer();
 		co_await fg_Move(mp_EncryptionSensorReporterSequencer).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy encryption sensor reporter sequencer");

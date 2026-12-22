@@ -5,10 +5,9 @@
 # Runs the repair of the package managers: dpkg --configure -a and apt-get -f install, both keeping the configuration files that were changed locally.
 # The host monitor builds the error of a failed repair from standard error, so the end of the output of a failed apt-get goes there.
 
-# An upgrade runs the repair first, also when no dpkg run was interrupted.
+# Check again under the package manager turn, as an OS dependency installation can have been running when the patch status was read.
 if [ -n "$(dpkg --audit 2>&1)" ] || ls -A /var/lib/dpkg/updates 2>/dev/null | grep -qx '[0-9][0-9]*'; then
-	# Another dpkg run, like an administrator's, can hold the lock, so the configuration waits for it, with dpkg in the C locale so that its lock message
-	# can be recognized. A lock that stays held leaves the decision to apt-get, which waits for the lock by itself.
+	# Use the C locale so the retry can recognize dpkg lock errors.
 	Attempt=0
 	while ! Output="$(LC_ALL=C dpkg --force-confdef --force-confold --configure -a </dev/null 2>&1)"; do
 		case "$Output" in
@@ -34,8 +33,8 @@ if [ -n "$(dpkg --audit 2>&1)" ] || ls -A /var/lib/dpkg/updates 2>/dev/null | gr
 		return $FixStatus
 	}
 
-	# When apt-get -f install fails, as on indexes that name versions the mirror no longer has, the indexes are updated and the repair runs once more.
-	# apt-get update doesn't wait for the lock of the package lists, so the update retries while another apt run holds it.
+	# Stale indexes can break dependency repair. Refresh them and retry the repair.
+	# Retry package-list lock errors separately because apt-get update does not use the dpkg lock timeout.
 	if ! Fix; then
 		Attempt=0
 		while ! Output="$(apt-get update </dev/null 2>&1)"; do

@@ -28,6 +28,10 @@
 		{
 			%File "Source/EnvironmentTypes/*"
 		}
+		%Group "Scripts"
+		{
+			%File "Source/Scripts/*"
+		}
 	}
 
 	%Dependency "Lib_Malterlib_Cloud"

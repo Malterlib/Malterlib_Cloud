@@ -38,6 +38,14 @@ namespace NMib::NCloud::NAppManager
 			m_bAutoStart = pValue->f_Boolean();
 		}
 
+		if (auto *pValue = _Params.f_GetMember("OSDependencies"))
+		{
+			o_ChangedSettings |= EEnvironmentSetting_OSDependencies;
+			m_OSDependencies.f_Clear();
+			for (auto &Package : pValue->f_Array())
+				m_OSDependencies.f_Insert(Package.f_String());
+		}
+
 		return true;
 	}
 
@@ -51,6 +59,8 @@ namespace NMib::NCloud::NAppManager
 			m_ParentApplication = _Source.m_ParentApplication;
 		if (_ChangedSettings & EEnvironmentSetting_AutoStart)
 			m_bAutoStart = _Source.m_bAutoStart;
+		if (_ChangedSettings & EEnvironmentSetting_OSDependencies)
+			m_OSDependencies = _Source.m_OSDependencies;
 	}
 
 	void CEnvironmentSettings::f_FromInterfaceSettings(CAppManagerInterface::CEnvironmentSettings const &_Settings, EEnvironmentSetting &o_ChangedSettings)
@@ -75,6 +85,11 @@ namespace NMib::NCloud::NAppManager
 			m_bAutoStart = *_Settings.m_AutoStart;
 			o_ChangedSettings |= EEnvironmentSetting_AutoStart;
 		}
+		if (_Settings.m_OSDependencies)
+		{
+			m_OSDependencies = *_Settings.m_OSDependencies;
+			o_ChangedSettings |= EEnvironmentSetting_OSDependencies;
+		}
 	}
 
 	auto CEnvironmentSettings::f_ChangedSettings(CEnvironmentSettings const &_Other) const -> EEnvironmentSetting
@@ -88,6 +103,8 @@ namespace NMib::NCloud::NAppManager
 			ChangedSettings |= EEnvironmentSetting_ParentApplication;
 		if (m_bAutoStart != _Other.m_bAutoStart)
 			ChangedSettings |= EEnvironmentSetting_AutoStart;
+		if (m_OSDependencies != _Other.m_OSDependencies)
+			ChangedSettings |= EEnvironmentSetting_OSDependencies;
 
 		return ChangedSettings;
 	}
@@ -105,6 +122,11 @@ namespace NMib::NCloud::NAppManager
 
 	void CEnvironmentSettings::f_AddPermissionQueries(NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> &o_Permissions, EEnvironmentSetting _ChangedSettings) const
 	{
+		bool bHostAccess = (_ChangedSettings & EEnvironmentSetting_OSDependencies) && !m_OSDependencies.f_IsEmpty();
+
+		if (bHostAccess)
+			o_Permissions["HostAccess"] = {CPermissionQuery{"AppManager/EnvironmentHostAccess"}.f_Description("Give environments access to the host in AppManager")};
+
 		auto fAddApplication = [&](CStr const &_Name, EEnvironmentSetting _Setting, CStr const &_Application)
 			{
 				if (!(_ChangedSettings & _Setting) || _Application.f_IsEmpty())

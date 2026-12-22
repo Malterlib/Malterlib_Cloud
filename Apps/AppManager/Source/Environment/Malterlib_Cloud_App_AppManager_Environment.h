@@ -26,7 +26,10 @@ namespace NMib::NCloud::NAppManager
 		CEnvironmentLease f_HoldForInstall();
 		CEnvironmentLease f_HoldForScript();
 		CEnvironmentLease f_HoldForStopWait();
+		CEnvironmentLease f_CloseUpdateAdmission();
+		CEnvironmentLease f_CloseGuestWork();
 		bool f_IsStarted() const;
+		bool f_GuestWorkClosed() const;
 		umint f_CountExplicitStart();
 		bool f_BeginStartKeepingStopMark();
 		void f_CountManualStopRequest();
@@ -68,6 +71,13 @@ namespace NMib::NCloud::NAppManager
 		TCVector<TCPromise<void>> m_OnAgentConnected;
 		TCVector<TCPromise<void>> m_OnStartFinished;
 		TCVector<TCPromise<void>> m_OnStopFinished;
+		umint m_nPendingAgentConfigurations = 0;
+		umint m_AgentConfigurationSequence = 0;
+		TCVector<TCPromise<void>> m_OnAgentConfigured;
+		CStr m_AgentConfigurationError;              /// Most recent configuration failure, retried before launch.
+		CStr m_AgentUpdateInProgress;
+		umint m_nUpdateAdmissionClosed = 0;          /// Refuses agent updates that no operation in progress needs, until the environment stops.
+		umint m_nGuestWorkClosed = 0;                /// Refuses new agent updates, including those of operations already running.
 		bool m_bStarting = false;
 		bool m_bStartAbortRequested = false;
 		bool m_bStarted = false;

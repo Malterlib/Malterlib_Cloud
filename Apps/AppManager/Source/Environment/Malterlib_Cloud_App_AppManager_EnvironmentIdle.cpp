@@ -32,6 +32,10 @@ namespace NMib::NCloud::NAppManager
 			if (_pEnvironment->m_nPendingInstalls)
 				bInProgress = true;
 
+			// Configuration can install OS packages. Stopping the agent during installation can leave its packages broken.
+			if (_pEnvironment->m_nPendingAgentConfigurations || !_pEnvironment->m_AgentUpdateInProgress.f_IsEmpty())
+				bInProgress = true;
+
 			// Include update scripts in the idle check even after the application's operation scope has ended.
 			if (_pEnvironment->m_nRunningScripts)
 				bInProgress = true;
@@ -44,6 +48,19 @@ namespace NMib::NCloud::NAppManager
 
 			co_await fg_Timeout(10.0);
 		}
+	}
+
+	// Runs fp_WaitForEnvironmentIdle, closes the update admission, which the returned lease keeps closed, and waits again: the result of a wait
+	// resumes its caller through the actor queue, where an update can be admitted first.
+	TCFuture<CEnvironmentLease> CAppManagerActor::CEnvironmentManager::fp_CloseUpdateAdmissionWhenIdle(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		co_await fp_WaitForEnvironmentIdle(_pEnvironment);
+
+		auto UpdateAdmissionClosed = _pEnvironment->f_CloseUpdateAdmission();
+
+		co_await fp_WaitForEnvironmentIdle(_pEnvironment);
+
+		co_return fg_Move(UpdateAdmissionClosed);
 	}
 
 	CStr CAppManagerActor::CEnvironmentManager::fp_FindApplicationPreventingEnvironmentRestart(CEnvironment const &_Environment)
@@ -133,12 +150,28 @@ namespace NMib::NCloud::NAppManager
 
 		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Restarting environment '{}'", _pEnvironment->m_Name);
 
-		// Coalesce requests that arrive before the stop. Clear the pending restart when the stop starts, so a later agent update can
-		// request another restart once stopping is over.
-		ClearRestartPending.f_Clear();
-		_pEnvironment->m_bRestartWhenIdlePending = false;
+		{
+			// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine through
+			// the actor queue, where an update can be admitted first, so wait again with admission closed.
+			auto UpdateAdmissionClosed = _pEnvironment->f_CloseUpdateAdmission();
 
-		co_await fp_StopEnvironmentInternal(_pEnvironment);
+			co_await (fp_WaitForEnvironmentIdle(_pEnvironment) % CStr("Aborted the restart of environment '{}'"_f << _pEnvironment->m_Name));
+
+			if (fSuperseded())
+				co_return {};
+
+			// The agent application, or its parent, can have been removed during the wait. The environment could not start again without it, so it keeps running.
+			auto pAgentApplication = fp_FindEnvironmentAgentApplication(*_pEnvironment);
+			if (pAgentApplication ? pAgentApplication->f_IsRemoving() : !_pEnvironment->m_Settings.m_AgentApplication.f_IsEmpty())
+				co_return DMibErrorInstance("Aborted the restart of environment '{}': its agent application was removed"_f << _pEnvironment->m_Name);
+
+			// Coalesce requests that arrive before the stop. Clear the pending restart when the stop starts, so a later agent update can
+			// request another restart once stopping is over.
+			ClearRestartPending.f_Clear();
+			_pEnvironment->m_bRestartWhenIdlePending = false;
+
+			co_await fp_StopEnvironmentInternal(_pEnvironment);
+		}
 
 		// Check again after stopping because shutdown or an explicit operation may supersede this restart while it waits.
 		if (_pEnvironment->m_bDeleted || _pEnvironment->m_bStoppedManually || _pEnvironment->m_nManualStopRequests != nManualStopRequests || mp_pThis->mp_State.m_bStoppingApp)

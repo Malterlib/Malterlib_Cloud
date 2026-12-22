@@ -4,6 +4,7 @@
 #include <Mib/Encoding/JsonShortcuts>
 #include <Mib/Concurrency/AsyncDestroy>
 #include <Mib/Cryptography/RandomID>
+#include <Mib/File/FileBeneath>
 #include "Malterlib_Cloud_App_AppManager.h"
 
 #ifdef DPlatformFamily_Windows
@@ -103,12 +104,7 @@ namespace NMib::NCloud::NAppManager
 		}
 	}
 
-	// _FilesVersionInfo is the version info of the files in _ApplicationDir, which names the low port executables.
-	// _ReassignFileOwners selects with EApplicationSetting_RunAsUser and EApplicationSetting_RunAsGroup the parts of the account of _Settings
-	// that the regular files and the package directories of _Files get, for entries that an install or update brings, a changed account or a
-	// forced update of the permissions; otherwise those entries keep the owners an administrator can have given them. Setting *_pAbort ends the
-	// pass over the files with an error.
-	void CAppManagerActor::fsp_UpdateApplicationFilePermissions
+	auto CAppManagerActor::fsp_UpdateApplicationFilePermissions
 		(
 			CStr const &_ApplicationDir
 			, TCSharedPointer<CApplication> const &_pApplication
@@ -120,7 +116,10 @@ namespace NMib::NCloud::NAppManager
 			, EApplicationSetting _ReassignFileOwners
 			, NAtomic::TCAtomic<bool> const *_pAbort
 		)
+		-> TCMap<CStr, CStr>
 	{
+		TCMap<CStr, CStr> LowPortExecutablesToGrant;
+
 		// Stop before creating another entry when the abort flag is set. Shutdown can unmount the parent's encrypted storage, so its path
 		// can then refer to the unencrypted mount point.
 		if (_pAbort && _pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
@@ -204,12 +203,25 @@ namespace NMib::NCloud::NAppManager
 				catch (CException const &_Exception)
 				{
 					_fLogInfo("Failed to setup low port executable support running 'setcap cap_net_bind_service=ep {}': {}"_f << ExecutablePath << _Exception);
+
+					// Save a digest for retries after dependency installation. Check the file type before opening the executable by path.
+					try
+					{
+						if (CFileBeneath::fs_GetType(_ApplicationDir, Executable.f_String()) == EFileBeneathType::mc_File)
+							LowPortExecutablesToGrant[Executable.f_String()] = fg_AppManager_LowPortExecutableDigest(ExecutablePath);
+					}
+					catch (CException const &_Exception)
+					{
+						_fLogInfo("Could not read low-port executable '{}'. The next launch will skip granting capabilities to it. {}"_f << ExecutablePath << _Exception);
+					}
 				}
 			}
 		}
 #endif
 
 		fsp_SetApplicationDirectoryAttributes(_ApplicationDir);
+
+		return LowPortExecutablesToGrant;
 	}
 
 	TCFuture<uint32> CAppManagerActor::fp_CommandLine_StopApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
@@ -525,3 +537,33 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 }
+
+#ifdef DPlatformFamily_Linux
+namespace NMib::NCloud
+{
+	NStr::CStr fg_AppManager_LowPortExecutableDigest(NStr::CStr const &_Path)
+	{
+		return NFile::CFile::fs_GetFileChecksum_SHA256(_Path).f_GetString();
+	}
+
+	// The digest check applies at lookup time. The grant later uses the returned path.
+	NStr::CStr fg_AppManager_InstalledLowPortExecutablePath(NStr::CStr const &_Directory, NStr::CStr const &_Executable, NStr::CStr const &_InstalledDigest)
+	{
+		NStr::CStr Path = fg_AppManager_LowPortExecutablePath(_Directory, _Executable);
+		if (Path.f_IsEmpty())
+			return {};
+
+		// Skip paths that resolve to special files at lookup because the digest read can block.
+		if (NFile::CFileBeneath::fs_GetType(_Directory, _Executable) != NFile::EFileBeneathType::mc_File)
+			return {};
+
+		if (fg_AppManager_LowPortExecutableDigest(Path) != _InstalledDigest)
+		{
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Skipping low-port capabilities for '{}' because the executable changed after installation", Path);
+			return {};
+		}
+
+		return Path;
+	}
+}
+#endif

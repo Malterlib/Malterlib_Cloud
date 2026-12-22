@@ -41,6 +41,7 @@ namespace NMib::NCloud::NAppManager
 
 		Permissions["AppManager/AppAll"];
 		Permissions["AppManager/EnvironmentAll"];
+		Permissions["AppManager/EnvironmentHostAccess"];
 
 		for (auto &pApplication : mp_Applications)
 		{
@@ -121,6 +122,7 @@ namespace NMib::NCloud::NAppManager
 				, {"AppManager/AppAll", {}}
 				, {"AppManager/CommandAll", {}}
 				, {"AppManager/EnvironmentAll", {}}
+				, {"AppManager/EnvironmentHostAccess", {}}
 			}
 		;
 

@@ -437,7 +437,7 @@ namespace NMib::NCloud::NAppManager
 
 			if (!State.m_pApplication->f_IsRemoving() && !State.f_IsParentReplaced())
 			{
-				co_await
+				State.m_pApplication->m_LowPortExecutablesToGrant = co_await
 					(
 						g_Dispatch(BlockingActorCheckout) /
 						[
@@ -451,7 +451,7 @@ namespace NMib::NCloud::NAppManager
 							, pAbort = mp_pAbortFileReplacements
 						]
 						{
-							fsp_UpdateApplicationFilePermissions
+							return fsp_UpdateApplicationFilePermissions
 								(
 									OutputDirectory
 									, pApplication

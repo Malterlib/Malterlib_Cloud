@@ -346,6 +346,22 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
+		if (mp_pThis->mp_nOSDependencyInstalls)
+		{
+			fg_AddStrSep(PreventRebootDescription, "    OS dependency installations in progress: {}"_f << mp_pThis->mp_nOSDependencyInstalls, "\n");
+			bPreventReboot = true;
+		}
+
+		for (auto &pEnvironment : mp_pThis->mp_pEnvironmentManager->m_Environments)
+		{
+			auto &Environment = *pEnvironment;
+			if (Environment.m_AgentUpdateInProgress.f_IsEmpty())
+				continue;
+
+			fg_AddStrSep(PreventRebootDescription, "    Environment update in progress ({}): {}"_f << Environment.m_Name << Environment.m_AgentUpdateInProgress, "\n");
+			bPreventReboot = true;
+		}
+
 		if (PreventRebootDescription != mp_LastDescription)
 		{
 			if (bPreventReboot)

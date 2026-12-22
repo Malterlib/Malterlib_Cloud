@@ -168,26 +168,49 @@ namespace NMib::NCloud
 		// A repair can make the patch counts available again. Check them before leaving so an eligible upgrade can run in the same interval.
 		while (bUpgrade || bDpkgRecoveryNeeded)
 		{
-			if (m_Config.m_fCheckPatchingAdmitted)
+			if (m_Config.m_fOnPatchingChanged)
+			{
+				auto StartResult = co_await m_Config.m_fOnPatchingChanged(true).f_Wrap();
+				if (!StartResult)
+				{
+					DMibLogWithCategory(Malterlib/Cloud/HostMonitor, Warning, "Skipped automatic package maintenance. {}", StartResult.f_GetExceptionStr());
+					break;
+				}
+			}
+
+			// The check before the package manager turn can see the update journal of an OS dependency installation that held the turn,
+			// which dpkg writes during ordinary changes, and can miss a dpkg run that was interrupted after it, which the upgrade repairs.
+			// So the repair follows the check under the turn.
+			bDpkgRecoveryNeeded = co_await f_Patch_DpkgRecoveryNeeded();
+
+			// The application can begin to shut down while the probe runs
+			bool bStillAdmitted = true;
+			if ((bUpgrade || bDpkgRecoveryNeeded) && m_Config.m_fCheckPatchingAdmitted)
 			{
 				auto CheckResult = co_await m_Config.m_fCheckPatchingAdmitted().f_Wrap();
 				if (!CheckResult)
 				{
 					DMibLogWithCategory(Malterlib/Cloud/HostMonitor, Warning, "Skipped automatic package maintenance. {}", CheckResult.f_GetExceptionStr());
-					break;
+					bStillAdmitted = false;
 				}
 			}
 
-			auto InstallResult = co_await (bUpgrade ? f_Patch_InstallPatches() : f_Patch_RepairDpkg()).f_Wrap();
-			if (!InstallResult)
-				DMibLogWithCategory(Malterlib/Cloud/HostMonitor, Error, "Failed to install patches automatically (OS patch status): {}", InstallResult.f_GetExceptionStr());
+			if (bStillAdmitted && (bUpgrade || bDpkgRecoveryNeeded))
+			{
+				auto InstallResult = co_await (bUpgrade ? f_Patch_InstallPatches() : f_Patch_RepairDpkg()).f_Wrap();
+				if (!InstallResult)
+					DMibLogWithCategory(Malterlib/Cloud/HostMonitor, Error, "Automatic package repair or upgrade failed. {}", InstallResult.f_GetExceptionStr());
+			}
+
+			if (m_Config.m_fOnPatchingChanged)
+				co_await m_Config.m_fOnPatchingChanged(false).f_Wrap() > LogError("Failed to report patching end (OS patch status)");
 
 			if (m_bPatchingEnded)
 				co_return DMibErrorInstance("Host monitor patching has stopped");
 
 			PatchesNeeded = fPatchesNeeded(co_await f_Patch_PatchesNeeded().f_Wrap());
 
-			if (bUpgrade)
+			if (bUpgrade || !bStillAdmitted)
 				break;
 
 			bUpgrade = fUpgradeCalledFor(PatchesNeeded);

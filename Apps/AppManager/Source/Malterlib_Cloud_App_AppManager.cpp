@@ -377,8 +377,27 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+	void CAppManagerActor::fp_CreateSystemActors()
+	{
+		mp_OSDependencyInstaller = fg_ConstructActor<COSDependencyInstallerActor>
+			(
+				COSDependencyInstallerActor::COptions
+				{
+					.m_WorkingDirectory = mp_State.m_RootDirectory
+					, .m_Launcher = mp_Shutdown.f_Launcher()
+					, .m_fAdmitInstall = g_ActorFunctor / [this]() -> TCFuture<CActorSubscription>
+					{
+						co_return co_await fp_AdmitOSDependencyInstall();
+					}
+				}
+			)
+		;
+	}
+
 	TCFuture<void> CAppManagerActor::fp_StartApp(NEncoding::CEJsonSorted const _Params)
 	{
+		fp_CreateSystemActors();
+
 		CStr Environment = mp_State.m_ConfigDatabase.m_Data.f_GetMemberValue("Environment", "").f_String();
 
 		if (Environment)

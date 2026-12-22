@@ -152,7 +152,8 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+		// Close update admission so the stop cannot interrupt a newly admitted update
+		auto UpdateAdmissionClosed = co_await (fp_CloseUpdateAdmissionWhenIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
@@ -256,28 +257,38 @@ namespace NMib::NCloud::NAppManager
 			)
 		;
 
-		// Check for a later stop before recording an explicit start. The earlier restart must not supersede that stop.
-		if (pEnvironment->m_nManualStopRequests != nManualStopRequests)
-			co_return Auditor.f_Exception(fg_Format("Environment '{}' was stopped while it waited to restart", _Name));
+		{
+			// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine through
+			// the actor queue, where an update can be admitted first, so wait again with admission closed.
+			auto UpdateAdmissionClosed = pEnvironment->f_CloseUpdateAdmission();
 
-		if (mp_pThis->mp_State.m_bStoppingApp)
-			co_return Auditor.f_Exception("The AppManager is stopping");
+			co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+			if (pEnvironment->m_bDeleted)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
-		bWasStoppedManually = pEnvironment->f_BeginStartKeepingStopMark();
-		nExplicitStarts = pEnvironment->f_CountExplicitStart();
-		nSucceededExplicitStarts = pEnvironment->m_nSucceededExplicitStarts;
+			// Check for a later stop before recording an explicit start. The earlier restart must not supersede that stop.
+			if (pEnvironment->m_nManualStopRequests != nManualStopRequests)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' was stopped while it waited to restart", _Name));
 
-		co_await (fp_SetEnvironmentStoppedManually(pEnvironment, false) % "Failed to save environment state" % Auditor);
+			if (mp_pThis->mp_State.m_bStoppingApp)
+				co_return Auditor.f_Exception("The AppManager is stopping");
 
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
-		if (pEnvironment->m_bDeleted)
-			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
+			bWasStoppedManually = pEnvironment->f_BeginStartKeepingStopMark();
+			nExplicitStarts = pEnvironment->f_CountExplicitStart();
+			nSucceededExplicitStarts = pEnvironment->m_nSucceededExplicitStarts;
 
-		// A later manual stop supersedes this restart even if another explicit operation then supersedes that stop.
-		if (pEnvironment->m_bStoppedManually || pEnvironment->m_nManualStopRequests != nManualStopRequests)
-			co_return Auditor.f_Exception(fg_Format("Environment '{}' was stopped while it waited to restart", _Name));
+			co_await (fp_SetEnvironmentStoppedManually(pEnvironment, false) % "Failed to save environment state" % Auditor);
 
-		co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
+			co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+			if (pEnvironment->m_bDeleted)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
+
+			// A later manual stop supersedes this restart even if another explicit operation then supersedes that stop.
+			if (pEnvironment->m_bStoppedManually || pEnvironment->m_nManualStopRequests != nManualStopRequests)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' was stopped while it waited to restart", _Name));
+
+			co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
+		}
 
 		// Check again after the stop completes so a later manual stop can prevent the restart from launching.
 		if (pEnvironment->m_nManualStopRequests != nManualStopRequests)

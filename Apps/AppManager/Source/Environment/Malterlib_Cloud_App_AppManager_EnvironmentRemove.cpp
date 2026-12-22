@@ -80,7 +80,8 @@ namespace NMib::NCloud::NAppManager
 		if (pEnvironment->m_bStarting)
 			pEnvironment->f_AbortInstanceStart();
 
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment operations" % Auditor);
+		// Even an environment with no applications may be installing OS packages. Stopping then can leave the host packages broken.
+		auto UpdateAdmissionClosed = co_await (fp_CloseUpdateAdmissionWhenIdle(pEnvironment) % "Failed to wait for the environment operations" % Auditor);
 
 		co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
 

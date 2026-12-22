@@ -139,6 +139,9 @@ namespace NMib::NCloud::NAppManager
 				fAddProperty(Settings, "Parent application", Environment.m_ParentApplication);
 			fAddProperty(Settings, "Auto start", Environment.m_bAutoStart);
 
+			if (!Environment.m_OSDependencies.f_IsEmpty())
+				fAddProperty(Settings, "OS dependencies", "{vs}"_f << Environment.m_OSDependencies);
+
 			CStr Status;
 			if (Environment.m_StatusSeverity == CAppManagerInterface::EStatusSeverity_Error)
 				Status = AnsiEncoding.f_StatusError(Environment.m_Status);

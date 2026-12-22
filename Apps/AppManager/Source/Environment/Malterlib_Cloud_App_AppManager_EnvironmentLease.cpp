@@ -58,4 +58,14 @@ namespace NMib::NCloud::NAppManager
 	{
 		return CEnvironmentLease(*this, &CEnvironment::m_nStopsWaitingForStart);
 	}
+
+	CEnvironmentLease CEnvironment::f_CloseUpdateAdmission()
+	{
+		return CEnvironmentLease(*this, &CEnvironment::m_nUpdateAdmissionClosed);
+	}
+
+	CEnvironmentLease CEnvironment::f_CloseGuestWork()
+	{
+		return CEnvironmentLease(*this, &CEnvironment::m_nGuestWorkClosed);
+	}
 }

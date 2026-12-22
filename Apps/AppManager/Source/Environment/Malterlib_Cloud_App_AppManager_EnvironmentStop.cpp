@@ -42,13 +42,27 @@ namespace NMib::NCloud::NAppManager
 		;
 	}
 
-	// Stops without waiting for application idle state
-	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_StopEnvironmentNow(TCSharedPointer<CEnvironment> _pEnvironment)
+	// Stops without waiting for application idle state. Let the agent finish its updates so interruption does not leave broken packages. Shutdown
+	// doesn't wait for them: the stop ends them.
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
-		return fp_StopEnvironmentInternal(_pEnvironment);
+		auto CheckDestroy = co_await mp_pThis->f_CheckDestroyedOnResume();
+
+		auto GuestWorkClosed = _pEnvironment->f_CloseGuestWork();
+
+		while (!_pEnvironment->m_AgentUpdateInProgress.f_IsEmpty() && !_pEnvironment->m_bDeleted && !mp_pThis->mp_Shutdown.f_IsShuttingDown())
+			co_await fg_Timeout(1.0);
+
+		// An environment that was added again has the same names, so the stop would reach its instance
+		if (_pEnvironment->m_bDeleted)
+			co_return {};
+
+		co_await fp_StopEnvironmentInternal(_pEnvironment);
+
+		co_return {};
 	}
 
-	// Callers that need idle applications must wait for them before calling this stop.
+	// Callers that need idle applications or finished agent updates must drain them and close update admission before calling this stop.
 	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_StopEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
 		// Ask startup to abort and wait for it before stopping the instance. Otherwise it could launch after teardown.
@@ -139,6 +153,8 @@ namespace NMib::NCloud::NAppManager
 		_pEnvironment->m_AgentHostID = {};
 		++_pEnvironment->m_AgentInterfaceAssignSequence; // The end of this registration can arrive after the stop
 
+		_pEnvironment->m_AgentUpdateInProgress = {};
+
 		co_await fp_StopEnvironmentInstance(_pEnvironment);
 
 		// The process of an application whose stop failed ended with the agent, as when its agent disconnects, so the launch that waits for a
@@ -202,6 +218,12 @@ namespace NMib::NCloud::NAppManager
 		auto OnAgentConnected = fg_Move(_pEnvironment->m_OnAgentConnected);
 		for (auto &Promise : OnAgentConnected)
 			Promise.f_SetException(DMibErrorInstance(Error));
+
+		auto OnAgentConfigured = fg_Move(_pEnvironment->m_OnAgentConfigured);
+		for (auto &Promise : OnAgentConfigured)
+			Promise.f_SetException(DMibErrorInstance(Error));
+
+		f_OnEnvironmentAgentLost(_pEnvironment, Error);
 
 		TCSet<CStr> HostIDs;
 		if (!_pEnvironment->m_AgentHostID.f_IsEmpty())
@@ -294,6 +316,18 @@ namespace NMib::NCloud::NAppManager
 				pEnvironment->m_OnForceStopFinished.f_Insert().f_Future() > o_ForceStops;
 			else if (pEnvironment->m_Actor)
 				fp_ForceStopGuestEnvironment(pEnvironment) > o_ForceStops;
+		}
+	}
+
+	void CAppManagerActor::CEnvironmentManager::f_CloseGuestWorkAtShutdown()
+	{
+		for (auto &pEnvironment : m_Environments)
+		{
+			++pEnvironment->m_nGuestWorkClosed;
+
+			// Abort startup early because the environment's stop can begin later in AppManager shutdown.
+			if (pEnvironment->m_bStarting)
+				pEnvironment->f_AbortInstanceStart();
 		}
 	}
 

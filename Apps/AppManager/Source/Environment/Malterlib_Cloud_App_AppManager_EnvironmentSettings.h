@@ -17,6 +17,7 @@ namespace NMib::NCloud::NAppManager
 		, EEnvironmentSetting_AgentApplication  = DMibBit(1)
 		, EEnvironmentSetting_AutoStart         = DMibBit(2)
 		, EEnvironmentSetting_ParentApplication = DMibBit(3)
+		, EEnvironmentSetting_OSDependencies    = DMibBit(4)
 	};
 
 	struct CEnvironmentSettings
@@ -35,5 +36,7 @@ namespace NMib::NCloud::NAppManager
 		CStr m_ParentApplication; /// Stores the environment under this application's directory, which can be encrypted.
 
 		bool m_bAutoStart = true;
+
+		TCVector<CStr> m_OSDependencies;
 	};
 }

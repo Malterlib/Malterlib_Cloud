@@ -84,10 +84,11 @@ namespace NMib::NCloud::NAppManager
 		Settings.m_RunAsUserPassword = _Launch.m_RunAsUserPassword;
 #endif
 		Settings.m_bDistributedApp = _Launch.m_bDistributedApp;
+		Settings.m_OSDependencies = fg_Move(_Launch.m_OSDependencies);
 		Settings.m_bBackupEnabled = false;
 		Settings.m_bAutoUpdate = false;
 
-		co_await pThis->mp_pEnvironmentAgent->fp_PrepareLaunch(pApplication);
+		co_await pThis->mp_pEnvironmentAgent->fp_PrepareLaunch(pApplication, _Launch.m_LowPortExecutables);
 
 		if (pApplication->m_bDeleted)
 			co_return DMibErrorInstance("Application was deleted while launching");
@@ -105,9 +106,10 @@ namespace NMib::NCloud::NAppManager
 		co_return fg_Move(_Launch.m_LaunchID);
 	}
 
-	// Supplies the user and group that the application needs to launch. Fails when the entry is removed or replaced meanwhile. The launch itself is
-	// made outside this function, so that its failure can stop and remove the entry.
-	TCFuture<void> CAppManagerActor::CEnvironmentAgentRole::fp_PrepareLaunch(TCSharedPointer<CApplication> _pApplication)
+	// Supplies what the application needs to launch: its OS dependencies, its user and group, and the capabilities of its files. Fails
+	// when the entry is removed or replaced meanwhile. The launch itself is made outside this function, so that its failure can stop and remove
+	// the entry.
+	TCFuture<void> CAppManagerActor::CEnvironmentAgentRole::fp_PrepareLaunch(TCSharedPointer<CApplication> _pApplication, TCVector<CStr> _LowPortExecutables)
 	{
 		CStr Directory = _pApplication->m_DirectoryOverride;
 
@@ -122,6 +124,9 @@ namespace NMib::NCloud::NAppManager
 				}
 			)
 		;
+
+		// Install dependencies first because they can supply the account and capability tools used next.
+		co_await (mp_pThis->fp_EnsureOSDependencies(_pApplication) % "Failed to install the OS dependencies of the application");
 
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
@@ -148,6 +153,26 @@ namespace NMib::NCloud::NAppManager
 				)
 			;
 		}
+
+#ifdef DPlatformFamily_Linux
+		// Application dependencies can supply setcap.
+		if (!_LowPortExecutables.f_IsEmpty())
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			co_await
+				(
+					(
+						g_Dispatch(BlockingActorCheckout) / [Directory, _LowPortExecutables]()
+						{
+							fsp_SetLowPortExecutableCapabilities(Directory, _LowPortExecutables);
+						}
+					)
+					% "Failed to set the capabilities of the low port executables"
+				)
+			;
+		}
+#endif
 
 		co_return {};
 	}

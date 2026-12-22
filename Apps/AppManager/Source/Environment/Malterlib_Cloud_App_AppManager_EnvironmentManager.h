@@ -62,8 +62,9 @@ namespace NMib::NCloud::NAppManager
 		void f_RestartEnvironmentsForAgentApplication(CStr const &_ApplicationName);
 		TCFuture<void> f_RestartEnvironmentWhenIdle(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> f_SetEnvironmentSensorStatus(TCSharedPointer<CEnvironment> _pEnvironment, CStr _Status, CAppManagerInterface::EStatusSeverity _Severity);
-		TCFuture<void> f_StopEnvironmentNow(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<void> f_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment);
 		void f_ForceStopEnvironments(TCFutureVector<void> &o_ForceStops);
+		void f_CloseGuestWorkAtShutdown();
 		void f_AbortStarts();
 		TCFuture<void> f_DestroyInstances();
 		TCFuture<void> f_StopLateEnvironmentLaunch(CStr _Name, TCSharedPointer<CEnvironment> _pEnvironment, CStr _ErrorDescription);
@@ -71,6 +72,7 @@ namespace NMib::NCloud::NAppManager
 		void f_OnEnvironmentAgentDisconnected(TCSharedPointer<CEnvironment> const &_pEnvironment);
 		void f_OnEnvironmentAgentLost(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_Error);
 		TCFuture<void> f_ConfirmEnvironmentAppStart(TCSharedPointer<CApplication> _pApplication);
+		TCFuture<void> f_WaitForEnvironmentAgentConfiguration(TCSharedPointer<CEnvironment> _pEnvironment);
 		void f_OnEnvironmentApplicationStateChange(TCSharedPointer<CEnvironment> const &_pEnvironment, CAppManagerEnvironmentInterface::CApplicationStateChange const &_Change);
 		auto f_LaunchAppInEnvironment(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment, TCSharedPointer<CLaunchState> _pState)
 			-> TCFuture<CAppLaunchResult>
@@ -79,6 +81,11 @@ namespace NMib::NCloud::NAppManager
 		TCMap<CStr, TCSharedPointer<CEnvironment>> m_Environments;
 
 	private:
+		struct CEnvironmentLaunchPreparation
+		{
+			TCVector<CStr> m_LowPortExecutables;
+		};
+
 		struct CSettingsChangeAccess
 		{
 			bool m_bRequestsAutoStart = false;
@@ -87,6 +94,7 @@ namespace NMib::NCloud::NAppManager
 
 		TCFuture<void> fp_StartEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_WaitForEnvironmentIdle(TCSharedPointer<CEnvironment> _pEnvironment);
+		TCFuture<CEnvironmentLease> fp_CloseUpdateAdmissionWhenIdle(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_StopEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_ForceStopGuestEnvironment(TCSharedPointer<CEnvironment> _pEnvironment);
 		TCFuture<void> fp_StopEnvironmentAtShutdown(TCSharedPointer<CEnvironment> _pEnvironment);
@@ -126,6 +134,8 @@ namespace NMib::NCloud::NAppManager
 		void fp_EndAutoStartDelayLater(TCSharedPointer<CEnvironment> const &_pEnvironment);
 		void fp_StopEnvironmentAfterFailedStart(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_Failure);
 		TCFuture<void> fp_SetEnvironmentStoppedManually(TCSharedPointer<CEnvironment> _pEnvironment, bool _bStoppedManually);
+		void fp_SendEnvironmentAgentConfig(CEnvironment &_Environment);
+		TCFuture<void> fp_WaitForPendingAgentConfigurations(TCSharedPointer<CEnvironment> _pEnvironment);
 		CStr fp_GetAgentDeploymentSettings(CEnvironment const &_Environment);
 		TCFuture<CStr> fp_InstallEnvironmentAgent(TCSharedPointer<CEnvironment> _pEnvironment);
 		CStr fp_CheckEnvironmentRemoval(CEnvironment const &_Environment);
@@ -133,8 +143,14 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_WaitForPendingAppStop(TCSharedPointer<CApplication> _pApplication);
 		TCFuture<void> fp_AbortEnvironmentLaunch(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment);
 		CExceptionPointer fp_CheckNotStoppedManually(TCSharedPointer<CApplication> const &_pApplication, CEnvironment const &_Environment);
-		auto fp_PrepareEnvironmentLaunch(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment) -> TCFuture<void>;
-		auto fp_MakeEnvironmentLaunch(CApplication &_Application, CEnvironment const &_Environment) -> CAppManagerEnvironmentInterface::CEnvironmentLaunch;
+		auto fp_PrepareEnvironmentLaunch(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment) -> TCFuture<CEnvironmentLaunchPreparation>;
+		auto fp_FindLowPortExecutablesToLaunch(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment) -> TCFuture<TCVector<CStr>>;
+#ifdef DPlatformFamily_Linux
+		static TCVector<CStr> fsp_FindInstalledLowPortExecutables(CStr const &_Directory, TCMap<CStr, CStr> const &_ToGrant);
+#endif
+		auto fp_MakeEnvironmentLaunch(CApplication &_Application, CEnvironment const &_Environment, CEnvironmentLaunchPreparation &&_Preparation)
+			-> CAppManagerEnvironmentInterface::CEnvironmentLaunch
+		;
 		auto fp_WaitForEnvironmentLaunchedApplication(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CEnvironment> _pEnvironment, TCSharedPointer<CLaunchState> _pState)
 			-> TCFuture<CAppLaunchResult>
 		;

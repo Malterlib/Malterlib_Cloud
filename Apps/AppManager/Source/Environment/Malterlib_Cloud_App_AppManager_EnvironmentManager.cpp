@@ -108,6 +108,12 @@ namespace NMib::NCloud::NAppManager
 				Settings.m_bAutoStart = pValue->f_Boolean();
 			if (auto pValue = EnvironmentJson.f_GetMember("StoppedManually", EJsonType_Boolean))
 				Environment.m_bStoppedManually = pValue->f_Boolean();
+
+			if (auto pValue = EnvironmentJson.f_GetMember("OSDependencies", EJsonType_Array))
+			{
+				for (auto &Package : pValue->f_Array())
+					Settings.m_OSDependencies.f_Insert(Package.f_String());
+			}
 		}
 	}
 
@@ -136,6 +142,13 @@ namespace NMib::NCloud::NAppManager
 		EnvironmentJson["ParentApplication"] = Settings.m_ParentApplication;
 		EnvironmentJson["AutoStart"] = Settings.m_bAutoStart;
 		EnvironmentJson["StoppedManually"] = Environment.m_bStoppedManually;
+
+		{
+			auto &DependenciesJson = EnvironmentJson["OSDependencies"].f_Array();
+			DependenciesJson.f_Clear();
+			for (auto &Package : Settings.m_OSDependencies)
+				DependenciesJson.f_Insert(Package);
+		}
 	}
 
 	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_SetEnvironmentStoppedManually(TCSharedPointer<CEnvironment> _pEnvironment, bool _bStoppedManually)
@@ -165,10 +178,24 @@ namespace NMib::NCloud::NAppManager
 		OutEnvironment.m_StatusSeverity = _Environment.m_StatusSeverity;
 		OutEnvironment.m_HostID = _Environment.m_AgentHostID;
 
+		if
+		(
+			_Environment.m_AgentInterface
+			&& !_Environment.m_AgentConfigurationError.f_IsEmpty()
+			&& !_Environment.m_nPendingAgentConfigurations
+			&& OutEnvironment.m_StatusSeverity == CAppManagerInterface::EStatusSeverity_None
+		)
+		{
+			OutEnvironment.m_Status = "{}, configuration failed: {}"_f << _Environment.m_Status << _Environment.m_AgentConfigurationError;
+			OutEnvironment.m_StatusSeverity = CAppManagerInterface::EStatusSeverity_Warning;
+		}
+
 		OutEnvironment.m_Type = Settings.m_Type;
 		OutEnvironment.m_AgentApplication = Settings.m_AgentApplication;
 		OutEnvironment.m_ParentApplication = Settings.m_ParentApplication;
 		OutEnvironment.m_bAutoStart = Settings.m_bAutoStart;
+
+		OutEnvironment.m_OSDependencies = Settings.m_OSDependencies;
 
 		for (auto &pApplication : mp_pThis->mp_Applications)
 		{

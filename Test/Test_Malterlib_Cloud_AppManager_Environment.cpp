@@ -116,6 +116,23 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpectFalse(Result);
 		}
 
+		// This client has environment permissions but lacks the host access required for this setting.
+		{
+			DMibTestPath("Host Access Denied");
+
+			CAppManagerInterface::CEnvironmentSettings DependencySettings;
+			DependencySettings.m_OSDependencies = TCVector<CStr>{"htop"};
+
+			auto DependencyResult = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentChangeSettings)
+				("TestEnv", DependencySettings)
+				.f_Timeout(g_Timeout, "Timed out changing environment settings")
+				.f_Wrap()
+			;
+			DMibExpectFalse(DependencyResult);
+			if (!DependencyResult)
+				DMibExpectTrue(DependencyResult.f_GetExceptionStr().f_Find("Access denied") >= 0);
+		}
+
 		{
 			DMibTestPath("Referencing Application");
 
@@ -163,6 +180,149 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("TestEnv").f_Timeout(g_Timeout, "Timed out removing environment").f_Wrap();
 			DMibExpectFalse(Result);
+		}
+
+		{
+			DMibTestPath("OS Dependencies Without Executable");
+
+			CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / "DependenciesWithoutExecutable";
+
+			co_await
+				(
+					g_Dispatch / [PackageDirectory]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "DependenciesWithoutExecutable";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = "TestPlatform";
+						auto &Dependencies = VersionInfo["ExtraInfo"]["OSDependencies"];
+						for (auto &Selector : {CStr("Linux"), CStr("macOS"), CStr("Windows")})
+							Dependencies[Selector] = _["invalid;package"];
+
+						CFile::fs_CreateDirectory(PackageDirectory);
+						CFile::fs_WriteStringToFile(PackageDirectory / "DependenciesWithoutExecutableVersionInfo.json", VersionInfo.f_ToString());
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating package")
+			;
+
+			TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+			auto ChangeSubscription = co_await CAppManagerTestHelper::fs_SignalApplicationChanges(Interface, pChanges).f_Timeout(g_Timeout, "Timed out subscribing to application changes");
+			auto DestroyChangeSubscription = co_await fg_AsyncDestroy
+				(
+					[&]() -> TCFuture<void>
+					{
+						auto ToDestroy = fg_Move(ChangeSubscription);
+						co_await ToDestroy->f_Destroy();
+						co_return {};
+					}
+				)
+			;
+
+			auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", PackageDirectory, "--name", "DependenciesWithoutExecutable"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+			DMibAssert(AddResult.m_ExitCode, ==, 0u);
+
+			CStr Status;
+			NTime::CStopwatch Stopwatch{true};
+			while (true)
+			{
+				umint Generation = pChanges->m_Generation;
+				auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+				if (auto pApplication = Installed.f_FindEqual("DependenciesWithoutExecutable"))
+					Status = pApplication->m_Status;
+
+				if (Status == "No exe" || Status.f_Find("OS dependencies") >= 0)
+					break;
+
+				if (!co_await pChanges->f_WaitForChange(Generation, g_Timeout - Stopwatch.f_GetTime()))
+					break;
+			}
+
+			DMibExpect(Status, ==, "No exe");
+
+			auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-remove", "DependenciesWithoutExecutable"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing application")
+			;
+			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
+		}
+
+		{
+			DMibTestPath("Settings From Version Info Without OS Dependencies");
+
+			CStr PackagesDirectory = AppManagerTestHelper.f_RootDirectory() / "DroppedDependenciesPackages";
+
+			co_await
+				(
+					g_Dispatch / [PackagesDirectory]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						for (auto &Version : {CStr("1.0.0"), CStr("1.0.1")})
+						{
+							CStr PackageDirectory = PackagesDirectory / Version;
+
+							CEJsonSorted VersionInfo;
+							VersionInfo["Application"] = "DroppedDependencies";
+							VersionInfo["Version"] = "master/{}"_f << Version;
+							VersionInfo["Platform"] = "TestPlatform";
+
+							if (Version == "1.0.0")
+								VersionInfo["ExtraInfo"]["OSDependencies"]["NoSuchOS"] = _["curl"];
+
+							CFile::fs_CreateDirectory(PackageDirectory);
+							CFile::fs_WriteStringToFile(PackageDirectory / "DroppedDependenciesVersionInfo.json", VersionInfo.f_ToString());
+						}
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating packages")
+			;
+
+			auto fLaunch = [&](TCVector<CStr> _Parameters) -> TCUnsafeFuture<uint32>
+				{
+					auto Result = co_await AppManagerTestHelper.f_LaunchSimple(AppManagerInfo.m_RootDirectory / "AppManager", fg_Move(_Parameters), AppManagerInfo.m_RootDirectory)
+						.f_Timeout(g_Timeout, "Timed out running AppManager command")
+					;
+					co_return Result.m_ExitCode;
+				}
+			;
+
+			auto fHasDependencies = [&]() -> TCUnsafeFuture<bool>
+				{
+					auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+					auto pApplication = Installed.f_FindEqual("DroppedDependencies");
+					co_return pApplication && !pApplication->m_OSDependencies.f_IsEmpty();
+				}
+			;
+
+			DMibAssert(co_await fLaunch({"--application-add", "--from-file", PackagesDirectory / "1.0.0", "--name", "DroppedDependencies"}), ==, 0u);
+			bool bAddedHasDependencies = co_await fHasDependencies();
+			DMibExpectTrue(bAddedHasDependencies);
+
+			DMibAssert(co_await fLaunch({"--application-update-from-file", "--name", "DroppedDependencies", "--update-settings=false", PackagesDirectory / "1.0.1"}), ==, 0u);
+			bool bUpdatedHasDependencies = co_await fHasDependencies();
+			DMibExpectTrue(bUpdatedHasDependencies);
+
+			DMibAssert(co_await fLaunch({"--application-change-settings", "--name", "DroppedDependencies", "--update-from-version-info"}), ==, 0u);
+			bool bReappliedHasDependencies = co_await fHasDependencies();
+			DMibExpectFalse(bReappliedHasDependencies);
+
+			DMibExpect(co_await fLaunch({"--application-remove", "DroppedDependencies"}), ==, 0u);
 		}
 
 		{
@@ -476,7 +636,9 @@ void CAppManager_Environment_Tests::f_DoTests()
 							VersionInfo["Version"] = "master/{}"_f << Version;
 							VersionInfo["Platform"] = "TestPlatform";
 
-							if (Version != "1.0.0")
+							if (Version == "1.0.0")
+								VersionInfo["ExtraInfo"]["OSDependencies"]["NoSuchOS"] = _["curl"];
+							else
 								VersionInfo["ExtraInfo"]["Backup"]["IncludeWildcards"]["Data/^*"] = nullptr;
 
 							CFile::fs_CreateDirectory(PackageDirectory);
@@ -535,6 +697,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 				auto pBefore = InstalledBefore.f_FindEqual("UpdatedFiles");
 				DMibAssertTrue(pBefore != nullptr);
 
+				DMibExpectTrue(pBefore->m_OSDependencies.f_IsEmpty());
 				DMibExpectTrue(pBefore->m_Backup_IncludeWildcards.f_FindEqual("Data/^*") == nullptr);
 				NTime::CTime InstalledTime = pBefore->m_VersionInfo.m_Time;
 				DMibAssertTrue(InstalledTime.f_IsValid());

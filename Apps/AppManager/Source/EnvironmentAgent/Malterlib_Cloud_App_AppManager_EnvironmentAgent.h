@@ -11,9 +11,12 @@ namespace NMib::NCloud::NAppManager
 	{
 		CEnvironmentAgentRole(CAppManagerActor *_pThis, CAgentDeploymentSettings const &_Deployment);
 
+		bool f_IsHostConnected() const;
+
 		TCFuture<void> f_RegisterWithHost();
 		void f_ForwardApplicationStateChange(CAppManagerEnvironmentInterface::CApplicationStateChange &&_Change);
 		TCFuture<CStr> f_RequestApplicationConnectionTicket(CStr _LaunchID);
+		TCFuture<void> f_ReportBusy();
 
 		TCFuture<void> f_DestroyHostConnection();
 
@@ -25,11 +28,16 @@ namespace NMib::NCloud::NAppManager
 			TCFuture<uint32> f_StopApplication(CStr _Name) override;
 			TCFuture<uint32> f_TerminateApplication(CStr _Name) override;
 			TCFuture<void> f_RunScript(CEnvironmentScript _Script) override;
+			TCFuture<void> f_ConfigureAgent(CAgentConfig _Config) override;
 
 			DMibDelegatedActorImplementation(CAppManagerActor);
 		};
 
-		TCFuture<void> fp_PrepareLaunch(TCSharedPointer<CApplication> _pApplication);
+#ifdef DPlatformFamily_Linux
+		static void fsp_SetLowPortExecutableCapabilities(CStr const &_Directory, TCVector<CStr> const &_LowPortExecutables);
+#endif
+
+		TCFuture<void> fp_PrepareLaunch(TCSharedPointer<CApplication> _pApplication, TCVector<CStr> _LowPortExecutables);
 		TCFuture<void> fp_RemoveFailedLaunch(TCSharedPointer<CApplication> _pApplication);
 		TCFuture<uint32> fp_StopApplication(CStr _Name, bool _bTerminate);
 		TCFuture<void> fp_RegisterWithHost(TCDistributedActor<CAppManagerEnvironmentHostInterface> _Host, CStr _LaunchID);
@@ -42,5 +50,6 @@ namespace NMib::NCloud::NAppManager
 		TCTrustedActorSubscription<CAppManagerEnvironmentHostInterface> mp_HostActors;
 		TCDistributedActor<CAppManagerEnvironmentHostInterface> mp_HostActor;
 		CActorSubscription mp_HostRegistration;
+		umint mp_ConfigurationSequence = 0; /// Counts the configurations received from the host.
 	};
 }

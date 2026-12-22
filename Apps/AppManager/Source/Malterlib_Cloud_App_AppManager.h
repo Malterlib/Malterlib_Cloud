@@ -23,6 +23,7 @@
 #include "Malterlib_Cloud_App_AppManagerApp.h"
 #include "Malterlib_Cloud_App_AppManager_CoordinationInterface.h"
 #include "Malterlib_Cloud_App_AppManager_EnvironmentInterface.h"
+#include "Malterlib_Cloud_App_AppManager_OSDependencyInstaller.h"
 #include "Malterlib_Cloud_App_AppManager_Shutdown.h"
 #include "Environment/Malterlib_Cloud_App_AppManager_Environment.h"
 #include "Environment/Malterlib_Cloud_App_AppManager_EnvironmentLease.h"
@@ -96,6 +97,7 @@ namespace NMib::NCloud::NAppManager
 			, EApplicationSetting_AutoUpdate                     = DBit(27)
 			, EApplicationSetting_LaunchInProcess                = DBit(28)
 			, EApplicationSetting_LaunchEnvironment              = DBit(29)
+			, EApplicationSetting_OSDependencies                 = DBit(30)
 			, EApplicationSetting_NeedUpdateSettings
 			= EApplicationSetting_Executable
 			| EApplicationSetting_ExecutableParameters
@@ -143,6 +145,7 @@ namespace NMib::NCloud::NAppManager
 			NContainer::TCMap<NStr::CStr, EDirectoryManifestSyncFlag> m_Backup_AddSyncFlagsWildcards;
 			NContainer::TCMap<NStr::CStr, EDirectoryManifestSyncFlag> m_Backup_RemoveSyncFlagsWildcards;
 			NTime::CTimeSpan m_Backup_NewBackupInterval = NTime::CTimeSpanConvert::fs_CreateDaySpan(1);
+			TCMap<CStr, TCVector<CStr>> m_OSDependencies; /// Maps OS selectors to packages required before launch.
 
 			// Settings that can be updated by app manager (command line or protocol)
 			TCSet<CStr> m_Dependencies;
@@ -177,6 +180,7 @@ namespace NMib::NCloud::NAppManager
 			;
 			TCFuture<void> f_ReportApplicationState(CAppManagerEnvironmentInterface::CApplicationStateChange _Change) override;
 			TCFuture<CStr> f_RequestApplicationConnectionTicket(CStr _LaunchID) override;
+			TCFuture<void> f_ReportEnvironmentUpdateState(bool _bUpdating, CStr _Description) override;
 
 			DMibDelegatedActorImplementation(CAppManagerActor);
 		};
@@ -235,6 +239,7 @@ namespace NMib::NCloud::NAppManager
 
 			// Specific version state
 			TCVector<CStr> m_Files;
+			TCMap<CStr, CStr> m_LowPortExecutablesToGrant; /// Maps executables that could not get low-port capabilities to the SHA-256 digests read at that point.
 			CVersionManager::CVersionIDAndPlatform m_LastInstalledVersion;
 			CVersionManager::CVersionInformation m_LastInstalledVersionInfo;
 
@@ -793,9 +798,11 @@ namespace NMib::NCloud::NAppManager
 
 		TCFuture<void> fp_InitSensor();
 		TCFuture<void> fp_InitLog();
+		TCFuture<CActorSubscription> fp_AdmitOSDependencyInstall();
 		TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fp_LaunchSimpleEndedAtShutdown(CProcessLaunchActor::CSimpleLaunch _Launch);
 		auto fp_LaunchForApplication(CProcessLaunchActor::CSimpleLaunch _Launch, TCSharedPointer<CApplication> _pApplication) -> TCFuture<CProcessLaunchActor::CSimpleLaunchResult>;
 
+		void fp_CreateSystemActors();
 		TCFuture<void> fp_StartApp(NEncoding::CEJsonSorted const _Params) override;
 		TCFuture<void> fp_StopApplicationsAtShutdown(TCVector<TCSharedPointer<CApplication>> _Applications);
 		TCFuture<void> fp_StopApp() override;
@@ -831,6 +838,11 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<CAppLaunchResult> fp_LaunchApp(TCSharedPointer<CApplication> _pApplication, bool _bOpenEncryption);
 		TCFuture<CAppLaunchResult> fp_LaunchAppInternal(TCSharedPointer<CApplication> _pApplication, bool _bOpenEncryption);
 		void fp_OnLaunchFailed(TCSharedPointer<CApplication> const &_pApplication, CStr const &_Error);
+		TCFuture<void> fp_LaunchApp_InstallOSDependencies(TCSharedPointer<CApplication> _pApplication);
+#ifdef DPlatformFamily_Linux
+		TCFuture<void> fp_LaunchApp_GrantLowPortExecutables(TCSharedPointer<CApplication> _pApplication);
+		static auto fsp_GrantLowPortExecutables(CStr const &_Directory, TCMap<CStr, CStr> const &_ToGrant) -> TCMap<CStr, CStr>;
+#endif
 		auto fp_LaunchApp_InEnvironment(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CLaunchState> _pState) -> TCFuture<CAppLaunchResult>;
 
 		auto fp_LaunchSelfUpdateSource(TCSharedPointer<CApplication> _pApplication) -> TCFuture<CAppLaunchResult>;
@@ -865,7 +877,7 @@ namespace NMib::NCloud::NAppManager
 				, TCSharedPointer<CUniqueUserGroup> const &_pUniqueUserGroup
 			)
 		;
-		static void fsp_UpdateApplicationFilePermissions
+		static auto fsp_UpdateApplicationFilePermissions
 			(
 				CStr const &_ApplicationDir
 				, TCSharedPointer<CApplication> const &_pApplication
@@ -877,6 +889,7 @@ namespace NMib::NCloud::NAppManager
 				, EApplicationSetting _ReassignFileOwners
 				, NAtomic::TCAtomic<bool> const *_pAbort
 			)
+			-> TCMap<CStr, CStr>
 		;
 		TCFuture<void> fp_UpdateAppManagerApplicationVersion(TCSharedPointer<CApplication> _pApplication, uint32 _OldVersion);
 
@@ -920,6 +933,7 @@ namespace NMib::NCloud::NAppManager
 		void fp_BuildCommandLine_EnvironmentSettings(CDistributedAppCommandLineSpecification::CSection &o_Section);
 		void fp_BuildCommandLine_EnvironmentOperations(CDistributedAppCommandLineSpecification::CSection &o_Section);
 
+		TCFuture<void> fp_EnsureOSDependencies(TCSharedPointer<CApplication> _pApplication);
 		void fp_AbortPendingDistributedAppWaits(CApplication &_Application, CStr const &_Error);
 		TCFuture<void> fp_WaitForApplicationRegistration(CApplication &_Application);
 		TCFuture<void> fp_WaitForApplicationStartResult(TCSharedPointer<CApplication> const &_pApplication);
@@ -1279,6 +1293,7 @@ namespace NMib::NCloud::NAppManager
 		TCDistributedActorInstance<CAppManagerInterfaceImplementation> mp_AppManagerInterface;
 		TCDistributedActorInstance<CAppManagerCoordinationInterfaceImplementation> mp_AppManagerCoordinationInterface;
 		TCDistributedActorInstance<CAppManagerEnvironmentHostInterfaceImplementation> mp_EnvironmentHostInterface;
+		umint mp_nOSDependencyInstalls = 0; /// OS dependency installations in progress, which defer reboots.
 
 		CTrustedPermissionSubscription mp_Permissions;
 
@@ -1312,6 +1327,7 @@ namespace NMib::NCloud::NAppManager
 		TCActor<CDistributedAppLogStoreLocal> mp_LogStore;
 		TCDistributedActorInstance<CDistributedAppLogReporterImplementation> mp_LogReporterInterface;
 
+		TCActor<COSDependencyInstallerActor> mp_OSDependencyInstaller;
 		TCSharedPointer<NAtomic::TCAtomic<bool>> mp_pAbortFileReplacements = fg_Construct(false); /// Host file loops check this flag between entries.
 
 		CDistributedAppSensorReporter::CSensorReporter mp_EncryptionSensorReporter;

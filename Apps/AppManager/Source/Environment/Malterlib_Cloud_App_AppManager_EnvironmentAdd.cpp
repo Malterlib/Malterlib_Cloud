@@ -50,7 +50,7 @@ namespace NMib::NCloud::NAppManager
 		if (!HasPermissions["Environment"])
 			co_return Auditor.f_AccessDenied("(Environment add, environment name)", Permissions["Environment"]);
 
-		for (auto *pName : {"AgentApplication", "ParentApplication"})
+		for (auto *pName : {"HostAccess", "AgentApplication", "ParentApplication"})
 		{
 			if (auto *pHasPermission = HasPermissions.f_FindEqual(pName); pHasPermission && !*pHasPermission)
 				co_return Auditor.f_AccessDenied("(Environment add, {})"_f << pName, Permissions[pName]);

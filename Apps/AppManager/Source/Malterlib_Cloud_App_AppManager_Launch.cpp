@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include <Mib/Encoding/JsonShortcuts>
+#include <Mib/Concurrency/LogError>
 #include "Malterlib_Cloud_App_AppManager.h"
 
 namespace NMib::NCloud::NAppManager
@@ -97,6 +98,23 @@ namespace NMib::NCloud::NAppManager
 				co_return DMibErrorInstance("Application was stopped while opening its encrypted storage");
 		}
 
+		// Install application dependencies where the executable runs. Pre-update and post-update scripts run before the launch installs
+		// new application dependencies. A self-update source does not launch an application executable.
+		if (_pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty() && !_pApplication->m_Settings.m_bSelfUpdateSource && !_pApplication->m_Settings.m_Executable.f_IsEmpty())
+		{
+			if (_pApplication->m_Settings.m_bBackupEnabled && !_pApplication->m_BackupClient)
+				fp_ApplicationStartBackup(_pApplication);
+
+			co_await fp_LaunchApp_InstallOSDependencies(_pApplication);
+
+			// A forced removal ends the running updates before it stops the applications
+			if (_pApplication->f_IsRemoving())
+				co_return DMibErrorInstance("Application deleted");
+
+			if (_pApplication->m_bStopped)
+				co_return DMibErrorInstance("Application was stopped while installing its OS dependencies");
+		}
+
 		auto &Application = *_pApplication;
 
 		if (Application.m_Settings.m_bSelfUpdateSource)
@@ -166,6 +184,114 @@ namespace NMib::NCloud::NAppManager
 		if (!_pApplication->m_bDeleted)
 			fp_ScheduleRelaunchApp(_pApplication);
 	}
+
+	TCFuture<void> CAppManagerActor::fp_LaunchApp_InstallOSDependencies(TCSharedPointer<CApplication> _pApplication)
+	{
+		auto OnResume = co_await fg_OnResume
+			(
+				[_pApplication]() -> CExceptionPointer
+				{
+					if (_pApplication->m_bDeleted)
+						return DMibErrorInstance("Application deleted");
+
+					return {};
+				}
+			)
+		;
+
+		auto Result = co_await fp_EnsureOSDependencies(_pApplication).f_Wrap();
+
+		if (_pApplication->m_bStopped)
+		{
+			if (!Result)
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "{}", Result.f_GetExceptionStr());
+
+			co_return DMibErrorInstance("Application was stopped while installing its OS dependencies");
+		}
+
+		if (!Result)
+		{
+			fp_OnLaunchFailed(_pApplication, Result.f_GetExceptionStr());
+
+			co_return Result.f_GetException();
+		}
+
+#ifdef DPlatformFamily_Linux
+		if (!_pApplication->m_LowPortExecutablesToGrant.f_IsEmpty())
+		{
+			co_await fp_LaunchApp_GrantLowPortExecutables(_pApplication);
+
+			if (_pApplication->m_bStopped)
+				co_return DMibErrorInstance("Application stopped while assigning low-port capabilities");
+		}
+#endif
+
+		co_return {};
+	}
+
+#ifdef DPlatformFamily_Linux
+	// Retry pending capability grants after installing dependencies, which can supply setcap.
+	TCFuture<void> CAppManagerActor::fp_LaunchApp_GrantLowPortExecutables(TCSharedPointer<CApplication> _pApplication)
+	{
+		auto BlockingActorCheckout = fg_BlockingActor();
+
+		auto HandledResult = co_await
+			(
+				g_Dispatch(BlockingActorCheckout) / [Directory = _pApplication->f_GetDirectory(), ToGrant = _pApplication->m_LowPortExecutablesToGrant]()
+				{
+					return fsp_GrantLowPortExecutables(Directory, ToGrant);
+				}
+			)
+			.f_Wrap()
+		;
+
+		if (_pApplication->m_bDeleted)
+			co_return {};
+
+		if (!HandledResult)
+			fg_Move(HandledResult) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to grant low-port capabilities");
+		else if (!HandledResult->f_IsEmpty())
+		{
+			// Remove only entries matching the retry pass's digest because another install can update the pending list while this pass
+			// waits.
+			for (auto &Digest : *HandledResult)
+			{
+				auto &Executable = HandledResult->fs_GetKey(Digest);
+				if (auto *pCurrent = _pApplication->m_LowPortExecutablesToGrant.f_FindEqual(Executable); pCurrent && *pCurrent == Digest)
+					_pApplication->m_LowPortExecutablesToGrant.f_Remove(pCurrent);
+			}
+
+			co_await fp_UpdateApplicationJson(_pApplication).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to save application state");
+		}
+
+		co_return {};
+	}
+
+	auto CAppManagerActor::fsp_GrantLowPortExecutables(CStr const &_Directory, TCMap<CStr, CStr> const &_ToGrant) -> TCMap<CStr, CStr>
+	{
+		// Drop grants that succeeded or whose executable is no longer eligible. Keep exceptions pending for another attempt.
+		TCMap<CStr, CStr> Handled;
+		for (auto &Digest : _ToGrant)
+		{
+			auto &Executable = _ToGrant.fs_GetKey(Digest);
+			try
+			{
+				CStr ExecutablePath = fg_AppManager_InstalledLowPortExecutablePath(_Directory, Executable, Digest);
+				if (!ExecutablePath.f_IsEmpty())
+					CProcessLaunch::fs_LaunchTool("setcap", {"cap_net_bind_service=ep", ExecutablePath});
+
+				Handled[Executable] = Digest;
+			}
+			catch (CException const &_Exception)
+			{
+				[[maybe_unused]] auto &Exception = _Exception;
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to grant low-port capabilities to '{}'. {}", _Directory / Executable, Exception);
+			}
+		}
+
+		return Handled;
+	}
+#endif
 
 	auto CAppManagerActor::fp_LaunchApp_InEnvironment(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CLaunchState> _pState) -> TCFuture<CAppLaunchResult>
 	{

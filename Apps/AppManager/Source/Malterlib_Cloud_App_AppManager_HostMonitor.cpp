@@ -101,6 +101,12 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
+		Config.m_fOnPatchingChanged = g_ActorFunctor / [this](bool _bPatching) -> TCFuture<void>
+			{
+				co_return co_await fp_OnPatchingChanged(_bPatching);
+			}
+		;
+
 		Config.m_fCheckPatchingAdmitted = g_ActorFunctor / [this]() -> TCFuture<void>
 			{
 				co_return co_await fp_CheckPatchingAdmitted();
@@ -108,6 +114,27 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		return Config;
+	}
+
+	// Package managers hold exclusive locks. Serialize dependency installs with patching.
+	TCFuture<void> CAppManagerActor::CHostMonitorController::fp_OnPatchingChanged(bool _bPatching)
+	{
+		if (_bPatching)
+		{
+			auto Sequence = co_await mp_pThis->mp_OSDependencyInstaller(&COSDependencyInstallerActor::f_TakePackageManagerTurn);
+
+			if (mp_pThis->mp_State.m_bStoppingApp)
+			{
+				co_await Sequence->f_Destroy();
+				co_return DMibErrorInstance("The AppManager is shutting down");
+			}
+
+			mp_PackageManagerTurn = fg_Move(Sequence);
+		}
+		else if (mp_PackageManagerTurn)
+			co_await fg_Exchange(mp_PackageManagerTurn, nullptr)->f_Destroy();
+
+		co_return {};
 	}
 
 	// Shutdown ends the patching, so no repair, upgrade or removal of packages starts once the shutdown of the distributed app began
@@ -184,6 +211,13 @@ namespace NMib::NCloud::NAppManager
 
 		if (mp_Monitor)
 			co_await fg_Move(mp_Monitor).f_Destroy().f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to destroy the host monitor");
+
+		if (mp_PackageManagerTurn)
+		{
+			co_await fg_Exchange(mp_PackageManagerTurn, nullptr)->f_Destroy().f_Wrap()
+				> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end the patching turn of the package manager")
+			;
+		}
 
 		co_return {};
 	}

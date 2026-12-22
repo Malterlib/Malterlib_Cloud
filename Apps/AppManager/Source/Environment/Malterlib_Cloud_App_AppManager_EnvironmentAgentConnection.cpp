@@ -60,6 +60,110 @@ namespace NMib::NCloud
 
 namespace NMib::NCloud::NAppManager
 {
+	void CAppManagerActor::CEnvironmentManager::fp_SendEnvironmentAgentConfig(CEnvironment &_Environment)
+	{
+		if (!_Environment.m_AgentInterface)
+			return;
+
+		CAppManagerEnvironmentInterface::CAgentConfig AgentConfig;
+
+		// The agent installs the OS dependencies of its own application inside the environment. Reading installed version info makes them
+		// available even if metadata settings were disabled when the distribution was added. After the agent application changes, the running
+		// agent installs the dependencies of its replacement, which it needs at the restart. A Local agent installs them on the host without the
+		// host access permission, as a host application installs its own: they come from the trusted package of an installed application, which
+		// configuring the environment needs access to.
+		auto pAgentApplication = fp_FindEnvironmentAgentApplication(_Environment);
+		if (pAgentApplication)
+		{
+			try
+			{
+				CApplicationSettings VersionInfoSettings;
+				EApplicationSetting ChangedSettings = EApplicationSetting_None;
+				VersionInfoSettings.f_FromVersionInfo(pAgentApplication->m_LastInstalledVersionInfo, ChangedSettings);
+				AgentConfig.m_AgentOSDependencies = fg_Move(VersionInfoSettings.m_OSDependencies);
+			}
+			catch (CException const &_Exception)
+			{
+				DMibLogWithCategory
+					(
+						Malterlib/Cloud/AppManager
+						, Error
+						, "Failed to read the OS dependencies of agent application '{}' from its version info: {}"
+						, pAgentApplication->m_Name
+						, _Exception
+					)
+				;
+			}
+		}
+
+		if (!_Environment.m_Settings.m_OSDependencies.f_IsEmpty())
+			AgentConfig.m_OSDependencies["*"].f_Insert(_Environment.m_Settings.m_OSDependencies);
+
+		auto *pFindEnvironment = m_Environments.f_FindEqual(_Environment.m_Name);
+		if (!pFindEnvironment)
+			return;
+
+		TCSharedPointer<CEnvironment> pEnvironment = *pFindEnvironment;
+
+		++pEnvironment->m_nPendingAgentConfigurations;
+		umint Sequence = ++pEnvironment->m_AgentConfigurationSequence;
+		pEnvironment->f_EndWithAgent<void>
+			(
+				[&]
+				{
+					return pEnvironment->m_AgentInterface.f_CallActor(&CAppManagerEnvironmentInterface::f_ConfigureAgent)
+						(fg_Move(AgentConfig))
+						.f_Timeout(60.0 * 60.0, "Timed out configuring the environment agent (1 hour)")
+					;
+				}
+			)
+			> [pEnvironment, Sequence](TCAsyncResult<void> &&_Result)
+			{
+				CStr Error = _Result ? CStr() : fg_AppManager_SanitizeGuestError(_Result.f_GetExceptionStr(), 16 * 1024);
+				if (!_Result)
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to configure the agent of environment '{}': {}", pEnvironment->m_Name, Error);
+
+				// Keep only the newest configuration result even if replies arrive out of order.
+				if (Sequence == pEnvironment->m_AgentConfigurationSequence)
+					pEnvironment->m_AgentConfigurationError = fg_Move(Error);
+
+				if (--pEnvironment->m_nPendingAgentConfigurations)
+					return;
+
+				auto OnConfigured = fg_Move(pEnvironment->m_OnAgentConfigured);
+				for (auto &Promise : OnConfigured)
+				{
+					if (pEnvironment->m_AgentConfigurationError.f_IsEmpty())
+						Promise.f_SetResult();
+					else
+						Promise.f_SetException(DMibErrorInstance(pEnvironment->m_AgentConfigurationError));
+				}
+			}
+		;
+	}
+
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_WaitForEnvironmentAgentConfiguration(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		if (!_pEnvironment->m_AgentConfigurationError.f_IsEmpty() && !_pEnvironment->m_nPendingAgentConfigurations)
+			fp_SendEnvironmentAgentConfig(*_pEnvironment);
+
+		co_await fp_WaitForPendingAgentConfigurations(_pEnvironment);
+
+		// Recheck the latest configuration result after resuming because another request can fail in between.
+		if (!_pEnvironment->m_AgentConfigurationError.f_IsEmpty() && !_pEnvironment->m_nPendingAgentConfigurations)
+			co_return DMibErrorInstance(_pEnvironment->m_AgentConfigurationError);
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_WaitForPendingAgentConfigurations(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		if (_pEnvironment->m_nPendingAgentConfigurations)
+			co_await _pEnvironment->m_OnAgentConfigured.f_Insert().f_Future();
+
+		co_return {};
+	}
+
 	auto CAppManagerActor::CEnvironmentManager::f_OnEnvironmentAgentConnected
 		(
 			TCSharedPointer<CEnvironment> _pEnvironment
@@ -72,6 +176,8 @@ namespace NMib::NCloud::NAppManager
 
 		_pEnvironment->m_AgentInterface = fg_Move(_Interface);
 		_pEnvironment->m_AgentLostError.f_Clear();
+
+		fp_SendEnvironmentAgentConfig(*_pEnvironment);
 
 		_pEnvironment->m_bStarted = true;
 
@@ -102,6 +208,9 @@ namespace NMib::NCloud::NAppManager
 		}
 		_pEnvironment->m_AgentHostID = {};
 
+		// Clear the last update report when the agent disconnects. The agent reports any still-running install again after reconnecting.
+		_pEnvironment->m_AgentUpdateInProgress = {};
+
 		if (!_pEnvironment->m_bStopping && bWasStarted)
 			_pEnvironment->f_SetStatus("Agent disconnected", CAppManagerInterface::EStatusSeverity_Error);
 
@@ -125,8 +234,8 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
-		// Tear down an instance after its agent disconnects. The instance can still run applications after the connection is lost. Delay automatic
-		// starts so repeated disconnects do not cause immediate restarts.
+		// Tear down an instance after its agent disconnects. The instance can still run applications or package operations after the
+		// connection is lost. Delay automatic starts so repeated disconnects do not cause immediate restarts.
 		if (!_pEnvironment->m_bStopping && !_pEnvironment->m_bStarting && !_pEnvironment->m_bDeleted)
 		{
 			++_pEnvironment->m_nAutoStartDelays;

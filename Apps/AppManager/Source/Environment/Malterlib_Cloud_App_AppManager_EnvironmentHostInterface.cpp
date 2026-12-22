@@ -196,4 +196,61 @@ namespace NMib::NCloud::NAppManager
 
 		co_return Ticket.m_Ticket.f_ToStringTicket();
 	}
+
+	// Hold reboot prevention while the connected agent reports an admitted update.
+	TCFuture<void> CAppManagerActor::CAppManagerEnvironmentHostInterfaceImplementation::f_ReportEnvironmentUpdateState(bool _bUpdating, CStr _Description)
+	{
+		auto pThis = m_pThis;
+
+		auto pEnvironment = pThis->mp_pEnvironmentManager->f_EnvironmentFromHostID(fg_GetCallingHostInfo().f_GetRealHostID());
+		if (!pEnvironment)
+			co_return DErrorInstance("Environment agent not associated with your host");
+
+		// An admission closure alone still permits package work while operations are in progress. A launch can need to install dependencies.
+		if (_bUpdating && pEnvironment->m_AgentUpdateInProgress.f_IsEmpty())
+		{
+			bool bOperationsInProgress = pEnvironment->m_nPendingInstalls || pEnvironment->m_nPendingAgentConfigurations;
+			for (auto &pApplication : pThis->mp_Applications)
+			{
+				if (pApplication->m_Settings.m_LaunchEnvironment == pEnvironment->m_Name && pApplication->f_IsInProgress())
+					bOperationsInProgress = true;
+			}
+
+			if
+			(
+				pEnvironment->m_bStopping
+				|| pEnvironment->m_bStartAbortRequested
+				|| pEnvironment->f_GuestWorkClosed()
+				|| pThis->mp_bRebooting
+				|| pThis->mp_State.m_bStoppingApp
+				|| (pEnvironment->m_nUpdateAdmissionClosed && !bOperationsInProgress)
+			)
+			{
+				co_return DErrorInstance("The environment is stopping");
+			}
+		}
+
+		CStr Description = fg_AppManager_SanitizeGuestText(_Description, 256);
+		CStr PreviousState = pEnvironment->m_AgentUpdateInProgress;
+		if (_bUpdating)
+			pEnvironment->m_AgentUpdateInProgress = Description.f_IsEmpty() ? CStr("Installing updates") : fg_Move(Description);
+		else
+			pEnvironment->m_AgentUpdateInProgress = {};
+
+		// Log only state changes
+		if (pEnvironment->m_AgentUpdateInProgress == PreviousState)
+			co_return {};
+
+		DMibLogWithCategory
+			(
+				Malterlib/Cloud/AppManager
+				, Info
+				, "Environment '{}' update state: {}"
+				, pEnvironment->m_Name
+				, _bUpdating ? pEnvironment->m_AgentUpdateInProgress : CStr("Finished")
+			)
+		;
+
+		co_return {};
+	}
 }
