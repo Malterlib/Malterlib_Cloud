@@ -1,6 +1,6 @@
 # AppManager Architecture
 
-How the sources in `Apps/AppManager/Source` divide the work.
+For command usage and runtime requirements, see [AppManager launch environments](Malterlib_Cloud_AppManager_LaunchEnvironments.md).
 
 ## State ownership
 
