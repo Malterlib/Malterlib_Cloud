@@ -237,6 +237,7 @@ namespace NMib::NCloud::NAppManager
 			bool m_bPreventLaunch_DelayAfterFailure = false;
 			bool m_bDeleted = false;
 			bool m_bStopped = false;
+			bool m_bStopIncomplete = false; /// A pending or failed stop may still leave the process running.
 			bool m_bAutoStart = false;
 			bool m_bOperationInProgress = false;
 			bool m_bEncryptionOpened = false;
@@ -245,6 +246,7 @@ namespace NMib::NCloud::NAppManager
 			bool m_bJustUpdated = false;
 			bool m_bDistributedStartupFinished = false;
 			bool m_bPendingStop = false;
+			bool m_bAutoLaunchWaitsForStop = false;
 
 			CDistributedAppSensorReporter::ESensorInfoFlag m_PreventRebootSensorFlags = CDistributedAppSensorReporter::ESensorInfoFlag::mc_None;
 
@@ -1064,6 +1066,7 @@ namespace NMib::NCloud::NAppManager
 		void fp_UpdateApplicationDependencies();
 
 		void fp_InitialStartupFailed(CExceptionPointer const &_pException);
+		void fp_LaunchWhenDependenciesSatisfied(TCSharedPointer<CApplication> const &_pApplication);
 		TCFuture<void> fp_ClearPreventLaunch(TCSharedPointer<CApplication> _pApplication);
 		TCFuture<CPreventLaunchFlags> fp_ClearPreventLaunchUnlessStopping(TCSharedPointer<CApplication> _pApplication);
 		TCFuture<void> fp_RestorePreventLaunch(TCSharedPointer<CApplication> _pApplication, CPreventLaunchFlags _Previous);

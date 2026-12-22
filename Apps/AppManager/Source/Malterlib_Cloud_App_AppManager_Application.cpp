@@ -230,7 +230,49 @@ namespace NMib::NCloud::NAppManager
 						if (m_Settings.m_EncryptionStorage.f_IsEmpty() || !m_bEncryptionOpened)
 							co_return _Status;
 
-						co_await m_pThis->fp_ChangeEncryption(pApplication, EEncryptOperation_Close, false);
+						auto CloseResult = co_await m_pThis->fp_ChangeEncryption(pApplication, EEncryptOperation_Close, false).f_Wrap();
+
+						// After a failed unmount or device close, check whether the filesystem is still mounted before treating it as open.
+						if (!CloseResult)
+						{
+							if (!m_bEncryptionOpened)
+								co_return CloseResult.f_GetException();
+
+							auto BlockingActorCheckout = fg_BlockingActor();
+							auto MountedResult = co_await
+								(
+									g_Dispatch(BlockingActorCheckout) / [Directory = f_GetDirectory()]() -> bool
+									{
+										for (auto &Mount : CFile::fs_GetMounts(EFileMountType_Block | EFileMountType_Special | EFileMountType_Local | EFileMountType_Remote))
+										{
+											if (Mount == Directory)
+												return true;
+										}
+
+										return false;
+									}
+								)
+								.f_Wrap()
+							;
+
+							if (!MountedResult)
+							{
+								DMibLogWithCategory
+									(
+										Malterlib/Cloud/AppManager
+										, Error
+										, "Failed to check whether the encrypted storage of '{}' is still mounted: {}"
+										, m_Name
+										, MountedResult.f_GetExceptionStr()
+									)
+								;
+							}
+
+							if (m_bEncryptionOpened)
+								m_pThis->fp_AppEncryptionStateChanged(pApplication, MountedResult && *MountedResult);
+
+							co_return CloseResult.f_GetException();
+						}
 
 						co_return _Status;
 					}

@@ -53,6 +53,10 @@ namespace NMib::NCloud::NAppManager
 
 		_pApplication->m_bLaunching = true;
 		_pApplication->m_bStopped = false;
+
+		// The process that an incomplete stop left can't be reached without a launcher, so this launch replaces it.
+		_pApplication->m_bStopIncomplete = false;
+
 		_pApplication->m_bDistributedStartupFinished = false;
 		TCSharedPointer<CLaunchState> pState = fg_Construct();
 		pState->m_Cleanup = fg_OnScopeExitShared

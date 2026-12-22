@@ -242,6 +242,13 @@ namespace NMib::NCloud::NAppManager
 		co_return 0;
 	}
 
+	// A start or restart request should remain eligible for automatic launch if its dependencies are still unavailable.
+	void CAppManagerActor::fp_LaunchWhenDependenciesSatisfied(TCSharedPointer<CApplication> const &_pApplication)
+	{
+		if (_pApplication->m_bStopped && !_pApplication->m_bDeleted && !_pApplication->f_IsLaunched())
+			_pApplication->m_bAutoStart = true;
+	}
+
 	TCFuture<void> CAppManagerActor::fp_ClearPreventLaunch(TCSharedPointer<CApplication> _pApplication)
 	{
 		if (!_pApplication->m_bPreventLaunch_User && !_pApplication->m_bPreventLaunch_Update && !_pApplication->m_bPreventLaunch_DelayAfterFailure)
@@ -336,7 +343,7 @@ namespace NMib::NCloud::NAppManager
 		auto InProgressScope = co_await (pThis->fp_SetInProgressWithWait(pApplication, "Start") % Auditor);
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
-		if (!pApplication->m_ProcessLaunch.f_IsOfType<void>())
+		if (!pApplication->m_ProcessLaunch.f_IsOfType<void>() || pApplication->m_bLaunched)
 			co_return Auditor.f_Exception("Application already started");
 
 		CPreventLaunchFlags PreviousPreventLaunch = co_await (pThis->fp_ClearPreventLaunchUnlessStopping(pApplication) % Auditor);
@@ -346,6 +353,7 @@ namespace NMib::NCloud::NAppManager
 		if (!LaunchAppResult)
 		{
 			co_await pThis->fp_RestorePreventLaunchAfterShutdownEndedLaunch(pApplication, PreviousPreventLaunch, Auditor);
+			pThis->fp_LaunchWhenDependenciesSatisfied(pApplication);
 			co_return Auditor.f_Exception(fg_Format("Failed to launch app. Might retry periodically. {}", LaunchAppResult.f_GetExceptionStr()));
 		}
 
@@ -394,8 +402,13 @@ namespace NMib::NCloud::NAppManager
 		auto InProgressScope = co_await (pThis->fp_SetInProgressWithWait(pApplication, "Start") % Auditor);
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
-		if (pApplication->m_bStopped)
+		// A waiting launch counts as started. The stop blocks relaunch in memory before joining a pending automatic stop.
+		if (pApplication->m_bStopped && !pApplication->m_bStopIncomplete && (pApplication->m_bPreventLaunch_User || (!pApplication->m_bAutoStart && !pApplication->m_bPendingStop)))
 			co_return Auditor.f_Exception("Application already stopped");
+
+		// A process can survive a failed stop and report its exit later. Only override the status here when the application was waiting to
+		// launch or still stopping.
+		bool bWaitedToLaunch = pApplication->m_bStopped && (!pApplication->m_bStopIncomplete || pApplication->m_bPendingStop);
 
 		TCAsyncResult<uint32> ExitStatus = co_await pApplication->f_Stop(EStopFlag_PreventLaunchUser).f_Wrap();
 
@@ -409,6 +422,9 @@ namespace NMib::NCloud::NAppManager
 
 		if (pApplication->m_bDeleted)
 			co_return Auditor.f_Exception("Application has been deleted, aborting");
+
+		if (bWaitedToLaunch)
+			pThis->fp_AppLaunchStateChanged(pApplication, "Stopped", CAppManagerInterface::EStatusSeverity_Warning);
 
 		co_await fg_Move(DestroyInProgress);
 		co_await pThis->fp_SyncNotifications(_Name);
@@ -471,6 +487,7 @@ namespace NMib::NCloud::NAppManager
 		if (!Result)
 		{
 			co_await pThis->fp_RestorePreventLaunchAfterShutdownEndedLaunch(pApplication, PreviousPreventLaunch, Auditor);
+			pThis->fp_LaunchWhenDependenciesSatisfied(pApplication);
 			co_return Auditor.f_Exception(fg_Format("Failed to launch app. Might retry periodically. {}", Result.f_GetExceptionStr()));
 		}
 

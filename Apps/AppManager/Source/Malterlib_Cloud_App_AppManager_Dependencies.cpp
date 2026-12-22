@@ -113,6 +113,18 @@ namespace NMib::NCloud::NAppManager
 		if (Application.f_IsInProgress())
 			return false;
 
+		// A launch while the application stops can reach its process before the stop does, and the stop then ends the launched process. A stop that
+		// failed while its launcher can still reach the process leaves the launch to the next stop that completes, which updates the dependencies,
+		// so a process that survived the stop isn't taken as launched. A process that can't be reached any more ended with its launcher, so the
+		// launch doesn't wait for a stop that nothing would run. The initial startup waits only for a stop in progress: the status of a stop that
+		// failed is the result of the application, as an administrator's stop completes it.
+		bool bStopIncomplete = Application.m_bStopIncomplete && !Application.m_ProcessLaunch.f_IsOfType<void>();
+		if (Application.m_bPendingStop || bStopIncomplete)
+		{
+			Application.m_bAutoLaunchWaitsForStop = true;
+			return !Application.m_bPendingStop;
+		}
+
 		if (!bDependenciesSatisfied)
 		{
 			if (!Application.f_IsLaunched() || Application.m_bStopped)
@@ -127,23 +139,40 @@ namespace NMib::NCloud::NAppManager
 				Application.f_Stop(EStopFlag_AutoStart) > [this, _pApplication, Status, Severity](TCAsyncResult<uint32> &&_Result)
 					{
 						auto &Application = *_pApplication;
-						if (_Result)
-						{
-							fp_SetAppLaunchStatus(_pApplication, "Stopped because dependency failed: {}"_f << Status, Severity);
+						if (!_Result)
+							DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "App '{}' failed to stop (when dependency failed): {}", Application.m_Name, _Result.f_GetExceptionStr());
+
+						if (!Application.m_bStopped)
 							return;
-						}
 
-						DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "App '{}' failed to stop (when dependency failed): {}", Application.m_Name, _Result.f_GetExceptionStr());
-
-						fp_SetAppLaunchStatus(_pApplication, "Failed to stop (when dependency failed): {}"_f << _Result.f_GetExceptionStr(), CAppManagerInterface::EStatusSeverity_Error);
+						if (_Result)
+							fp_SetAppLaunchStatus(_pApplication, "Stopped because dependency failed: {}"_f << Status, Severity);
+						else
+							fp_SetAppLaunchStatus(_pApplication, "Failed to stop (when dependency failed): {}"_f << _Result.f_GetExceptionStr(), CAppManagerInterface::EStatusSeverity_Error);
 					}
 				;
+
+				return !Application.m_bPendingStop;
 			}
 			return true;
 		}
 
 		if (Application.f_IsLaunched())
 			return true;
+
+		// An agent can report a relaunch while the host still waits for the application's dependents and children to stop.
+		bool bDependencyStopping = Application.m_pParentApplication && Application.m_pParentApplication->m_bPendingStop;
+		for (auto &Dependency : Application.m_Settings.m_Dependencies)
+		{
+			auto *pDependency = mp_Applications.f_FindEqual(Dependency);
+			bDependencyStopping = bDependencyStopping || (pDependency && (*pDependency)->m_bPendingStop);
+		}
+
+		if (bDependencyStopping)
+		{
+			fp_SetAppLaunchStatus(_pApplication, "Waiting for a dependency to finish stopping", CAppManagerInterface::EStatusSeverity_Warning);
+			return true;
+		}
 
 		++mp_PendingAutoLaunches;
 		auto CleanupAutoLaunches = g_OnScopeExitActor / [this]

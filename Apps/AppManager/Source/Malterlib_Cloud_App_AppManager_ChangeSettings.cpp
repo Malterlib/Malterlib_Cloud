@@ -234,6 +234,11 @@ namespace NMib::NCloud::NAppManager
 
 			fp_SetAppLaunchStatus(pApplication, DependenciesMessage, Severity);
 
+			// A stop for a settings change permits automatic launch when dependencies recover. Preserve existing user and update launch
+			// blocks.
+			if (!pApplication->m_bPreventLaunch_User && !pApplication->m_bPreventLaunch_Update)
+				pApplication->m_bAutoStart = true;
+
 			co_return {};
 		}
 

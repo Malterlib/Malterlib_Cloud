@@ -38,9 +38,15 @@ namespace NMib::NCloud::NAppManager
 		else
 			SaveStateFuture = g_Void;
 
-		bool bWasStopped = _pApplication->m_bStopped;
+		bool bWasStopped = _pApplication->m_bStopped && !_pApplication->m_bStopIncomplete;
 		_pApplication->m_bLaunched = false;
 		_pApplication->m_bStopped = true;
+		_pApplication->m_bStopIncomplete = true;
+
+		// An automatic stop that ends early, as when a dependent fails to stop, keeps the launch for when the process has
+		// ended.
+		if (_Flags & EStopFlag_AutoStart)
+			_pApplication->m_bAutoStart = true;
 
 		while (_pApplication->m_bPendingStop)
 			co_await _pApplication->m_OnStops.f_Insert().f_Future();
@@ -61,6 +67,8 @@ namespace NMib::NCloud::NAppManager
 			StopResult.f_SetResult(0);
 		else
 			StopResult = co_await fp_StopApplication_Process(_pApplication).f_Wrap();
+
+		_pApplication->m_bStopIncomplete = !StopResult;
 
 		if (_pApplication->m_LaunchStatusSeverity == CAppManagerInterface::EStatusSeverity_None || _pApplication->m_LaunchStatus == "Stopping")
 			fp_AppLaunchStateChanged(_pApplication, "Stopped", CAppManagerInterface::EStatusSeverity_Warning);
@@ -107,6 +115,26 @@ namespace NMib::NCloud::NAppManager
 			else
 				OnStop.f_SetException(DMibErrorInstance("Pending stop failed"));
 		}
+
+		// A dependency pass during the stop skips an application that is stopped without automatic start, which the end of an
+		// automatic stop changes, so a pass that the dependency it waits for made can have skipped it. A stop that failed can
+		// leave the process running, so the launch keeps waiting for a stop that completes, unless no launcher can reach the
+		// process any more, as when the stop of an in-process application failed: no stop would complete then, and
+		// fp_AutoStartApp launches the application. That includes a stop that failed before it reached the process, as when a
+		// dependent failed to stop, of an application without a process to stop.
+		bool bProcessReachable = !_pApplication->m_ProcessLaunch.f_IsOfType<void>();
+		if ((!_bSuccessful || _pApplication->m_bStopIncomplete) && bProcessReachable)
+		{
+			if (!mp_InitialStartupResult.f_IsSet() && !mp_Shutdown.f_IsShuttingDown())
+				fp_UpdateApplicationDependencies();
+
+			return;
+		}
+
+		bool bAutoLaunchWaited = fg_Exchange(_pApplication->m_bAutoLaunchWaitsForStop, false);
+		bool bAutoStartAfterStop = _pApplication->m_bStopped && _pApplication->m_bAutoStart;
+		if ((bAutoLaunchWaited || bAutoStartAfterStop) && !mp_Shutdown.f_IsShuttingDown())
+			fp_UpdateApplicationDependencies();
 	}
 
 	TCFuture<void> CAppManagerActor::fp_StopApplication_StopDependents(TCSharedPointer<CApplication> _pApplication, TCFuture<void> _SaveState)
