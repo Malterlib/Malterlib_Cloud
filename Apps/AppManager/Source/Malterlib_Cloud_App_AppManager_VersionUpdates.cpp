@@ -3,6 +3,7 @@
 
 #include <Mib/Encoding/JsonShortcuts>
 #include <Mib/Concurrency/ActorSubscription>
+#include <Mib/Concurrency/LogError>
 #include "Malterlib_Cloud_App_AppManager.h"
 
 namespace NMib::NCloud::NAppManager
@@ -87,11 +88,13 @@ namespace NMib::NCloud::NAppManager
 
 		pVersionManagerState->m_Subscription.f_Clear();
 
+		umint SubscribeSequence = ++pVersionManagerState->m_SubscribeSequence;
+
 		CVersionManager::CSubscribeToUpdates SubscriptionParams;
 		SubscriptionParams.m_Application = CStr(); // All applications we have access to
 		SubscriptionParams.m_nInitial = 20;
 		SubscriptionParams.m_Platforms = mp_KnownPlatforms;
-		SubscriptionParams.m_fOnNewVersions = g_ActorFunctor / [this, Actor = _VersionManager.f_Weak(), AllowDestroy = g_AllowWrongThreadDestroy]
+		SubscriptionParams.m_fOnNewVersions = g_ActorFunctor / [this, Actor = _VersionManager.f_Weak(), SubscribeSequence, AllowDestroy = g_AllowWrongThreadDestroy]
 			(CVersionManager::CNewVersionNotifications _NewVersions) -> NConcurrency::TCFuture<CVersionManager::CNewVersionNotifications::CResult>
 			{
 				auto *pManager = mp_VersionManagers.f_FindEqual(Actor);
@@ -99,6 +102,10 @@ namespace NMib::NCloud::NAppManager
 					co_return DMibErrorInstance("Manager gone");
 
 				auto &Manager = *pManager;
+
+				// Ignore a replaced subscription's notifications. An older full resend could clear versions for newly added platforms.
+				if (SubscribeSequence != Manager.m_SubscribeSequence)
+					co_return {};
 
 				if (_NewVersions.m_bFullResend)
 					Manager.m_Versions.f_Clear();
@@ -123,8 +130,6 @@ namespace NMib::NCloud::NAppManager
 				co_return {};
 			}
 		;
-
-		umint SubscribeSequence = ++pVersionManagerState->m_SubscribeSequence;
 
 		auto Actor = _VersionManager.f_Weak();
 		auto Subscription = co_await _VersionManager.f_CallActor(&CVersionManager::f_SubscribeToUpdates)(fg_Move(SubscriptionParams)).f_Wrap();
@@ -161,6 +166,43 @@ namespace NMib::NCloud::NAppManager
 			fp_VersionManagerSubscribe(Manager.f_GetManager()) > Results;
 
 		co_await fg_AllDone(Results);
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::fp_VersionManagerSubscribePlatforms(TCSet<CStr> _Platforms)
+	{
+		bool bSubscribed = true;
+		for (auto &Platform : _Platforms)
+			bSubscribed = bSubscribed && mp_KnownPlatforms.f_FindEqual(Platform) && !mp_SubscribingPlatforms.f_FindEqual(Platform);
+
+		if (bSubscribed)
+			co_return {};
+
+		// Wait for the current subscription refresh to finish or time out before starting another. Replacing it discards notifications
+		// that the earlier caller could still be waiting for.
+		auto Turn = co_await mp_SubscribePlatformsSequencer.f_Sequence();
+
+		TCSet<CStr> NewPlatforms;
+		for (auto &Platform : _Platforms)
+		{
+			if (mp_KnownPlatforms(Platform).f_WasCreated())
+				NewPlatforms[Platform];
+		}
+
+		if (NewPlatforms.f_IsEmpty())
+			co_return {};
+
+		mp_SubscribingPlatforms = NewPlatforms;
+		auto SubscribingScope = g_OnScopeExit / [this]
+			{
+				mp_SubscribingPlatforms.f_Clear();
+			}
+		;
+
+		co_await fp_VersionManagerResubscribeAll().f_Timeout(60.0, "Timed out refreshing version subscriptions for new platforms").f_Wrap()
+			> fg_LogWarning("Malterlib/Cloud/AppManager", "Could not finish refreshing version subscriptions for new platforms")
+		;
 
 		co_return {};
 	}

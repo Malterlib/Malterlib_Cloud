@@ -137,14 +137,38 @@ namespace NMib::NCloud::NAppManager
 
 	auto CAppManagerActor::CAppManagerInterfaceImplementation::f_GetAvailableVersions(CStr _Application) -> TCFuture<CVersionsAvailableForUpdate>
 	{
+		co_return co_await f_GetAvailableVersionsOnPlatforms(fg_Move(_Application), {});
+	}
+
+	auto CAppManagerActor::CAppManagerInterfaceImplementation::f_GetAvailableVersionsOnPlatforms(CStr _Application, TCSet<CStr> _ExtraPlatforms) -> TCFuture<CVersionsAvailableForUpdate>
+	{
 		auto pThis = m_pThis;
-		auto Auditor = pThis->f_Auditor();
+		auto CallingHostInfo = fg_GetCallingHostInfo();
+		auto Auditor = pThis->f_Auditor({}, CallingHostInfo);
 
 		NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> Permissions;
 
-		Permissions["//Command//"] = {{"AppManager/CommandAll", "AppManager/Command/VersionEnum"}};
+		TCVector<CPermissionQuery> CommandPermission = {{"AppManager/CommandAll", "AppManager/Command/VersionEnum"}};
 
-		for (auto &Application : m_pThis->mp_VersionManagerApplications)
+		if (!_ExtraPlatforms.f_IsEmpty())
+		{
+			NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> CommandPermissions;
+			CommandPermissions["//Command//"] = CommandPermission;
+
+			auto HasCommandPermission = co_await
+				(
+					pThis->mp_Permissions.f_HasPermissions("Enumerate versions in AppManager", CommandPermissions, CallingHostInfo) % "Permission denied enumerating versions" % Auditor
+				)
+			;
+			if (!HasCommandPermission["//Command//"])
+				co_return Auditor.f_AccessDenied("(Versions available for update)", CommandPermission);
+
+			co_await pThis->fp_VersionManagerSubscribePlatforms(fg_Move(_ExtraPlatforms));
+		}
+		else
+			Permissions["//Command//"] = CommandPermission;
+
+		for (auto &Application : pThis->mp_VersionManagerApplications)
 		{
 			auto const &Name = Application.f_GetApplicationName();
 			if (!_Application.f_IsEmpty() && Name != _Application)
@@ -155,12 +179,12 @@ namespace NMib::NCloud::NAppManager
 
 		NContainer::TCMap<NStr::CStr, bool> HasPermissions = co_await
 			(
-				pThis->mp_Permissions.f_HasPermissions("Enumerate versions in AppManager", Permissions) % "Permission denied enumerating versions" % Auditor
+				pThis->mp_Permissions.f_HasPermissions("Enumerate versions in AppManager", Permissions, CallingHostInfo) % "Permission denied enumerating versions" % Auditor
 			)
 		;
 
-		if (!HasPermissions["//Command//"])
-			co_return Auditor.f_AccessDenied("(Versions available for update)", Permissions["//Command//"]);
+		if (Permissions.f_FindEqual("//Command//") && !HasPermissions["//Command//"])
+			co_return Auditor.f_AccessDenied("(Versions available for update)", CommandPermission);
 
 		TCMap<CStr, TCVector<CApplicationVersion>> Versions;
 
@@ -345,24 +369,17 @@ namespace NMib::NCloud::NAppManager
 	TCFuture<uint32> CAppManagerActor::fp_CommandLine_ListAvailableVersions(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
 	{
 		bool bVerbose = _Params["Verbose"].f_Boolean();
+		TCSet<CStr> ExtraPlatforms;
+		for (auto &Platform : _Params["ExtraPlatforms"].f_Array())
+			ExtraPlatforms[Platform.f_String()];
+
 		CAppManagerInterface::CVersionsAvailableForUpdate Results = co_await mp_AppManagerInterface.m_Actor
 			(
-				&CAppManagerInterfaceImplementation::f_GetAvailableVersions
+				&CAppManagerInterfaceImplementation::f_GetAvailableVersionsOnPlatforms
 				, _Params["Application"].f_String()
+				, fg_Move(ExtraPlatforms)
 			)
 		;
-
-		{
-			bool bPlatformsChanged = false;
-			for (auto &Platform : _Params["ExtraPlatforms"].f_Array())
-			{
-				if (mp_KnownPlatforms(Platform.f_String()).f_WasCreated())
-					bPlatformsChanged = true;
-			}
-
-			if (bPlatformsChanged)
-				co_await fp_VersionManagerResubscribeAll();
-		}
 
 		CTableRenderHelper TableRenderer = _pCommandLine->f_TableRenderer();
 		TableRenderer.f_AddHeadings("Application", "Version", "Platform", "Config", "Time", "Size", "Files", "Tags", "Retry", "Extra Info");

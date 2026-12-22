@@ -367,6 +367,7 @@ namespace NMib::NCloud::NAppManager
 		struct CAppManagerInterfaceImplementation : public CAppManagerInterface
 		{
 			TCFuture<CVersionsAvailableForUpdate> f_GetAvailableVersions(CStr _Application) override;
+			TCFuture<CVersionsAvailableForUpdate> f_GetAvailableVersionsOnPlatforms(CStr _Application, TCSet<CStr> _ExtraPlatforms);
 
 			TCFuture<void> f_Add(CStr _Name, CApplicationAdd _Add, CApplicationSettings _Settings) override;
 			TCFuture<void> f_Remove(CStr _Name) override;
@@ -867,6 +868,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_KeyManagersUpdated();
 
 		TCFuture<void> fp_VersionManagerResubscribeAll();
+		TCFuture<void> fp_VersionManagerSubscribePlatforms(TCSet<CStr> _Platforms);
 		TCFuture<void> fp_VersionManagerSubscribe(TCDistributedActor<CVersionManager> _VersionManager);
 		TCFuture<void> fp_VersionManagerAdded(TCDistributedActor<CVersionManager> _VersionManager, CTrustedActorInfo _Info);
 		void fp_VersionManagerRemoved(TCWeakDistributedActor<CActor> const &_VersionManager);
@@ -1025,6 +1027,8 @@ namespace NMib::NCloud::NAppManager
 		TCTrustedActorSubscription<CVersionManager> mp_VersionManagerSubscription;
 		TCTrustedActorSubscription<CCloudManager> mp_CloudManagerSubscription;
 		TCSet<CStr> mp_KnownPlatforms;
+		TCSet<CStr> mp_SubscribingPlatforms;
+		CSequencer mp_SubscribePlatformsSequencer{"AppManagerActor SubscribePlatforms"};
 
 		fp32 mp_PauseReportingForSecondsAtShutdown = 60.0;
 

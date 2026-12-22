@@ -4,6 +4,7 @@
 #include <Mib/Cryptography/RandomID>
 #include <Mib/Concurrency/ActorSubscription>
 #include <Mib/Concurrency/AsyncDestroy>
+#include <Mib/Concurrency/LogError>
 
 #include "Malterlib_Cloud_App_AppManager.h"
 
@@ -198,25 +199,29 @@ namespace NMib::NCloud::NAppManager
 		auto pApplication = State.m_pApplication;
 		CStr VersionManagerApplication = State.m_Params.m_Settings.m_VersionManagerApplication;
 
+		CStr Platform = DMalterlibCloudPlatform;
+		if (State.m_Params.m_Version && !State.m_Params.m_Version->m_Platform.f_IsEmpty())
+			Platform = State.m_Params.m_Version->m_Platform;
+		if (!CVersionManager::fs_IsValidPlatform(Platform))
+			co_return Auditor.f_Exception("Invalid platform format");
+
+		bool bExplicitVersion = State.m_Params.m_Version && State.m_Params.m_Version->m_VersionID.f_IsValid();
+
+		// Subscribe before looking up the application. VersionManager may offer the application only for this platform.
+		if (!bExplicitVersion)
+			co_await fp_VersionManagerSubscribePlatforms({Platform});
+
 		auto *pVersionManagerApplication = mp_VersionManagerApplications.f_FindEqual(VersionManagerApplication);
 
 		if (pVersionManagerApplication || State.m_Params.m_Version)
 		{
-			CStr Platform = DMalterlibCloudPlatform;
-			if (State.m_Params.m_Version && !State.m_Params.m_Version->m_Platform.f_IsEmpty())
-				Platform = State.m_Params.m_Version->m_Platform;
-			if (!CVersionManager::fs_IsValidPlatform(Platform))
-				co_return Auditor.f_Exception("Invalid platform format");
-
-			if (State.m_Params.m_Version && State.m_Params.m_Version->m_VersionID.f_IsValid())
+			if (bExplicitVersion)
 			{
 				State.m_VersionID.m_Platform = Platform;
 				State.m_VersionID.m_VersionID = State.m_Params.m_Version->m_VersionID;
 			}
 			else
 			{
-				if (mp_KnownPlatforms(Platform).f_WasCreated())
-					co_await fp_VersionManagerResubscribeAll();
 				CStr Error;
 				CVersionManager::CVersionInformation VersionInfo;
 				bool bNewestUnconditionalVersionChanged = false;
@@ -295,8 +300,7 @@ namespace NMib::NCloud::NAppManager
 		pApplication->m_LastTriedInstalledVersion = _VersionID;
 		pApplication->m_LastTriedInstalledVersionInfo = _VersionInfo;
 
-		if (mp_KnownPlatforms(_VersionID.m_Platform).f_WasCreated())
-			fp_VersionManagerResubscribeAll().f_DiscardResult();
+		fp_VersionManagerSubscribePlatforms({_VersionID.m_Platform}) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to subscribe to versions for a new platform");
 	}
 
 	TCFuture<void> CAppManagerActor::fp_AddApplication_ReadLocalPackage(TCSharedPointer<CAddApplicationState> _pState)

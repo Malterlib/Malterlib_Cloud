@@ -167,6 +167,8 @@ namespace NMib::NCloud::NAppManager
 		mp_pHostMonitor->f_EndPatching();
 
 		co_await fg_Move(mp_ChangeNotificationsPermissionsChangedSequencer).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy sequencer");
+		// A remote version manager can take a long time to reply, so teardown proceeds while the sequencer closes.
+		fg_Move(mp_SubscribePlatformsSequencer).f_Destroy() > LogError.f_Warning("Failed to destroy the platform subscription sequencer");
 
 		co_await mp_pRebootPrevention->f_Destroy();
 

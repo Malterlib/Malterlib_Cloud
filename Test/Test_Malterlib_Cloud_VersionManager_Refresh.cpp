@@ -993,6 +993,37 @@ void CVersionManager_Refresh_Tests::f_DoTests()
 			DMibExpect(OtherPlatformResult, ==, OtherVersions);
 		}
 
+		auto &AppManagerInterface = State.m_AppManagerInfos.f_FindAny()->m_Interface;
+
+		{
+			DMibTestPath("ConcurrentAddsForNewPlatform");
+
+			CAppManagerInterface::CApplicationAdd Add;
+			Add.m_Version = CAppManagerInterface::CVersionIDAndPlatform{};
+			Add.m_Version->m_Platform = OtherPlatform;
+
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_VersionManagerApplication = "PlatformsApp";
+			Settings.m_AutoUpdate = false;
+
+			auto [FirstResult, SecondResult] = co_await
+				(
+					AppManagerInterface.f_CallActor(&CAppManagerInterface::f_Add)("PlatformsFirst", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application")
+					+ AppManagerInterface.f_CallActor(&CAppManagerInterface::f_Add)("PlatformsSecond", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application")
+				)
+				.f_Wrap()
+			;
+			DMibExpectNoException(FirstResult.f_Access());
+			DMibExpectNoException(SecondResult.f_Access());
+
+			auto Installed = co_await AppManagerInterface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			auto *pFirst = Installed.f_FindEqual("PlatformsFirst");
+			auto *pSecond = Installed.f_FindEqual("PlatformsSecond");
+			DMibAssertTrue(pFirst && pSecond);
+			DMibExpect(pFirst->m_Version, ==, fVersionID(OtherPlatform, c_nOtherVersions - 1));
+			DMibExpect(pSecond->m_Version, ==, fVersionID(OtherPlatform, c_nOtherVersions - 1));
+		}
+
 		co_return {};
 	};
 }
