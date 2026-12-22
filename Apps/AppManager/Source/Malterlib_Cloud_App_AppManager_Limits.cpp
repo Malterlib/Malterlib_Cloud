@@ -66,12 +66,26 @@ namespace NMib::NCloud::NAppManager
 #endif
 	}
 
+	// Coalesce requests that arrive while a limits update is running. Recompute the totals after the script exits so the follow-up uses current
+	// resources.
 	void CAppManagerActor::fp_UpdateLimits()
 	{
-		fp_SetupLimits() > [](TCAsyncResult<void> &&_Result)
+		if (mp_bUpdatingLimits)
+		{
+			mp_bUpdateLimitsAgain = true;
+			return;
+		}
+
+		mp_bUpdatingLimits = true;
+		fp_SetupLimits() > [this](TCAsyncResult<void> &&_Result)
 			{
+				mp_bUpdatingLimits = false;
+
 				if (!_Result)
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to update limits: {}", _Result.f_GetExceptionStr());
+
+				if (fg_Exchange(mp_bUpdateLimitsAgain, false))
+					fp_UpdateLimits();
 			}
 		;
 	}

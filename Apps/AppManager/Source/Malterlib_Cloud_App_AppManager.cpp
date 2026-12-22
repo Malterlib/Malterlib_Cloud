@@ -261,6 +261,8 @@ namespace NMib::NCloud::NAppManager
 
 		co_await mp_pRebootPrevention->f_WatchInitialSensors();
 
+		// This run is outside the one-at-a-time guard of fp_UpdateLimits, so its older totals can be written after those of a registration during it,
+		// until the next change.
 		co_await (fp_PublishAppInterface() + fp_SetupLimits());
 
 		fp_InitApplications();

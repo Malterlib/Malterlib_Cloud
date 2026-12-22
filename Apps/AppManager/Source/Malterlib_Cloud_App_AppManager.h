@@ -1029,6 +1029,8 @@ namespace NMib::NCloud::NAppManager
 		fp32 mp_PauseReportingForSecondsAtShutdown = 60.0;
 
 		bool mp_bPendingAutoUpdate = false;
+		bool mp_bUpdatingLimits = false;
+		bool mp_bUpdateLimitsAgain = false;
 		bool mp_bLogLaunchesToStdErr = false;
 		bool mp_bPendingSelfUpdateInProgress = false;
 		bool mp_bEnableApplicationStatusSensors = true;
