@@ -152,6 +152,7 @@ namespace NMib::NCloud::NAppManager
 		};
 
 		struct CHostMonitorController;
+		struct CRebootPreventionTracker;
 
 		struct CApplication
 		{
@@ -646,20 +647,6 @@ namespace NMib::NCloud::NAppManager
 			uint32 m_VersionRetrySequence = 0;
 		};
 
-		struct CSensorRebootWatch
-		{
-			CStr m_Application;
-			CDistributedAppSensorReporter::CSensorInfo m_SensorInfo;
-			CActorSubscription m_SensorSubscription;
-			TCOptional<CDistributedAppSensorReader_SensorKeyAndReading> m_LastReading;
-		};
-
-		struct CCheckAndLogPreventedRebootParams
-		{
-			bool m_bErrorOnPreventReboot = false;
-			bool m_bCriticalLog = false;
-		};
-
 		enum class ERebootResult : uint32
 		{
 			mc_NotSupported
@@ -774,7 +761,6 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_RunBashScript(CUpdateScriptLaunch _Script, NStr::CStrSecure _RunAsUserPassword = {});
 		TCFuture<bool> fp_SelfUpdate(TCSharedPointer<CApplication> _pApplication);
 		TCFuture<ERebootResult> fp_Reboot(bool _bErrorOnPreventReboot);
-		TCFuture<bool> fp_CheckAndLogPreventedReboot(CCheckAndLogPreventedRebootParams _Params);
 
 		TCFuture<uint32> fp_CommandLine_EnumApplications(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_AddApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
@@ -1024,12 +1010,6 @@ namespace NMib::NCloud::NAppManager
 
 		static CStr fsp_LimitErrorLogSize(CStr const &_String, umint _ExtraSize);
 
-		TCFuture<void> fp_RebootPrevention_WatchSensor(CStr _Application, CDistributedAppSensorReporter::CSensorInfo _SensorInfo);
-		TCFuture<void> fp_RebootPrevention_RemoveApplication(CStr _Application);
-		TCFuture<void> fp_RebootPrevention_WatchInitialSensors();
-		TCFuture<void> fp_RebootPrevention_UpdateApplications();
-		void fp_RebootPrevention_UpdateApplicationFlags(CSensorRebootWatch const &_Watch, NTime::CTime const &_Now);
-
 		static constexpr uint32 mcp_CurrentAppMangerVersion = 0x101;
 
 #ifdef DPlatformFamily_Windows
@@ -1040,6 +1020,7 @@ namespace NMib::NCloud::NAppManager
 
 		TCMap<CStr, TCSharedPointer<CApplication>> mp_Applications;
 		TCUniquePointer<CHostMonitorController> mp_pHostMonitor;
+		TCUniquePointer<CRebootPreventionTracker> mp_pRebootPrevention;
 		TCTrustedActorSubscription<CKeyManager> mp_KeyManagerSubscription;
 		TCTrustedActorSubscription<CVersionManager> mp_VersionManagerSubscription;
 		TCTrustedActorSubscription<CCloudManager> mp_CloudManagerSubscription;
@@ -1111,14 +1092,11 @@ namespace NMib::NCloud::NAppManager
 		TCOptional<CDistributedAppSensorReporter::CStatus> mp_LastEncryptionReporterSensorStatus;
 
 		bool mp_bRebooting = false;
-
-		CStr mp_LastPreventRebootDescription;
-		TCMap<CDistributedAppSensorReporter::CSensorInfoKey, CSensorRebootWatch> mp_SensorRebootPreventionWatch;
-		CActorSubscription mp_SensorRebootPreventionTimerSubscription;
 	};
 
 	CStr fg_ConcatOutput(CStr const &_StdOut, CStr const &_StdErr);
 }
 
 #include "Malterlib_Cloud_App_AppManager_HostMonitor.h"
+#include "Malterlib_Cloud_App_AppManager_RebootPrevention.h"
 #include "Malterlib_Cloud_App_AppManager.hpp"

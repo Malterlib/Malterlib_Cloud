@@ -77,6 +77,9 @@ namespace NMib::NCloud::NAppManager
 			Application.m_AssociatedHostID = HostID;
 			bApplicationJsonChanged = true;
 			bHostIDChanged = true;
+
+			// Use the new host's sensor counts as soon as the association changes, without waiting for another reading.
+			pThis->mp_pRebootPrevention->f_UpdateApplicationFlags(Application.m_Name);
 		}
 
 		if (!Application.m_RegisterInfo.f_IsSameIgnoringLaunchID(_RegisterInfo))

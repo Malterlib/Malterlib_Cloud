@@ -168,18 +168,7 @@ namespace NMib::NCloud::NAppManager
 
 		co_await fg_Move(mp_ChangeNotificationsPermissionsChangedSequencer).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy sequencer");
 
-		if (mp_SensorRebootPreventionTimerSubscription)
-			co_await fg_Exchange(mp_SensorRebootPreventionTimerSubscription, nullptr)->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy reboot prevention timer");
-
-		TCFutureVector<void> SensorRebootPreventionDestroys;
-
-		for (auto &Watch : mp_SensorRebootPreventionWatch)
-		{
-			if (Watch.m_SensorSubscription)
-				fg_Exchange(Watch.m_SensorSubscription, nullptr)->f_Destroy() > SensorRebootPreventionDestroys;
-		}
-
-		co_await fg_AllDone(SensorRebootPreventionDestroys).f_Wrap() > LogError.f_Warning("Failed to destroy reboot prevention subscriptions");
+		co_await mp_pRebootPrevention->f_Destroy();
 
 		co_await CDistributedAppActor::fp_Destroy();
 

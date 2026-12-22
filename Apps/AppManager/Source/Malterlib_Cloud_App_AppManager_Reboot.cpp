@@ -34,7 +34,7 @@ namespace NMib::NCloud::NAppManager
 				co_return ERebootResult::mc_AlreadyScheduled;
 			}
 
-			if (!co_await fp_CheckAndLogPreventedReboot({.m_bErrorOnPreventReboot = _bErrorOnPreventReboot, .m_bCriticalLog = Stopwatch.f_GetTime() > 5_minutes}))
+			if (!co_await mp_pRebootPrevention->f_CheckAndLog({.m_bErrorOnPreventReboot = _bErrorOnPreventReboot, .m_bCriticalLog = Stopwatch.f_GetTime() > 5_minutes}))
 				break;
 
 			co_await fg_Timeout(10.0);

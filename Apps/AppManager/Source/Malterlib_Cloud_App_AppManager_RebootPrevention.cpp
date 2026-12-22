@@ -7,12 +7,35 @@
 
 namespace NMib::NCloud::NAppManager
 {
-	TCFuture<void> CAppManagerActor::fp_RebootPrevention_WatchInitialSensors()
+	CAppManagerActor::CRebootPreventionTracker::CRebootPreventionTracker(CAppManagerActor *_pThis)
+		: mp_pThis(_pThis)
+	{
+	}
+
+	TCFuture<void> CAppManagerActor::CRebootPreventionTracker::f_Destroy()
+	{
+		if (mp_TimerSubscription)
+			co_await fg_Exchange(mp_TimerSubscription, nullptr)->f_Destroy().f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to destroy reboot prevention timer");
+
+		TCFutureVector<void> Destroys;
+
+		for (auto &Watch : mp_Watches)
+		{
+			if (Watch.m_SensorSubscription)
+				fg_Exchange(Watch.m_SensorSubscription, nullptr)->f_Destroy() > Destroys;
+		}
+
+		co_await fg_AllDone(Destroys).f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to destroy reboot prevention subscriptions");
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::CRebootPreventionTracker::f_WatchInitialSensors()
 	{
 		CDistributedAppSensorReader_SensorFilter Filter;
 		Filter.m_Flags = CDistributedAppSensorReader_SensorFilter::ESensorFlag_IgnoreRemoved;
 
-		auto SensorsGenerator = co_await mp_SensorStore(&CDistributedAppSensorStoreLocal::f_GetSensors, CDistributedAppSensorReader::CGetSensors{.m_Filters = {Filter}});
+		auto SensorsGenerator = co_await mp_pThis->mp_SensorStore(&CDistributedAppSensorStoreLocal::f_GetSensors, CDistributedAppSensorReader::CGetSensors{.m_Filters = {Filter}});
 
 		for (auto iSensors = co_await fg_Move(SensorsGenerator).f_GetPipelinedIterator(); iSensors; co_await ++iSensors)
 		{
@@ -23,59 +46,136 @@ namespace NMib::NCloud::NAppManager
 
 				auto &Application = SensorInfo.m_Scope.f_GetAsType<CDistributedAppSensorReporter::CSensorScope_Application>();
 
-				auto *pApplication = mp_Applications.f_FindEqual(Application.m_ApplicationName);
+				auto *pApplication = mp_pThis->mp_Applications.f_FindEqual(Application.m_ApplicationName);
 				if (pApplication)
-					co_await fp_RebootPrevention_WatchSensor(Application.m_ApplicationName, SensorInfo);
+					co_await f_WatchSensor(*pApplication, SensorInfo);
 			}
 		}
 
 		co_return {};
 	}
 
-	TCFuture<void> CAppManagerActor::fp_RebootPrevention_RemoveApplication(CStr _Application)
+	TCFuture<void> CAppManagerActor::CRebootPreventionTracker::f_RemoveApplication(CStr _Application)
 	{
 		TCSet<CDistributedAppSensorReporter::CSensorInfoKey> ToRemove;
 		TCFutureVector<void> RemoveResults;
 
-		for (auto &SensorWatchEntry : mp_SensorRebootPreventionWatch.f_Entries())
-		{
-			auto &SensorWatch = SensorWatchEntry.f_Value();
-			auto &SensorWatchKey = SensorWatchEntry.f_Key();
-
-			DMibFastCheck(SensorWatchKey.m_Scope.f_IsOfType<CDistributedAppSensorReporter::CSensorScope_Application>());
-			if (!SensorWatchKey.m_Scope.f_IsOfType<CDistributedAppSensorReporter::CSensorScope_Application>())
-				continue;
-			if (SensorWatchKey.m_Scope.f_GetAsType<CDistributedAppSensorReporter::CSensorScope_Application>().m_ApplicationName != _Application)
-				continue;
-
-			ToRemove[SensorWatchKey];
-
-			if (SensorWatch.m_SensorSubscription)
-				fg_Exchange(SensorWatch.m_SensorSubscription, nullptr)->f_Destroy() > RemoveResults;
-		}
+		if (auto *pKeys = mp_WatchesByApplication.f_FindEqual(_Application))
+			ToRemove = *pKeys;
 
 		for (auto &SensorWatchKey : ToRemove)
-			mp_SensorRebootPreventionWatch.f_Remove(SensorWatchKey);
+		{
+			auto *pSensorWatch = mp_Watches.f_FindEqual(SensorWatchKey);
+			if (pSensorWatch && pSensorWatch->m_SensorSubscription)
+				fg_Exchange(pSensorWatch->m_SensorSubscription, nullptr)->f_Destroy() > RemoveResults;
+
+			fp_RemoveWatch(SensorWatchKey);
+		}
 
 		co_await fg_AllDone(RemoveResults).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to remove sensor subscription");
 
 		co_return {};
 	}
 
-	TCFuture<void> CAppManagerActor::fp_RebootPrevention_UpdateApplications()
+	TCFuture<void> CAppManagerActor::CRebootPreventionTracker::fp_UpdateApplications()
 	{
 		auto Now = CTime::fs_NowUTC();
 
-		for (auto &Watch : mp_SensorRebootPreventionWatch)
-			fp_RebootPrevention_UpdateApplicationFlags(Watch, Now);
+		for (auto &Watch : mp_Watches)
+			fp_UpdateWatchFlags(mp_Watches.fs_GetKey(Watch), Watch, Now);
+
+		for (auto &Keys : mp_WatchesByApplication)
+			f_UpdateApplicationFlags(mp_WatchesByApplication.fs_GetKey(Keys));
 
 		co_return {};
 	}
 
-	void CAppManagerActor::fp_RebootPrevention_UpdateApplicationFlags(CSensorRebootWatch const &_Watch, NTime::CTime const &_Now)
+	void CAppManagerActor::CRebootPreventionTracker::fp_RemoveWatch(CDistributedAppSensorReporter::CSensorInfoKey const &_Key)
 	{
-		auto pApplication = mp_Applications.f_FindEqual(_Watch.m_Application);
-		if (!pApplication || !_Watch.m_LastReading)
+		auto *pWatch = mp_Watches.f_FindEqual(_Key);
+		if (!pWatch)
+			return;
+
+		fp_SetWatchFlags(_Key, *pWatch, CDistributedAppSensorReporter::ESensorInfoFlag::mc_None);
+
+		if (auto *pKeys = mp_WatchesByApplication.f_FindEqual(pWatch->m_Application))
+		{
+			pKeys->f_Remove(_Key);
+			if (pKeys->f_IsEmpty())
+				mp_WatchesByApplication.f_Remove(pWatch->m_Application);
+		}
+
+		mp_Watches.f_Remove(_Key);
+	}
+
+	// Use the counts for the current host so an earlier host's sensors cannot block reboot. The counts avoid scanning all watches on reassociation.
+	void CAppManagerActor::CRebootPreventionTracker::f_UpdateApplicationFlags(CStr const &_Application)
+	{
+		auto pApplication = mp_pThis->mp_Applications.f_FindEqual(_Application);
+		if (!pApplication)
+			return;
+
+		auto &Application = **pApplication;
+
+		CDistributedAppSensorReporter::ESensorInfoFlag Prevented = CDistributedAppSensorReporter::ESensorInfoFlag::mc_None;
+		if (auto *pHosts = mp_Counts.f_FindEqual(_Application))
+		{
+			if (auto *pCounts = pHosts->f_FindEqual(Application.m_AssociatedHostID))
+			{
+				if (pCounts->m_nPreventRebootOnWarning)
+					Prevented |= CDistributedAppSensorReporter::ESensorInfoFlag::mc_PreventRebootOnWarning;
+				if (pCounts->m_nPreventRebootOnError)
+					Prevented |= CDistributedAppSensorReporter::ESensorInfoFlag::mc_PreventRebootOnError;
+				if (pCounts->m_nPreventRebootOnOutdated)
+					Prevented |= CDistributedAppSensorReporter::ESensorInfoFlag::mc_PreventRebootOnOutdated;
+			}
+		}
+
+		Application.m_PreventRebootSensorFlags = Prevented;
+	}
+
+	// Change the watch flags and their per-host counts together so clearing one sensor leaves any other sensor's contribution in place.
+	void CAppManagerActor::CRebootPreventionTracker::fp_SetWatchFlags
+		(
+			CDistributedAppSensorReporter::CSensorInfoKey const &_Key
+			, CWatch &_Watch
+			, CDistributedAppSensorReporter::ESensorInfoFlag _Prevented
+		)
+	{
+		if (_Watch.m_PreventedFlags == _Prevented)
+			return;
+
+		auto &Hosts = mp_Counts[_Watch.m_Application];
+		auto &Counts = Hosts[_Key.m_HostID];
+
+		auto fUpdateCount = [&](umint &o_nCount, CDistributedAppSensorReporter::ESensorInfoFlag _Flag)
+			{
+				bool bWasSet = fg_IsSet(_Watch.m_PreventedFlags, _Flag);
+				bool bIsSet = fg_IsSet(_Prevented, _Flag);
+				if (bIsSet && !bWasSet)
+					++o_nCount;
+				else if (bWasSet && !bIsSet)
+					--o_nCount;
+			}
+		;
+
+		fUpdateCount(Counts.m_nPreventRebootOnWarning, CDistributedAppSensorReporter::ESensorInfoFlag::mc_PreventRebootOnWarning);
+		fUpdateCount(Counts.m_nPreventRebootOnError, CDistributedAppSensorReporter::ESensorInfoFlag::mc_PreventRebootOnError);
+		fUpdateCount(Counts.m_nPreventRebootOnOutdated, CDistributedAppSensorReporter::ESensorInfoFlag::mc_PreventRebootOnOutdated);
+
+		_Watch.m_PreventedFlags = _Prevented;
+
+		if (!Counts.m_nPreventRebootOnWarning && !Counts.m_nPreventRebootOnError && !Counts.m_nPreventRebootOnOutdated)
+		{
+			Hosts.f_Remove(_Key.m_HostID);
+			if (Hosts.f_IsEmpty())
+				mp_Counts.f_Remove(_Watch.m_Application);
+		}
+	}
+
+	void CAppManagerActor::CRebootPreventionTracker::fp_UpdateWatchFlags(CDistributedAppSensorReporter::CSensorInfoKey const &_Key, CWatch &_Watch, NTime::CTime const &_Now)
+	{
+		if (!_Watch.m_LastReading)
 			return;
 
 		auto &Reading = *_Watch.m_LastReading;
@@ -110,12 +210,17 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
-		(*pApplication)->m_PreventRebootSensorFlags = Prevented;
+		fp_SetWatchFlags(_Key, _Watch, Prevented);
 	}
 
-	TCFuture<void> CAppManagerActor::fp_RebootPrevention_WatchSensor(CStr _Application, CDistributedAppSensorReporter::CSensorInfo _SensorInfo)
+	TCFuture<void> CAppManagerActor::CRebootPreventionTracker::f_WatchSensor(TCSharedPointer<CApplication> _pApplication, CDistributedAppSensorReporter::CSensorInfo _SensorInfo)
 	{
-		auto CheckDestory = co_await f_CheckDestroyedOnResume();
+		auto CheckDestroy = co_await mp_pThis->f_CheckDestroyedOnResume();
+
+		// Serialize watch setup across awaits so one request cannot replace another request's watch while it is being installed.
+		auto Sequence = co_await mp_WatchSequencer.f_Sequence();
+
+		CStr Application = _pApplication->m_Name;
 
 		static auto constexpr c_RebootPreventionFlags
 			= CDistributedAppSensorReporter::ESensorInfoFlag::mc_PreventRebootOnWarning
@@ -125,10 +230,10 @@ namespace NMib::NCloud::NAppManager
 
 		auto Key = _SensorInfo.f_Key();
 
-		auto pPrevention = mp_SensorRebootPreventionWatch.f_FindEqual(Key);
+		auto pPrevention = mp_Watches.f_FindEqual(Key);
 		if (pPrevention)
 		{
-			DMibFastCheck(pPrevention->m_Application == _Application);
+			DMibFastCheck(pPrevention->m_Application == Application);
 
 			if (pPrevention->m_SensorSubscription)
 				co_await fg_Exchange(pPrevention->m_SensorSubscription, nullptr)->f_Destroy().f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to remove sensor subscription");
@@ -137,7 +242,15 @@ namespace NMib::NCloud::NAppManager
 		bool bDoWatch = fg_IsSet(_SensorInfo.m_Flags, c_RebootPreventionFlags);
 
 		if (!bDoWatch)
+		{
+			if (mp_Watches.f_FindEqual(Key))
+			{
+				fp_RemoveWatch(Key);
+				f_UpdateApplicationFlags(Application);
+			}
+
 			co_return {};
+		}
 
 		CDistributedAppSensorReader_SensorStatusFilter Filter;
 		Filter.m_SensorFilter.m_HostID = Key.m_HostID;
@@ -147,14 +260,14 @@ namespace NMib::NCloud::NAppManager
 
 		if (fg_IsSet(_SensorInfo.m_Flags, CDistributedAppSensorReporter::ESensorInfoFlag::mc_PreventRebootOnOutdated))
 		{
-			if (!mp_SensorRebootPreventionTimerSubscription)
+			if (!mp_TimerSubscription)
 			{
-				mp_SensorRebootPreventionTimerSubscription = co_await fg_RegisterTimer
+				mp_TimerSubscription = co_await fg_RegisterTimer
 					(
 						60.0
 						, [this]() -> TCFuture<void>
 						{
-							co_await fp_RebootPrevention_UpdateApplications();
+							co_await fp_UpdateApplications();
 
 							co_return {};
 						}
@@ -163,21 +276,27 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
-		auto &Watch = mp_SensorRebootPreventionWatch[Key];
-		Watch.m_Application = _Application;
+		// Application removal clears only watches that already exist. Check again before installing the watch after an await.
+		if (_pApplication->m_bDeleted)
+			co_return {};
+
+		auto &Watch = mp_Watches[Key];
+		Watch.m_Application = Application;
+		mp_WatchesByApplication[Application][Key];
 		Watch.m_SensorInfo = _SensorInfo;
-		auto SensorSubscription = co_await mp_SensorStore
+		auto SensorSubscription = co_await mp_pThis->mp_SensorStore
 			(
 				&CDistributedAppSensorStoreLocal::f_SubscribeSensorStatus
 				, TCVector<CDistributedAppSensorReader_SensorStatusFilter>{fg_Move(Filter)}
 				, g_ActorFunctor / [this](CDistributedAppSensorReader_SensorKeyAndReading _Reading) -> TCFuture<void>
 				{
-					auto *pWatch = mp_SensorRebootPreventionWatch.f_FindEqual(_Reading.m_SensorInfoKey);
+					auto *pWatch = mp_Watches.f_FindEqual(_Reading.m_SensorInfoKey);
 					if (!pWatch)
 						co_return {};
 
 					pWatch->m_LastReading = fg_Move(_Reading);
-					fp_RebootPrevention_UpdateApplicationFlags(*pWatch, CTime::fs_NowUTC());
+					fp_UpdateWatchFlags(mp_Watches.fs_GetKey(*pWatch), *pWatch, CTime::fs_NowUTC());
+					f_UpdateApplicationFlags(pWatch->m_Application);
 
 					co_return {};
 				}
@@ -185,7 +304,7 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		// The watch can have been removed while subscribing
-		auto *pWatch = mp_SensorRebootPreventionWatch.f_FindEqual(Key);
+		auto *pWatch = mp_Watches.f_FindEqual(Key);
 		if (!pWatch)
 		{
 			if (SensorSubscription)
@@ -199,12 +318,12 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	TCFuture<bool> CAppManagerActor::fp_CheckAndLogPreventedReboot(CCheckAndLogPreventedRebootParams _Params)
+	TCFuture<bool> CAppManagerActor::CRebootPreventionTracker::f_CheckAndLog(CCheckParams _Params)
 	{
 		CStr PreventRebootDescription;
 		bool bPreventReboot = false;
 
-		for (auto &pApplication : mp_Applications)
+		for (auto &pApplication : mp_pThis->mp_Applications)
 		{
 			auto &Application = *pApplication;
 
@@ -227,7 +346,7 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
-		if (PreventRebootDescription != mp_LastPreventRebootDescription)
+		if (PreventRebootDescription != mp_LastDescription)
 		{
 			if (bPreventReboot)
 			{
@@ -236,7 +355,7 @@ namespace NMib::NCloud::NAppManager
 				else
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Prevented reboot:\n{}", PreventRebootDescription);
 			}
-			mp_LastPreventRebootDescription = PreventRebootDescription;
+			mp_LastDescription = PreventRebootDescription;
 		}
 
 		if (bPreventReboot && _Params.m_bErrorOnPreventReboot)

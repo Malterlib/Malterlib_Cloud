@@ -80,6 +80,7 @@ namespace NMib::NCloud::NAppManager
 	CAppManagerActor::CAppManagerActor()
 		: CDistributedAppActor(CDistributedAppActor_Settings("AppManager").f_AuditCategory("Malterlib/Cloud/AppManager"))
 		, mp_pHostMonitor(fg_Construct(this))
+		, mp_pRebootPrevention(fg_Construct(this))
 	{
 		mp_InitialStartupResultFuture = mp_InitialStartupResult.f_Future();
 	}
@@ -258,7 +259,7 @@ namespace NMib::NCloud::NAppManager
 
 		co_await fp_ReadState();
 
-		co_await fp_RebootPrevention_WatchInitialSensors();
+		co_await mp_pRebootPrevention->f_WatchInitialSensors();
 
 		co_await (fp_PublishAppInterface() + fp_SetupLimits());
 

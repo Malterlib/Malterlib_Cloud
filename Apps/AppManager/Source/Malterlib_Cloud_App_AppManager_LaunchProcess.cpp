@@ -161,11 +161,6 @@ namespace NMib::NCloud::NAppManager
 				, mp_State.m_TrustManager
 				, g_ActorFunctor / [_pApplication, this](CStr _HostID, CCallingHostInfo _HostInfo, CByteVector _Certificate) -> TCFuture<void>
 				{
-					if (_pApplication->m_bDeleted)
-						co_return DMibErrorInstance("Application deleted");
-
-					_pApplication->m_AssociatedHostID = _HostID;
-
 					co_return co_await fp_OnApplicationTicketGranted(_pApplication, _HostID);
 				}
 				, fg_Move(fOnLaunchError)
@@ -457,6 +452,7 @@ namespace NMib::NCloud::NAppManager
 		if (_pApplication->m_AssociatedHostID != _HostID)
 		{
 			_pApplication->m_AssociatedHostID = _HostID;
+			mp_pRebootPrevention->f_UpdateApplicationFlags(_pApplication->m_Name);
 			fp_SendAppChange_AddedOrChanged(*_pApplication);
 		}
 
