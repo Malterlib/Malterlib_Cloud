@@ -890,6 +890,60 @@ void CAppManager_General_Tests::f_DoTests()
 		}
 
 		{
+			DMibTestPath("Offered Version Without A Time");
+
+			auto &State = *AppManagerTestHelper.m_pState;
+			auto NoTimeVersionID = fVersionID("master", 9, 0);
+
+			co_await
+				(
+					g_Dispatch / [VersionPath = State.m_VersionManagerDirectory / "Applications/CopiedTimes" / NoTimeVersionID.f_EncodeFileName()]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CFile::fs_CreateDirectory(VersionPath);
+						CFile::fs_WriteStringToFile(VersionPath / "CopiedTimes", "Version without a time");
+
+						CEJsonSorted VersionInfo = EJsonType_Object;
+						VersionInfo["Configuration"] = "Release";
+						CFile::fs_WriteStringToFile(VersionPath + ".json", VersionInfo.f_ToString(nullptr));
+						co_return {};
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out writing version storage")
+			;
+
+			CStr RefreshOutput = co_await AppManagerTestHelper.f_LaunchTool(State.m_VersionManagerDirectory / "VersionManager", {"--refresh-versions"}, State.m_VersionManagerDirectory)
+				.f_Timeout(gs_Timeout, "Timed out refreshing versions")
+			;
+			DMibExpectTrue(RefreshOutput.f_Find("1 added") >= 0);
+
+			CVersionManager::CListVersions ListVersions;
+			ListVersions.m_ForApplication = "CopiedTimes";
+			auto Offered = co_await State.m_VersionManager.f_CallActor(&CVersionManager::f_ListVersions)(ListVersions).f_Timeout(gs_Timeout, "Timed out listing versions");
+			auto *pOfferedVersions = Offered.m_Versions.f_FindEqual("CopiedTimes");
+			DMibAssertTrue(pOfferedVersions != nullptr);
+			auto *pNoTimeVersion = pOfferedVersions->f_FindEqual(NoTimeVersionID);
+			DMibAssertTrue(pNoTimeVersion != nullptr);
+			DMibExpectFalse(pNoTimeVersion->m_Time.f_IsValid());
+
+			auto Available = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetAvailableVersions)("CopiedTimes").f_Timeout(gs_Timeout, "Timed out listing versions");
+			auto *pAvailableVersions = Available.f_FindEqual("CopiedTimes");
+			DMibAssertTrue(pAvailableVersions != nullptr);
+			DMibExpectFalse(pAvailableVersions->f_IsEmpty());
+
+			bool bOffersVersionWithoutTime = false;
+			for (auto &Version : *pAvailableVersions)
+			{
+				if (Version.m_VersionID == NoTimeVersionID || !Version.m_VersionInfo.m_Time.f_IsValid())
+					bOffersVersionWithoutTime = true;
+			}
+			DMibExpectFalse(bOffersVersionWithoutTime);
+
+			DMibExpect((co_await fGetApplication()).m_WantVersion, !=, NoTimeVersionID);
+		}
+
+		{
 			DMibTestPath("Package Without Version Info");
 
 			CStr NoVersionInfoDirectory = AppManagerTestHelper.f_RootDirectory() / "CopiedTimesWithoutVersionInfo";
@@ -937,6 +991,47 @@ void CAppManager_General_Tests::f_DoTests()
 			auto After = co_await fGetApplication();
 			DMibExpect(After.m_Version, ==, Before.m_Version);
 			DMibExpect(After.m_VersionInfo.m_Time, ==, Before.m_VersionInfo.m_Time);
+		}
+
+		{
+			DMibTestPath("Reinstall Of A Version Installed Without A Time");
+
+			auto Before = co_await fGetApplication();
+			DMibAssert(Before.m_Version, ==, fVersionID("master", 1, 2));
+
+			co_await AppManagerTestHelper.f_StopAppManager(AppManagerInfo.f_GetHostID());
+
+			co_await
+				(
+					g_Dispatch / [StateFile = AppManagerInfo.m_RootDirectory / "AppManagerState.json"]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted State = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(StateFile));
+						State["Applications"]["CopiedTimes"]["LastInstalledVersionInfo"]["Time"] = NTime::CTime();
+						CFile::fs_WriteStringToFile(StateFile, State.f_ToString());
+						co_return {};
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out changing state")
+			;
+
+			co_await AppManagerTestHelper.f_StartAppManager(AppManagerInfo.f_GetHostID());
+
+			auto UpdateResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-update-from-file", "--name", "CopiedTimes", AppManagerTestHelper.f_RootDirectory() / "CopiedTimesRetriedPackage"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(gs_Timeout, "Timed out updating application")
+			;
+			DMibAssert(UpdateResult.m_ExitCode, ==, 0u);
+
+			auto After = co_await fGetApplication();
+			DMibExpect(After.m_Version, ==, Before.m_Version);
+			DMibExpectTrue(After.m_VersionInfo.m_Time.f_IsValid());
+			DMibExpect(After.m_VersionInfo.m_Time, !=, NTime::CTimeConvert::fs_FromUnixMilliseconds(0));
 		}
 
 		auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple

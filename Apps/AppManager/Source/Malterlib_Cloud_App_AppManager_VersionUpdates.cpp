@@ -47,9 +47,6 @@ namespace NMib::NCloud::NAppManager
 		auto *pLeft = &_Left;
 		auto *pRight = &_Right;
 
-		if (auto Result = _Left.m_VersionInfo.m_Time.f_IsValid() <=> _Right.m_VersionInfo.m_Time.f_IsValid(); Result != 0)
-			return Result;
-
 		return NStorage::fg_TupleReferences(_Left.m_VersionInfo.m_Time, _Left.f_GetVersionID(), pLeft)
 			<=> NStorage::fg_TupleReferences(_Right.m_VersionInfo.m_Time, _Right.f_GetVersionID(), pRight)
 		;
@@ -112,6 +109,21 @@ namespace NMib::NCloud::NAppManager
 
 				for (auto &NewVersion : _NewVersions.m_NewVersions)
 				{
+					if (!NewVersion.m_VersionInfo.m_Time.f_IsValid())
+					{
+						DMibLogWithCategory
+							(
+								Malterlib/Cloud/AppManager
+								, Warning
+								, "<{}> Skipping version {} of application '{}', which has no valid time"
+								, Manager.m_HostInfo.m_HostInfo
+								, NewVersion.m_VersionIDAndPlatform
+								, NewVersion.m_Application
+							)
+						;
+						continue;
+					}
+
 					auto &Version = *(Manager.m_Versions[NewVersion.m_Application](NewVersion.m_VersionIDAndPlatform, &Manager));
 					Version.f_SetApplication(nullptr);
 					auto &Application = *mp_VersionManagerApplications(NewVersion.m_Application, *this);
@@ -395,6 +407,12 @@ namespace NMib::NCloud::NAppManager
 
 		pState->m_fContinue(pState);
 
-		co_return co_await fg_Move(Promise.m_Future);
+		auto VersionInfo = co_await fg_Move(Promise.m_Future);
+
+		// Check the download metadata too. A VersionManager can still serve an old version that predates timestamp validation.
+		if (!VersionInfo.m_Time.f_IsValid())
+			co_return DMibErrorInstance("Cannot use version '{}' of application '{}' without a valid timestamp"_f << _VersionID << _ApplicationName);
+
+		co_return fg_Move(VersionInfo);
 	}
 }

@@ -7,6 +7,15 @@ namespace NMib::NCloud::NAppManager
 {
 	namespace
 	{
+		// Use the Unix epoch if the metadata has no valid timestamp and the version ID is valid, so update selection can compare the builds.
+		CVersionManager::CVersionInformation fg_VersionInfoFromJson(CEJsonSortedYaml const &_Json, CVersionManager::CVersionIDAndPlatform const &_Version)
+		{
+			auto VersionInfo = CVersionManager::CVersionInformation::fs_FromJson(_Json);
+			if (!VersionInfo.m_Time.f_IsValid() && _Version.f_IsValid())
+				VersionInfo.m_Time = CTimeConvert::fs_FromUnixMilliseconds(0);
+			return VersionInfo;
+		}
+
 		CEJsonSortedYaml fg_RegisterInfoToJson(CDistributedAppInterfaceServer::CRegisterInfo const &_RegisterInfo)
 		{
 			CEJsonSortedYaml RegisterInfo;
@@ -237,7 +246,7 @@ namespace NMib::NCloud::NAppManager
 		if (auto pValue = o_Json.f_GetMember("LastInstalledVersion", EJsonType_Object))
 			o_Application.m_LastInstalledVersion = CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pValue);
 		if (auto pValue = o_Json.f_GetMember("LastInstalledVersionInfo", EJsonType_Object))
-			o_Application.m_LastInstalledVersionInfo = CVersionManager::CVersionInformation::fs_FromJson(*pValue);
+			o_Application.m_LastInstalledVersionInfo = fg_VersionInfoFromJson(*pValue, o_Application.m_LastInstalledVersion);
 
 		if (auto pValue = o_Json.f_GetMember("LastInstalledVersionFinished", EJsonType_Object))
 			o_Application.m_LastInstalledVersionFinished = CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pValue);
@@ -245,14 +254,14 @@ namespace NMib::NCloud::NAppManager
 			o_Application.m_LastInstalledVersionFinished = o_Application.m_LastInstalledVersion;
 
 		if (auto pValue = o_Json.f_GetMember("LastInstalledVersionInfoFinished", EJsonType_Object))
-			o_Application.m_LastInstalledVersionInfoFinished = CVersionManager::CVersionInformation::fs_FromJson(*pValue);
+			o_Application.m_LastInstalledVersionInfoFinished = fg_VersionInfoFromJson(*pValue, o_Application.m_LastInstalledVersionFinished);
 		else
 			o_Application.m_LastInstalledVersionInfoFinished = o_Application.m_LastInstalledVersionInfo;
 
 		if (auto pValue = o_Json.f_GetMember("LastTriedInstalledVersion", EJsonType_Object))
 			o_Application.m_LastTriedInstalledVersion = CVersionManager::CVersionIDAndPlatform::fs_FromJson(*pValue);
 		if (auto pValue = o_Json.f_GetMember("LastTriedInstalledVersionInfo", EJsonType_Object))
-			o_Application.m_LastTriedInstalledVersionInfo = CVersionManager::CVersionInformation::fs_FromJson(*pValue);
+			o_Application.m_LastTriedInstalledVersionInfo = fg_VersionInfoFromJson(*pValue, o_Application.m_LastTriedInstalledVersion);
 		if (auto pValue = o_Json.f_GetMember("LastTriedInstalledVersionError", EJsonType_String))
 			o_Application.m_LastTriedInstalledVersionError = pValue->f_String();
 

@@ -44,6 +44,12 @@ namespace NMib::NCloud::NAppManager
 		if (!bFoundAllTags)
 			return false;
 
+		if (!_LeftVersion.f_IsValid())
+			return false;
+
+		if (!_RightVersion.f_IsValid())
+			return true;
+
 		if
 		(
 			_LeftVersion.m_VersionID.m_Branch == _RightVersion.m_VersionID.m_Branch
@@ -55,7 +61,7 @@ namespace NMib::NCloud::NAppManager
 
 		bool bHigherOnSameBranch = _LeftVersion.m_VersionID.m_Branch == _RightVersion.m_VersionID.m_Branch && _LeftVersion.m_VersionID > _RightVersion.m_VersionID;
 
-		if (!bHigherOnSameBranch && _RightVersionInfo.m_Time.f_IsValid() && _LeftVersionInfo.m_Time < _RightVersionInfo.m_Time)
+		if (!bHigherOnSameBranch && _LeftVersionInfo.m_Time < _RightVersionInfo.m_Time)
 			return false;
 
 		return true;
@@ -211,7 +217,7 @@ namespace NMib::NCloud::NAppManager
 		// Copying a local package can reset its file times. A higher version ID on the installed branch can therefore have an earlier timestamp.
 		bool bHigherOnSameBranch = VersionID.m_VersionID.m_Branch == CurrentVersionID.m_VersionID.m_Branch && VersionID.m_VersionID > CurrentVersionID.m_VersionID;
 
-		if (!bHigherOnSameBranch && CurrentVersionInfo.m_Time.f_IsValid() && o_VersionInfo.m_Time < CurrentVersionInfo.m_Time)
+		if (!bHigherOnSameBranch && CurrentVersionID.f_IsValid() && o_VersionInfo.m_Time < CurrentVersionInfo.m_Time)
 		{
 			o_Error = fg_Format("The selected version {} was older than the currently installed version", VersionID);
 			return {};

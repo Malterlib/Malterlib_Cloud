@@ -61,9 +61,10 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
-		// Preserve the installed build time on reinstall because copying a package can change its file times.
+		// Preserve the installed build time on reinstall because copying a package can change its file times. Replace a placeholder
+		// epoch with the time from the metadata reader.
 		auto &Installed = *State.m_pApplication;
-		if (PackageInfo.m_VersionID == Installed.m_LastInstalledVersion)
+		if (PackageInfo.m_VersionID == Installed.m_LastInstalledVersion && Installed.m_LastInstalledVersionInfo.m_Time != CTimeConvert::fs_FromUnixMilliseconds(0))
 		{
 			if (PackageInfo.m_VersionInfo.m_Time != Installed.m_LastInstalledVersionInfo.m_Time)
 				PackageInfo.m_VersionInfo.m_RetrySequence = 0; // The sequence belongs to the build with the other time
