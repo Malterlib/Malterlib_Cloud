@@ -117,6 +117,7 @@ namespace NMib::NCloud
 
 			auto PatchesNeededStrings = (co_await LaunchActor(&CProcessLaunchActor::f_LaunchSimple, fg_Move(Launch))).f_GetStdErr().f_Trim().f_Split<true>(";");
 
+			// The apt-check total includes security updates. It can trigger an upgrade through the normal update flag alone.
 			if (PatchesNeededStrings.f_GetLen() >= 1)
 				PatchesNeeded.m_nNormalPatches = PatchesNeededStrings[0].f_ToInt(uint32(0));
 
@@ -137,22 +138,72 @@ namespace NMib::NCloud
 
 		CLogError LogError("Malterlib/Cloud/HostMonitor");
 
-		auto PatchesNeeded = co_await f_Patch_PatchesNeeded();
+		auto fPatchesNeeded = [](TCAsyncResult<CPatchesNeeded> &&_Result) -> CPatchesNeeded
+			{
+				if (_Result)
+					return fg_Move(*_Result);
 
-		if
-		(
-			(PatchesNeeded.m_nSecurityPatches && fg_IsSet(m_Config.m_AutomaticUpdateFlags, EAutomaticUpdatesFlag::mc_SecurityUpdates))
-			|| (PatchesNeeded.m_nNormalPatches && fg_IsSet(m_Config.m_AutomaticUpdateFlags, EAutomaticUpdatesFlag::mc_NormalUpdates))
-		)
+				CPatchesNeeded PatchesNeeded;
+				PatchesNeeded.m_Unavailable = _Result.f_GetExceptionStr();
+				return PatchesNeeded;
+			}
+		;
+
+		// Check for unfinished dpkg work even when automatic upgrades are disabled.
+		bool bDpkgRecoveryNeeded = co_await f_Patch_DpkgRecoveryNeeded();
+
+		auto PatchesNeeded = fPatchesNeeded(co_await f_Patch_PatchesNeeded().f_Wrap());
+
+		// The flags determine what can trigger an upgrade. Once triggered, dist-upgrade can install both normal and security updates.
+		auto fUpgradeCalledFor = [&](CPatchesNeeded const &_PatchesNeeded)
+			{
+				return (_PatchesNeeded.m_nSecurityPatches && fg_IsSet(m_Config.m_AutomaticUpdateFlags, EAutomaticUpdatesFlag::mc_SecurityUpdates))
+					|| (_PatchesNeeded.m_nNormalPatches && fg_IsSet(m_Config.m_AutomaticUpdateFlags, EAutomaticUpdatesFlag::mc_NormalUpdates))
+				;
+			}
+		;
+
+		bool bUpgrade = fUpgradeCalledFor(PatchesNeeded);
+
+		// A repair can make the patch counts available again. Check them before leaving so an eligible upgrade can run in the same interval.
+		while (bUpgrade || bDpkgRecoveryNeeded)
 		{
-			co_await f_Patch_InstallPatches().f_Wrap() > LogError("Failed to install patches automatically (OS patch status)");
+			if (m_Config.m_fCheckPatchingAdmitted)
+			{
+				auto CheckResult = co_await m_Config.m_fCheckPatchingAdmitted().f_Wrap();
+				if (!CheckResult)
+				{
+					DMibLogWithCategory(Malterlib/Cloud/HostMonitor, Warning, "Skipped automatic package maintenance. {}", CheckResult.f_GetExceptionStr());
+					break;
+				}
+			}
 
-			// Update patch state after install
-			PatchesNeeded = co_await f_Patch_PatchesNeeded();
+			auto InstallResult = co_await (bUpgrade ? f_Patch_InstallPatches() : f_Patch_RepairDpkg()).f_Wrap();
+			if (!InstallResult)
+				DMibLogWithCategory(Malterlib/Cloud/HostMonitor, Error, "Failed to install patches automatically (OS patch status): {}", InstallResult.f_GetExceptionStr());
+
+			if (m_bPatchingEnded)
+				co_return DMibErrorInstance("Host monitor patching has stopped");
+
+			PatchesNeeded = fPatchesNeeded(co_await f_Patch_PatchesNeeded().f_Wrap());
+
+			if (bUpgrade)
+				break;
+
+			bUpgrade = fUpgradeCalledFor(PatchesNeeded);
+			if (!bUpgrade)
+				break;
 		}
 
+		// A repair that failed or didn't run, like one that a package manager run of an administrator held off, leaves the installation
+		// interrupted, which the sensor reports.
+		if (bDpkgRecoveryNeeded)
+			bDpkgRecoveryNeeded = co_await f_Patch_DpkgRecoveryNeeded();
+
 		bool bRebootRequired = co_await f_Patch_RebootNeeded();
-		bool bSecurityPatchesNeeded = PatchesNeeded.m_nSecurityPatches > 0;
+
+		// Keep the start time if the check reports an error. A zero count clears the timer, including the default zero when optional apt-check is absent.
+		bool bSecurityPatchesNeeded = PatchesNeeded.m_Unavailable.f_IsEmpty() ? PatchesNeeded.m_nSecurityPatches > 0 : m_PatchDatabaseState.m_ProblemStart_SecurityPatches.f_IsValid();
 
 		if (!m_OsPatchStatusReporter)
 		{
@@ -228,6 +279,18 @@ namespace NMib::NCloud
 				, m_Config.m_ReportErrorAfter_SecurityPatch
 			)
 		;
+
+		if (!PatchesNeeded.m_Unavailable.f_IsEmpty())
+		{
+			Status.m_Severity = fg_Max(Status.m_Severity, CDistributedAppSensorReporter::EStatusSeverity_Warning);
+			fg_AddStrSep(Status.m_Description, "Could not count pending patches. {}"_f << PatchesNeeded.m_Unavailable, "\n");
+		}
+
+		if (bDpkgRecoveryNeeded)
+		{
+			Status.m_Severity = fg_Max(Status.m_Severity, CDistributedAppSensorReporter::EStatusSeverity_Warning);
+			fg_AddStrSep(Status.m_Description, "The package status check found signs of unfinished dpkg work.", "\n");
+		}
 
 		if (PatchesNeeded.m_nNormalPatches)
 			fg_AddStrSep(Status.m_Description, "{} normal patches available to be installed"_f << PatchesNeeded.m_nNormalPatches, "\n");

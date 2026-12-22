@@ -166,6 +166,8 @@ namespace NMib::NCloud
 			fp64 m_ReportErrorAfter_RebootRequired = 2_weeks;
 
 			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> m_fOnRebootNeeded;
+			/// Called before a repair or an upgrade, and again before and after the upgrade itself. An error skips what remains of the installation.
+			NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> m_fCheckPatchingAdmitted;
 			EAutomaticUpdatesFlag m_AutomaticUpdateFlags = EAutomaticUpdatesFlag::mc_None;
 		};
 
@@ -189,6 +191,7 @@ namespace NMib::NCloud
 		NConcurrency::TCFuture<NConcurrency::CActorSubscription> f_MonitorPath(CMonitorPathOptions _Options);
 		NConcurrency::TCFuture<NConcurrency::CActorSubscription> f_MonitorConfigs(NConcurrency::CDistributedAppInterfaceServer::CConfigFiles _ConfigFiles);
 		NConcurrency::TCFuture<void> f_SetExpectedOsVersions(CCloudManager::CExpectedVersions _ExpectedOsVersions);
+		NConcurrency::TCFuture<void> f_EndPatching();
 
 		NConcurrency::TCFuture<NContainer::TCSet<NStr::CStr>> f_EnumConfigFiles();
 		NConcurrency::TCFuture<NContainer::TCMap<NHostMonitor::CConfigFileVersionKey, NHostMonitor::CConfigFileProperties>> f_EnumConfigFileVersions(NStr::CStr _File);

@@ -4,6 +4,7 @@
 #include <Mib/Core/Core>
 #include <Mib/Concurrency/AsyncDestroy>
 #include <Mib/Concurrency/LogError>
+#include <Mib/Process/ProcessLaunchActor>
 
 #include "Malterlib_Cloud_HostMonitor.h"
 #include "Malterlib_Cloud_HostMonitor_Internal.h"
@@ -147,6 +148,20 @@ namespace NMib::NCloud
 		co_return {};
 	}
 
+	TCFuture<void> CHostMonitor::f_EndPatching()
+	{
+		mp_pInternal->f_EndPatching();
+
+		co_return {};
+	}
+
+	void CHostMonitor::CInternal::f_EndPatching()
+	{
+		m_bPatchingEnded = true;
+		for (auto &LaunchActor : m_PackageManagerLaunches)
+			fg_TempCopy(LaunchActor)(&NProcess::CProcessLaunchActor::f_TerminateProcessTree) > fg_LogWarning("Malterlib/Cloud/HostMonitor", "Failed to stop a package manager process tree");
+	}
+
 	TCFuture<void> CHostMonitor::fp_Destroy()
 	{
 		co_await mp_pInternal->f_Cleanup();
@@ -157,6 +172,8 @@ namespace NMib::NCloud
 	TCFuture<void> CHostMonitor::CInternal::f_Cleanup()
 	{
 		CLogError LogError("Malterlib/Cloud/HostMonitor");
+
+		f_EndPatching();
 
 		if (m_UpdateTimerSubscription)
 			co_await fg_Exchange(m_UpdateTimerSubscription, nullptr)->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy update timer subscription");

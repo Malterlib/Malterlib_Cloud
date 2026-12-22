@@ -26,6 +26,11 @@ namespace NMib::NCloud
 
 #include "Malterlib_Cloud_HostMonitor_Database.h"
 
+namespace NMib::NProcess
+{
+	struct CProcessLaunchActor;
+}
+
 namespace NMib::NCloud
 {
 	struct CHostMonitor::CInternal : public CActorInternal
@@ -79,6 +84,7 @@ namespace NMib::NCloud
 
 		struct CPatchesNeeded
 		{
+			NStr::CStr m_Unavailable; ///< Reason patch counts are unavailable. Empty if the check uses measured or default counts.
 			uint32 m_nSecurityPatches = 0;
 			uint32 m_nNormalPatches = 0;
 		};
@@ -100,6 +106,7 @@ namespace NMib::NCloud
 
 		TCFuture<CActorSubscription> f_MonitorPath(CMonitorPathOptions _Options, bool _bUpdateDiskSpace);
 		TCFuture<void> f_Cleanup();
+		void f_EndPatching();
 
 		TCFuture<void> f_PeriodicUpdate();
 		TCFuture<void> f_PeriodicUpdate_Diskspace(bool _bCanSkip);
@@ -108,11 +115,15 @@ namespace NMib::NCloud
 		TCFuture<bool> f_PeriodicUpdate_Patch_OsVersion();
 		TCFuture<bool> f_PeriodicUpdate_Patch_ExpectedOsVersion();
 		TCFuture<bool> f_PeriodicUpdate_Patch_PatchStatus();
+		TCFuture<void> f_PeriodicUpdate_Patch_SaveState();
 		TCFuture<void> f_PeriodicUpdate_Memory(bool _bCanSkip);
 
 		TCFuture<bool> f_Patch_RebootNeeded();
 		TCFuture<CPatchesNeeded> f_Patch_PatchesNeeded();
 		TCFuture<void> f_Patch_InstallPatches();
+		TCFuture<void> f_Patch_RepairDpkg();
+		TCFuture<bool> f_Patch_DpkgRecoveryNeeded();
+		TCFuture<void> f_RunApt(CStr _Application, TCVector<CStr> _Params);
 
 		CExceptionPointer f_ConfigFile_CheckFilePrerequisites(CMonitoredConfigFile * &o_pConfigFile, CStr const &_ConfigID, CStr const &_FileName);
 
@@ -155,6 +166,9 @@ namespace NMib::NCloud
 		TCOptional<CDistributedAppSensorReporter::CSensorReporter> m_OsVersionStatusReporter;
 		TCOptional<CDistributedAppSensorReporter::CSensorReporter> m_OsPatchStatusReporter;
 		TCOptional<CStopwatch> m_PatchStopwatch;
+		TCMap<uint64, TCActor<NProcess::CProcessLaunchActor>> m_PackageManagerLaunches;
+		uint64 m_iPackageManagerLaunch = 0;
+		bool m_bPatchingEnded = false;
 		CCloudManager::CExpectedVersions m_ExpectedOsVersions;
 		CDistributedAppSensorReporter::CVersion m_CurrentOsVersion;
 
