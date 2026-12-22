@@ -35,11 +35,24 @@ namespace NMib::NCloud
 		return false;
 	}
 
+	// The file systems of macOS and Windows usually ignore case. Reserved names are compared without case there, also on a volume that does not.
+	NStr::CStr fg_AppManager_FoldFileName(NStr::CStr const &_File)
+	{
+#ifdef DPlatformFamily_Linux
+		return _File;
+#elif defined(DPlatformFamily_Windows)
+		return _File.f_LowerCase().f_TrimRight("."); // Windows ignores periods at the end of a name
+#else
+		return _File.f_LowerCase();
+#endif
+	}
+
 	bool fg_AppManager_IsInPrivateDirectory(NStr::CStr const &_File)
 	{
+		NStr::CStr File = fg_AppManager_FoldFileName(_File);
 		for (auto pDirectory : {".home", ".tmp"})
 		{
-			if (_File == pDirectory || _File.f_StartsWith(NStr::CStr(pDirectory) + "/"))
+			if (File == pDirectory || File.f_StartsWith(NStr::CStr(pDirectory) + "/"))
 				return true;
 		}
 

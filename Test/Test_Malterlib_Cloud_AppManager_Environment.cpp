@@ -5,6 +5,8 @@
 
 #include "Test_Malterlib_Cloud_AppManager.h"
 #include "../Apps/AppManager/Source/Environment/Malterlib_Cloud_App_AppManager_EnvironmentSettings.h"
+#include "../Apps/AppManager/Source/EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentVMDataDisk.h"
+#include "../Apps/AppManager/Source/EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentVMWindowHost.h"
 
 #ifdef DPlatformFamily_Windows
 #	include <Windows.h>
@@ -16,6 +18,71 @@
 namespace
 {
 	fp64 g_Timeout = 120.0 * NMib::NTest::gc_TimeoutMultiplier;
+
+#ifdef DPlatformFamily_macOS
+	// Returns the size of the last APFS container in the partitions of a disk image, or 0 without one.
+	uint64 fg_GetAPFSContainerSize(CStr const &_ImagePath)
+	{
+		CFile File;
+		File.f_Open(_ImagePath, EFileOpen_Read | EFileOpen_ShareAll);
+
+		uint64 Size = 0;
+		for (umint iPartition = 0; iPartition < 4; ++iPartition)
+		{
+			uint64 FirstBlock = 0;
+			File.f_SetPosition(1024 + iPartition * 128 + 32);
+			File.f_Read(&FirstBlock, sizeof(FirstBlock));
+			if (!FirstBlock)
+				break;
+
+			struct
+			{
+				ch8 m_Magic[4];
+				uint32 m_BlockSize;
+				uint64 m_nBlocks;
+			} Container;
+			File.f_SetPosition(FirstBlock * 512 + 32);
+			File.f_Read(&Container, sizeof(Container));
+			if (CStr(Container.m_Magic, 4) == "NXSB")
+				Size = Container.m_nBlocks * Container.m_BlockSize;
+		}
+
+		return Size;
+	}
+
+	// Copies the partition out of a disk image, so that fsck_apfs can check it.
+	void fg_ExtractPartition(CStr const &_ImagePath, CStr const &_VolumePath)
+	{
+		CFile Image;
+		Image.f_Open(_ImagePath, EFileOpen_Read | EFileOpen_ShareAll);
+
+		uint64 Blocks[2] = {};
+		Image.f_SetPosition(1024 + 32);
+		Image.f_Read(Blocks, sizeof(Blocks));
+
+		uint64 Size = (Blocks[1] + 1 - Blocks[0]) * 512;
+		CFile Volume;
+		Volume.f_Open(_VolumePath, EFileOpen_Write | EFileOpen_ShareAll);
+		Volume.f_SetLength(Size);
+
+		CByteVector Empty;
+		Empty.f_SetLen(1024 * 1024);
+		NMemory::fg_MemClear(Empty.f_GetArray(), Empty.f_GetLen());
+		for (uint64 Position = 0; Position < Size;)
+		{
+			CByteVector Data;
+			Data.f_SetLen(umint(fg_Min(Size - Position, uint64(Empty.f_GetLen()))));
+			Image.f_SetPosition(Blocks[0] * 512 + Position);
+			Image.f_Read(Data.f_GetArray(), Data.f_GetLen());
+			if (NMemory::fg_MemCmp(Data.f_GetArray(), Empty.f_GetArray(), Data.f_GetLen()) != 0)
+			{
+				Volume.f_SetPosition(Position);
+				Volume.f_Write(Data.f_GetArray(), Data.f_GetLen());
+			}
+			Position += Data.f_GetLen();
+		}
+	}
+#endif
 }
 
 struct CAppManager_Environment_Tests : public NMib::NTest::CTest
@@ -166,7 +233,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 		{
 			DMibTestPath("Remove After Last Application");
 
-			co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)("EnvApp").f_Timeout(g_Timeout, "Timed out removing application");
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)("EnvApp", CAppManagerInterface::CApplicationRemove()).f_Timeout(g_Timeout, "Timed out removing application");
 
 			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("TestEnv").f_Timeout(g_Timeout, "Timed out removing environment");
 
@@ -746,18 +813,29 @@ void CAppManager_Environment_Tests::f_DoTests()
 			{
 				DMibTestPath("Forced Install Keeps Environment Storage From Updates");
 
-				// Keep environment storage left by a removed parent, including during later forced installation and updates.
+				// Keep VM image and environment storage left by a removed parent, including during later forced installation and updates.
 				CStr KeptDisk = ApplicationDirectory / ".Environment/KeptEnvironment/DataDisk.img";
+				CStr KeptImage = ApplicationDirectory / ".VMImages/KeptImage/Disk.img";
+				CStr KeptChildDisk = ApplicationDirectory / "RemovedChild/.Environment/KeptEnvironment/DataDisk.img";
 
 				// A shared prefix does not reserve a path. .Environment.toml is a package file.
 				CStr PackageFile = ".Environment.toml";
 				co_await
 					(
-						g_Dispatch / [KeptDisk, PackageFilePath = PackagesDirectory / "1.0.1" / PackageFile, ApplicationDirectory]
+						g_Dispatch / [KeptDisk, KeptImage, KeptChildDisk, PackageFilePath = PackagesDirectory / "1.0.1" / PackageFile, ApplicationDirectory]
 						{
 							CFile::fs_CreateDirectory(CFile::fs_GetPath(KeptDisk));
 							CFile::fs_WriteStringToFile(KeptDisk, "Kept environment data");
+							CFile::fs_CreateDirectory(CFile::fs_GetPath(KeptImage));
+							CFile::fs_WriteStringToFile(KeptImage, "Kept image");
+							CFile::fs_CreateDirectory(CFile::fs_GetPath(KeptChildDisk));
+							CFile::fs_WriteStringToFile(KeptChildDisk, "Kept environment data of a child");
 							CFile::fs_WriteStringToFile(PackageFilePath, "Only in 1.0.1");
+
+							// A package must not replace the storage of a child either
+							CStr CollidingPath = CFile::fs_GetPath(PackageFilePath) / KeptChildDisk.f_Extract(ApplicationDirectory.f_GetLen() + 1);
+							CFile::fs_CreateDirectory(CFile::fs_GetPath(CollidingPath));
+							CFile::fs_WriteStringToFile(CollidingPath, "From the package");
 
 #ifndef DPlatformFamily_Windows
 							CFile::fs_CreateSymbolicLink("Data.txt", CFile::fs_GetPath(PackageFilePath) / "Selected", EFileAttrib_File, ESymbolicLinkFlag_None);
@@ -807,13 +885,15 @@ void CAppManager_Environment_Tests::f_DoTests()
 				;
 				DMibAssert(UpdateResult.m_ExitCode, ==, 0u);
 
-				auto [bDiskKept, bExtraExists, bPackageFileExists] = co_await
+				auto [bDiskKept, bImageKept, bChildDiskKept, bExtraExists, bPackageFileExists] = co_await
 					(
-						g_Dispatch / [KeptDisk, ApplicationDirectory, PackageFile]()
+						g_Dispatch / [KeptDisk, KeptImage, KeptChildDisk, ApplicationDirectory, PackageFile]()
 						{
 							return fg_Tuple
 								(
 									CFile::fs_FileExists(KeptDisk)
+									, CFile::fs_FileExists(KeptImage)
+									, CFile::fs_FileExists(KeptChildDisk) && CFile::fs_ReadStringFromFile(KeptChildDisk) == "Kept environment data of a child"
 									, CFile::fs_FileExists(ApplicationDirectory / "Extra.txt")
 									, CFile::fs_FileExists(ApplicationDirectory / PackageFile)
 								)
@@ -823,6 +903,8 @@ void CAppManager_Environment_Tests::f_DoTests()
 					.f_Timeout(g_Timeout, "Timed out reading application files")
 				;
 				DMibExpectTrue(bDiskKept);
+				DMibExpectTrue(bImageKept);
+				DMibExpectTrue(bChildDiskKept);
 				DMibExpectFalse(bExtraExists);
 				DMibExpectFalse(bPackageFileExists);
 
@@ -1250,6 +1332,182 @@ void CAppManager_Environment_Tests::f_DoTests()
 			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("LinkedLocalEnv").f_Timeout(g_Timeout, "Timed out removing environment");
 		}
 #endif
+
+		{
+			DMibTestPath("VM Image Differing In Case");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_VM;
+			Settings.m_VMImage = CStr("SharedImage");
+			Settings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("VMEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			Settings.m_VMImage = CStr("sharedimage");
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("VMEnvCase", Settings).f_Timeout(g_Timeout, "Timed out adding environment").f_Wrap();
+			DMibExpectFalse(Result);
+			if (!Result)
+				DMibExpectTrue(Result.f_GetExceptionStr().f_Find("is used by environment 'VMEnv'") >= 0);
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("VMEnv").f_Timeout(g_Timeout, "Timed out removing environment");
+		}
+
+		{
+			DMibTestPath("Application Name Differing In Case In Environment Storage");
+
+			CAppManagerInterface::CEnvironmentSettings EnvironmentSettings;
+			EnvironmentSettings.m_Type = CAppManagerInterface::EEnvironmentType_VM;
+			EnvironmentSettings.m_VMImage = CStr("CaseImage");
+			EnvironmentSettings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("CaseVMEnv", EnvironmentSettings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			CAppManagerInterface::CApplicationAdd Add;
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_LaunchEnvironment = CStr("CaseVMEnv");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Add)("CaseApp", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application");
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_Add)("caseapp", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application").f_Wrap();
+			DMibExpectFalse(Result);
+			if (!Result)
+				DMibExpectTrue(Result.f_GetExceptionStr().f_Find("would share the environment storage of application 'CaseApp'") >= 0);
+		}
+
+		{
+			DMibTestPath("Encryption Storage In Environment Storage");
+
+			CAppManagerInterface::CApplicationAdd Add;
+			Add.m_EncryptionStorage = "/dev/null";
+
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_LaunchEnvironment = CStr("CaseVMEnv");
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_Add)("EncryptedApp", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application").f_Wrap();
+			DMibExpectFalse(Result);
+			if (!Result)
+				DMibExpectTrue(Result.f_GetExceptionStr().f_Find("Remove the application's encryption setting to use environment-managed storage in 'CaseVMEnv'.") >= 0);
+
+			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			DMibExpectTrue(Installed.f_FindEqual("EncryptedApp") == nullptr);
+		}
+
+		{
+			DMibTestPath("Remove Deleting Application Data");
+
+			auto Result = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-remove", "--delete-application-data", "CaseApp"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing application")
+			;
+
+			DMibExpect(Result.m_ExitCode, !=, 0u);
+			DMibExpectTrue(Result.f_GetCombinedOut().f_Find("Failed to remove the application storage in the environment") >= 0);
+
+			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			DMibExpectTrue(Installed.f_FindEqual("CaseApp") != nullptr);
+		}
+
+		{
+			DMibTestPath("Remove Keeping Application Data");
+
+			CStr Output = co_await AppManagerTestHelper.f_LaunchTool(AppManagerInfo.m_RootDirectory / "AppManager", {"--application-remove", "CaseApp"}, AppManagerInfo.m_RootDirectory)
+				.f_Timeout(g_Timeout, "Timed out removing application")
+			;
+
+			DMibExpectTrue(Output.f_Find("Kept the files of application 'CaseApp' in environment 'CaseVMEnv'") >= 0);
+
+			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			DMibExpectTrue(Installed.f_FindEqual("CaseApp") == nullptr);
+		}
+
+		{
+			DMibTestPath("Remove With Settings Keeping Application Data");
+
+			CAppManagerInterface::CApplicationAdd Add;
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_LaunchEnvironment = CStr("CaseVMEnv");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Add)("KeptApp", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)("KeptApp", CAppManagerInterface::CApplicationRemove()).f_Timeout(g_Timeout, "Timed out removing application");
+
+			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			DMibExpectTrue(Installed.f_FindEqual("KeptApp") == nullptr);
+		}
+
+		{
+			DMibTestPath("Concurrent Adds Sharing Environment Storage");
+
+			CAppManagerInterface::CApplicationAdd Add;
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_LaunchEnvironment = CStr("CaseVMEnv");
+
+			auto [SameNameFirst, SameNameSecond, OtherCase] = co_await
+				(
+					Interface.f_CallActor(&CAppManagerInterface::f_Add)("RaceApp", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application")
+					+ Interface.f_CallActor(&CAppManagerInterface::f_Add)("RaceApp", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application")
+					+ Interface.f_CallActor(&CAppManagerInterface::f_Add)("raceapp", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application")
+				)
+				.f_Wrap()
+			;
+
+			umint nAdded = 0;
+			for (auto *pResult : {&SameNameFirst, &SameNameSecond, &OtherCase})
+			{
+				if (*pResult)
+					++nAdded;
+			}
+
+			DMibExpect(nAdded, ==, 1u);
+
+			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			DMibExpect(umint(Installed.f_FindEqual("RaceApp") != nullptr) + umint(Installed.f_FindEqual("raceapp") != nullptr), ==, 1u);
+		}
+
+		{
+			DMibTestPath("Remove Deleting VM Data");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_VM;
+			Settings.m_VMImage = CStr("DeleteImage");
+			Settings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("DeleteVMEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			CStr StorageDirectory = AppManagerInfo.m_RootDirectory / ".Environment/DeleteVMEnv";
+			co_await
+				(
+					g_Dispatch / [StorageDirectory]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CFile::fs_CreateDirectory(StorageDirectory);
+						CFile::fs_WriteStringToFile(StorageDirectory / "DataDisk.img", "Data");
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating the data disk")
+			;
+
+			co_await AppManagerTestHelper.f_LaunchTool
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--environment-remove", "--name", "DeleteVMEnv", "--delete-application-data"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing environment")
+			;
+
+			DMibExpectFalse(CFile::fs_FileExists(StorageDirectory / "DataDisk.img"));
+			DMibExpectFalse(CFile::fs_FileExists(StorageDirectory));
+
+			auto Environments = co_await fGetEnvironments();
+			DMibExpectTrue(Environments.f_FindEqual("DeleteVMEnv") == nullptr);
+		}
 
 		co_return {};
 	};
@@ -1746,7 +2004,11 @@ void CAppManager_Environment_Tests::f_DoTests()
 		{
 			DMibTestPath("Parent Application Remove Protected");
 
-			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)("Agent").f_Timeout(g_Timeout, "Timed out removing application").f_Wrap();
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)
+				("Agent", CAppManagerInterface::CApplicationRemove())
+				.f_Timeout(g_Timeout, "Timed out removing application")
+				.f_Wrap()
+			;
 			DMibExpectFalse(Result);
 		}
 
@@ -1874,7 +2136,10 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpect(Result.f_GetCombinedOut().f_Find("Failed to launch app"), >=, 0);
 			DMibExpect(Result.f_GetCombinedOut().f_Find("Exited with 1"), >=, 0);
 
-			co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)("ExitingApplication").f_Timeout(g_Timeout, "Timed out removing application");
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)
+				("ExitingApplication", CAppManagerInterface::CApplicationRemove())
+				.f_Timeout(g_Timeout, "Timed out removing application")
+			;
 			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStop)("ExitingEnv").f_Timeout(g_Timeout, "Timed out stopping environment");
 			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("ExitingEnv").f_Timeout(g_Timeout, "Timed out removing environment");
 		}
@@ -2650,6 +2915,383 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpect(CFile::fs_ReadStringFromFile(ApplicationDirectory / "Åtgärder/Default.json"), ==, "New");
 		}
 	};
+
+	DMibTestSuite("Environment Socket Directory")
+	{
+		{
+			DMibTestPath("Root Directory");
+
+			auto Directory = fg_AppManager_EnvironmentSocketDirectory("/opt/AppManager", "Env", false);
+			DMibExpect(Directory.m_SharedDirectory, ==, "/opt/AppManager/Sockets");
+			DMibExpect(CFile::fs_GetPath(Directory.m_EnvironmentDirectory), ==, Directory.m_SharedDirectory);
+			DMibExpect(Directory.m_SocketPath, ==, Directory.m_EnvironmentDirectory / "Agent.socket");
+
+			auto Other = fg_AppManager_EnvironmentSocketDirectory("/opt/AppManager", "OtherEnv", false);
+			DMibExpect(Other.m_EnvironmentDirectory, !=, Directory.m_EnvironmentDirectory);
+		}
+
+		{
+			DMibTestPath("Long Root Directory");
+
+			CStr RootDirectory = "/opt";
+			for (umint iComponent = 0; iComponent < 10; ++iComponent)
+				RootDirectory = RootDirectory / "LongDirectoryName";
+
+			auto AsRoot = fg_AppManager_EnvironmentSocketDirectory(RootDirectory, "Env", true);
+			DMibExpect(AsRoot.m_SharedDirectory, ==, "/var/run/MalterlibAppManager");
+			DMibExpect(CFile::fs_GetPath(AsRoot.m_EnvironmentDirectory), ==, AsRoot.m_SharedDirectory);
+
+			auto AsOtherUser = fg_AppManager_EnvironmentSocketDirectory(RootDirectory, "Env", false);
+			DMibExpect(AsOtherUser.m_SharedDirectory, ==, "");
+			DMibExpect(CFile::fs_GetPath(AsOtherUser.m_EnvironmentDirectory), ==, CFile::fs_GetRawTemporaryDirectory());
+			DMibExpect(AsOtherUser.m_EnvironmentDirectory, !=, fg_AppManager_EnvironmentSocketDirectory(RootDirectory + "B", "Env", false).m_EnvironmentDirectory);
+		}
+
+		{
+			DMibTestPath("Prepare");
+
+			CStr RootDirectory = CFile::fs_GetProgramDirectory() / "AppManagerEnvironmentSocketDirectory";
+
+			fg_TestAddCleanupPath(RootDirectory);
+
+			if (CFile::fs_FileExists(RootDirectory))
+				CFile::fs_DeleteDirectoryRecursive(RootDirectory);
+
+			CAppManagerEnvironmentSocketDirectory Directory;
+			Directory.m_SharedDirectory = RootDirectory / "Shared";
+			Directory.m_EnvironmentDirectory = Directory.m_SharedDirectory / "Env";
+
+			constexpr EFileAttrib c_Traversable = EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute | EFileAttrib_GroupExecute | EFileAttrib_EveryoneExecute;
+
+			{
+				DMibTestPath("Created");
+
+				fg_AppManager_PrepareEnvironmentSocketDirectory(Directory);
+				DMibExpect(CFile::fs_GetAttributes(Directory.m_SharedDirectory) & EFileAttrib_AllUnixPermissions, ==, c_Traversable);
+				DMibExpect(CFile::fs_GetAttributes(Directory.m_EnvironmentDirectory) & EFileAttrib_AllUnixPermissions, ==, c_Traversable);
+			}
+		}
+	};
+#endif
+
+	DMibTestSuite("VM Launch") -> TCFuture<void>
+	{
+		DMibTestCategory("Provision Username")
+		{
+			DMibExpectTrue(fg_AppManager_IsValidVMProvisionUsername("admin"));
+			DMibExpectTrue(fg_AppManager_IsValidVMProvisionUsername("_build-agent.2"));
+			DMibExpectFalse(fg_AppManager_IsValidVMProvisionUsername(""));
+			DMibExpectFalse(fg_AppManager_IsValidVMProvisionUsername("-oProxyCommand=touch /tmp/Owned;"));
+			DMibExpectFalse(fg_AppManager_IsValidVMProvisionUsername("2admin"));
+			DMibExpectFalse(fg_AppManager_IsValidVMProvisionUsername("admin@host"));
+			DMibExpectFalse(fg_AppManager_IsValidVMProvisionUsername("ad min"));
+			DMibExpectFalse(fg_AppManager_IsValidVMProvisionUsername("abcdefghijklmnopqrstuvwxyzabcdefg"));
+		};
+
+		// The fixture copies the supplied bundle and writes provisioning settings with Remote Login enabled for SSH setup.
+		CStr GuestBundle = fg_GetSys()->f_GetEnvironmentVariable("MalterlibTestMacOSVMGuestBundle");
+		CStr GuestUser = fg_GetSys()->f_GetEnvironmentVariable("MalterlibTestMacOSVMGuestUser");
+		CStr GuestPassword = fg_GetSys()->f_GetEnvironmentVariable("MalterlibTestMacOSVMGuestPassword");
+		if (GuestBundle.f_IsEmpty() || GuestUser.f_IsEmpty() || GuestPassword.f_IsEmpty())
+		{
+			DMibConOut
+				(
+					"VM Launch skipped: the fixture requires macOS and all three settings: MalterlibTestMacOSVMGuestBundle, MalterlibTestMacOSVMGuestUser "
+					"and MalterlibTestMacOSVMGuestPassword\n"
+				)
+			;
+			co_return {};
+		}
+
+#ifdef DPlatformFamily_macOS
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper("AppManagerEnvironmentVMTests", Options, g_Timeout);
+
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		co_await AppManagerTestHelper.f_Setup(1);
+
+		auto &AppManagerInfo = *AppManagerTestHelper.m_pState->m_AppManagerInfos.f_FindAny();
+		auto &Interface = AppManagerInfo.m_Interface;
+
+		auto fGetEnvironments = [&]() -> TCUnsafeFuture<TCMap<CStr, CAppManagerInterface::CEnvironmentInfo>>
+			{
+				co_return co_await Interface.f_CallActor(&CAppManagerInterface::f_GetEnvironments)().f_Timeout(g_Timeout, "Timed out enumerating environments");
+			}
+		;
+
+		{
+			DMibTestPath("Install Agent Application");
+
+			CStr AgentSourceDirectory = AppManagerTestHelper.f_RootDirectory() / "AgentSource";
+			CStr AgentExecutable = AppManagerInfo.m_RootDirectory / "AppManager";
+
+			co_await
+				(
+					g_Dispatch / [AgentSourceDirectory, AgentExecutable, HostPlatform = AppManagerTestHelper.m_pState->m_PackageInfo.m_VersionID.m_Platform]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "AppManager";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = HostPlatform;
+
+						CFile::fs_CreateDirectory(AgentSourceDirectory);
+						CFile::fs_CopyFile(AgentExecutable, AgentSourceDirectory / "AppManager");
+						CFile::fs_WriteStringToFile(AgentSourceDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating agent source directory")
+			;
+
+			co_await AppManagerTestHelper.f_LaunchTool
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", AgentSourceDirectory, "--name", "Agent", "--settings-from-version-info=false"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding agent application")
+			;
+		}
+
+		{
+			DMibTestPath("Place Image");
+
+			// Clone the image so writes by the test guest leave the source image intact.
+			CStr ImageDirectory = AppManagerInfo.m_RootDirectory / ".VMImages/TestImage";
+
+			co_await
+				(
+					g_Dispatch / [ImageDirectory]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CFile::fs_CreateDirectory(CFile::fs_GetPath(ImageDirectory));
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating the image directory")
+			;
+
+			CProcessLaunchParams Params = CProcessLaunchParams::fs_LaunchExecutable("/bin/cp", {"-c", "-R", "-L", GuestBundle, ImageDirectory}, CStr(), {});
+			auto Result = co_await CProcessLaunchActor::fs_LaunchSimple(CProcessLaunchActor::CSimpleLaunch(Params, CProcessLaunchActor::ESimpleLaunchFlag_None))
+				.f_Timeout(600.0, "Timed out cloning the guest bundle")
+			;
+			DMibAssert(CStr(Result.f_GetCombinedOut().f_Trim()), ==, "");
+			DMibAssert(Result.m_ExitCode, ==, 0u);
+
+			CEJsonSorted Provisioning;
+			Provisioning["Username"] = GuestUser;
+			Provisioning["Password"] = GuestPassword;
+			Provisioning["FullName"] = GuestUser;
+			Provisioning["AutoLogin"] = true;
+			Provisioning["EnableRemoteLogin"] = true;
+
+			co_await
+				(
+					g_Dispatch / [ImageDirectory, Contents = Provisioning.f_ToString()]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CFile::fs_WriteStringToFile(ImageDirectory / "Provisioning.json", Contents, false);
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out writing the image provisioning")
+			;
+		}
+
+		{
+			DMibTestPath("Start Environment");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_VM;
+			Settings.m_VMImage = CStr("TestImage");
+			Settings.m_AgentApplication = CStr("Agent");
+			Settings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("VMEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStart)("VMEnv").f_Timeout(900.0, "Timed out starting VM environment");
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("VMEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_Status, ==, "Running");
+		}
+
+		{
+			DMibTestPath("Stop Environment");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStop)("VMEnv").f_Timeout(300.0, "Timed out stopping environment");
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("VMEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_Status, ==, "Stopped");
+		}
+
+		{
+			DMibTestPath("Remove Deleting Environment Data");
+
+			co_await AppManagerTestHelper.f_LaunchTool
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--environment-remove", "--name", "VMEnv", "--delete-application-data"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing environment")
+			;
+
+			auto Environments = co_await fGetEnvironments();
+			DMibExpectTrue(Environments.f_FindEqual("VMEnv") == nullptr);
+		}
+#endif
+
+		co_return {};
+	};
+
+#ifdef DPlatformFamily_macOS
+	DMibTestSuite("VM Data Disk") -> TCFuture<void>
+	{
+		CStr Directory = CFile::fs_GetProgramDirectory() / "AppManagerVMDataDisk";
+		fg_TestAddCleanupPath(Directory);
+
+		TCActor<NAppManager::CProcessLauncherActor> Launcher = fg_ConstructActor<NAppManager::CProcessLauncherActor>();
+		auto DestroyLauncher = co_await fg_AsyncDestroy(Launcher);
+
+		CStr ImagePath = Directory / "DataDisk.img";
+		auto fReadStart = [ImagePath]() -> TCUnsafeFuture<CByteVector>
+			{
+				co_return co_await
+					(
+						g_Dispatch / [ImagePath]
+						{
+							CFile File;
+							File.f_Open(ImagePath, EFileOpen_Read | EFileOpen_ShareAll);
+							CByteVector Start;
+							Start.f_SetLen(1024 * 1024);
+							File.f_Read(Start.f_GetArray(), Start.f_GetLen());
+
+							return Start;
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out reading the data disk")
+				;
+			}
+		;
+
+		co_await
+			(
+				g_Dispatch / [Directory]
+				{
+					if (CFile::fs_FileExists(Directory))
+						CFile::fs_DeleteDirectoryRecursive(Directory);
+				}
+			)
+			.f_Timeout(g_Timeout, "Timed out deleting an earlier data disk")
+		;
+
+		co_await NAppManager::fg_CreateEnvironmentVMDataDisk(Launcher, ImagePath, 8).f_Timeout(g_Timeout, "Timed out creating the data disk");
+		CByteVector Created = co_await fReadStart();
+
+		// A GUID partition table follows the first block
+		DMibExpect(CStr((ch8 const *)Created.f_GetArray() + 512, 8), ==, "EFI PART");
+
+		EFileAttrib Attributes = co_await
+			(
+				g_Dispatch / [ImagePath]
+				{
+					return CFile::fs_GetAttributes(ImagePath);
+				}
+			)
+			.f_Timeout(g_Timeout, "Timed out reading the attributes of the data disk")
+		;
+		DMibExpect(Attributes & (EFileAttrib_GroupRead | EFileAttrib_EveryoneRead), ==, EFileAttrib_None);
+
+		uint64 VolumeSize = co_await
+			(
+				g_Dispatch / [ImagePath]
+				{
+					return fg_GetAPFSContainerSize(ImagePath);
+				}
+			)
+			.f_Timeout(g_Timeout, "Timed out reading the size of the volume")
+		;
+		DMibExpect(VolumeSize, >, uint64(7) * 1024 * 1024 * 1024);
+
+		// An existing disk stays as it is. Formatting it again would give its partition table other random identifiers.
+		co_await NAppManager::fg_CreateEnvironmentVMDataDisk(Launcher, ImagePath, 8).f_Timeout(g_Timeout, "Timed out checking the data disk");
+		CByteVector Kept = co_await fReadStart();
+		DMibExpectTrue(Kept == Created);
+
+		{
+			DMibTestPath("Checked By macOS");
+
+			CStr CheckedPath = Directory / "Checked.img";
+			CStr VolumePath = Directory / "Checked.volume";
+			co_await NAppManager::fg_CreateEnvironmentVMDataDisk(Launcher, CheckedPath, 1).f_Timeout(g_Timeout, "Timed out creating the data disk");
+			co_await
+				(
+					g_Dispatch / [CheckedPath, VolumePath]
+					{
+						fg_ExtractPartition(CheckedPath, VolumePath);
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out reading the partition")
+			;
+
+			auto Check = co_await CProcessLaunchActor::fs_LaunchSimple
+				(
+					CProcessLaunchActor::CSimpleLaunch("/sbin/fsck_apfs", {"-n", VolumePath}, Directory, CProcessLaunchActor::ESimpleLaunchFlag_None)
+				)
+				.f_Timeout(g_Timeout, "Timed out checking the volume")
+			;
+			DMibExpect(Check.m_ExitCode, ==, 0u);
+
+			TCVector<CStr> Files = co_await
+				(
+					g_Dispatch / [Directory]
+					{
+						return CFile::fs_FindFiles(Directory / "*", EFileAttrib_File);
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out listing the data disks")
+			;
+			DMibExpect(Files.f_GetLen(), ==, 3u); // No file of the creation is left
+		}
+
+		co_return {};
+	};
+#endif
+
+#ifdef DPlatformFamily_macOS
+	DMibTestSuite("VM Window Host Configuration")
+	{
+		CStr RootDirectory = CFile::fs_GetProgramDirectory() / "AppManagerVMWindowHost";
+		CStr ConfigPath = RootDirectory / "Window.json";
+
+		fg_TestAddCleanupPath(RootDirectory);
+
+		CFile::fs_CreateDirectory(RootDirectory);
+
+		CFile::fs_WriteStringToFile(ConfigPath, "{", false);
+
+		DMibExpect(NAppManager::fg_RunVMWindowHost(ConfigPath), ==, 1u);
+		DMibExpectFalse(CFile::fs_FileExists(ConfigPath));
+	};
 #endif
 
 	DMibTestSuite("Guest Text")
@@ -2667,6 +3309,188 @@ void CAppManager_Environment_Tests::f_DoTests()
 		DMibExpect(fg_AppManager_SanitizeGuestError("ab\x1B" "defgh", 8), ==, "ab?defgh");
 		DMibExpect(fg_AppManager_SanitizeGuestError("ab\x1B" "defghij\x1Blm", 8), ==, "ab\n...\nhij?lm");
 		DMibExpect(fg_AppManager_SanitizeGuestError("abcdef\xC3\xA5" "12345", 8), ==, "ab\n...\n12345");
+	};
+
+	DMibTestSuite("Guest Deferral")
+	{
+		// Use whole seconds to keep the deadline arithmetic exact in the fixture.
+		fp64 Start = 1000.0;
+		auto fAt = [&](fp64 _Seconds)
+			{
+				return Start + _Seconds;
+			}
+		;
+		constexpr fp64 c_Limit = CAppManagerGuestDeferral::mc_LimitSeconds;
+
+		{
+			DMibTestPath("Limited");
+
+			CAppManagerGuestDeferral Deferral;
+			DMibExpectFalse(Deferral.f_Defers(fAt(0)));
+
+			Deferral.f_Update(true, fAt(0));
+			DMibExpect(Deferral.f_End(), ==, fAt(c_Limit));
+			DMibExpectTrue(Deferral.f_Defers(fAt(c_Limit - 1)));
+			DMibExpectFalse(Deferral.f_Defers(fAt(c_Limit)));
+
+			Deferral.f_Update(true, fAt(c_Limit + 10));
+			DMibExpectFalse(Deferral.f_Defers(fAt(c_Limit + 10)));
+		}
+
+		{
+			DMibTestPath("Toggling Continues");
+
+			CAppManagerGuestDeferral Deferral;
+			Deferral.f_Update(true, fAt(0));
+			Deferral.f_Update(false, fAt(c_Limit - 10));
+			DMibExpectFalse(Deferral.f_Defers(fAt(c_Limit - 10)));
+
+			Deferral.f_Update(true, fAt(c_Limit - 5));
+			DMibExpect(Deferral.f_End(), ==, fAt(c_Limit));
+			DMibExpectTrue(Deferral.f_Defers(fAt(c_Limit - 5)));
+			DMibExpectFalse(Deferral.f_Defers(fAt(c_Limit + 5)));
+
+			Deferral.f_Update(false, fAt(c_Limit + 20));
+			Deferral.f_Update(true, fAt(c_Limit + 30));
+			DMibExpectFalse(Deferral.f_Defers(fAt(c_Limit + 30)));
+		}
+
+		{
+			DMibTestPath("Quiet Period Resets");
+
+			CAppManagerGuestDeferral Deferral;
+			Deferral.f_Update(true, fAt(0));
+			Deferral.f_Update(false, fAt(10));
+			Deferral.f_Update(true, fAt(c_Limit + 10));
+			DMibExpectTrue(Deferral.f_Defers(fAt(c_Limit + 10)));
+			DMibExpectTrue(Deferral.f_Defers(fAt(c_Limit * 2 + 9)));
+			DMibExpectFalse(Deferral.f_Defers(fAt(c_Limit * 2 + 10)));
+		}
+	};
+
+	DMibTestSuite("Hosts File")
+	{
+		{
+			DMibTestPath("Alias");
+			DMibExpectTrue
+				(
+					fg_AppManager_HostsFileHasHostName
+					(
+						"127.0.0.1\tlocalhost\n"
+						"127.0.1.1 Host-Env host-env.local\n"
+						, "host-env"
+					)
+				)
+			;
+		}
+
+		{
+			DMibTestPath("Empty");
+			DMibExpectFalse(fg_AppManager_HostsFileHasHostName("", "host-env"));
+		}
+
+		{
+			DMibTestPath("Longer Name");
+			DMibExpectFalse(fg_AppManager_HostsFileHasHostName("127.0.0.1 localhost host-env2\n", "host-env"));
+		}
+
+		{
+			DMibTestPath("Address Only");
+			DMibExpectFalse(fg_AppManager_HostsFileHasHostName("host-env localhost\n", "host-env"));
+		}
+
+		{
+			DMibTestPath("Comment");
+			DMibExpectFalse
+				(
+					fg_AppManager_HostsFileHasHostName
+					(
+						"# host-env\n"
+						"127.0.0.1 localhost #host-env\n"
+						, "host-env"
+					)
+				)
+			;
+		}
+
+		{
+			DMibTestPath("Name Before Comment");
+			DMibExpectTrue(fg_AppManager_HostsFileHasHostName("127.0.0.1 host-env# Environment\n", "host-env"));
+		}
+	};
+
+	DMibTestSuite("Environment Host Name")
+	{
+		{
+			DMibTestPath("Plain");
+			DMibExpect(fg_AppManager_EnvironmentHostName("Host", "Env"), ==, "Host-Env");
+		}
+
+		{
+			DMibTestPath("Sanitized Names Stay Apart");
+
+			CStr Dotted = fg_AppManager_EnvironmentHostName("Host", "api.blue");
+			DMibExpectTrue(Dotted.f_StartsWith("Host-api-blue-"));
+			DMibExpect(Dotted, !=, fg_AppManager_EnvironmentHostName("Host", "api-blue"));
+		}
+
+		{
+			DMibTestPath("Long Computer Name");
+
+			CStr Computer;
+			for (umint iCharacter = 0; iCharacter < 45; ++iCharacter)
+				Computer += "a";
+			Computer += "-bcdefghijklmnop";
+
+			CStr HostName = fg_AppManager_EnvironmentHostName(Computer, "Env");
+			DMibExpect(HostName.f_GetLen(), <=, 63u);
+			DMibExpectTrue(HostName.f_StartsWith(Computer.f_Left(45) + "-Env-"));
+			DMibExpectFalse(HostName.f_StartsWith("-"));
+			DMibExpectFalse(HostName.f_Find("--") >= 0);
+		}
+
+		{
+			DMibTestPath("Shortened Computer Name Stays Apart");
+
+			CStr Computer = "development-node-eu-west-01";
+			CStr Short = fg_AppManager_EnvironmentHostName(Computer, "analytics-warehouse-us-east-prod-01");
+			CStr Long = fg_AppManager_EnvironmentHostName(Computer, "eu-west-01-analytics-warehouse-us-east-prod-01");
+			DMibExpect(Short, ==, "development-node-eu-west-01-analytics-warehouse-us-east-prod-01");
+			DMibExpect(Short, !=, Long);
+			DMibExpect(Long.f_GetLen(), <=, 63u);
+		}
+
+		{
+			DMibTestPath("Hosts With Shortened Computer Names Stay Apart");
+
+			CStr First = fg_AppManager_EnvironmentHostName("production-worker-us-east-001", "analytics-warehouse-us-east-prod-01");
+			CStr Second = fg_AppManager_EnvironmentHostName("production-worker-us-east-002", "analytics-warehouse-us-east-prod-01");
+			DMibExpectTrue(First.f_StartsWith("production-worker-analytics-"));
+			DMibExpect(First, !=, Second);
+			DMibExpect(First.f_GetLen(), <=, 63u);
+		}
+
+		{
+			DMibTestPath("Long Environment Names Stay Apart");
+
+			CStr Start;
+			for (umint iCharacter = 0; iCharacter < 63; ++iCharacter)
+				Start += "a";
+
+			CStr First = fg_AppManager_EnvironmentHostName("Host", Start + ".first");
+			CStr Second = fg_AppManager_EnvironmentHostName("Host", Start + ".second");
+			DMibExpect(First, !=, Second);
+			DMibExpect(First.f_GetLen(), <=, 63u);
+			DMibExpect(Second.f_GetLen(), <=, 63u);
+			DMibExpectTrue(First.f_StartsWith("Host-"));
+
+			// Keep labels distinct for the fixture's colliding DJB2 inputs.
+			DMibExpect(fg_AppManager_EnvironmentHostName("Host", Start + ".Aq"), !=, fg_AppManager_EnvironmentHostName("Host", Start + ".BP"));
+
+			CStr Undotted = fg_AppManager_EnvironmentHostName("Host", Start);
+			DMibExpect(Undotted.f_GetLen(), <=, 63u);
+			DMibExpectTrue(Undotted.f_StartsWith("Host-"));
+		}
 	};
 }
 

@@ -127,13 +127,17 @@ namespace NMib::NCloud::NAppManager
 	// Match whole path components so a name such as .Environment.toml remains a package file.
 	bool CAppManagerActor::CPackageInstaller::fp_IsAllowedToExist(CStr const &_Path) const
 	{
-		for (auto &Allow : mp_Options.m_AllowExist)
+		CStr Path = fg_AppManager_FoldFileName(_Path);
+		for (auto &AllowPath : mp_Options.m_AllowExist)
 		{
-			if (_Path == Allow || _Path.f_StartsWith(Allow + "/"))
+			CStr Allow = fg_AppManager_FoldFileName(AllowPath);
+			if (Path == Allow || Path.f_StartsWith(Allow + "/"))
 				return true;
 		}
 
-		return false;
+		// Child applications can have such directories too, also after they were removed
+		CStr Prefix = mp_Options.m_Destination + "/";
+		return _Path.f_StartsWith(Prefix) && fsp_IsInEnvironmentStorage(_Path.f_Extract(Prefix.f_GetLen()), false);
 	}
 
 	CStr CAppManagerActor::CPackageInstaller::fp_DirectoryReplacementError(CStr const &_Path) const
@@ -415,9 +419,12 @@ namespace NMib::NCloud::NAppManager
 	{
 		CStr ExcutableFile = fg_Format("{}/{}", mp_Options.m_Destination, mp_Options.m_Settings.m_Executable);
 
+		// Allow an executable link in guest-managed storage because its target may exist only inside the guest.
+		bool bLink = mp_Options.m_bEnvironmentManagedStorage && CFile::fs_FileExists(ExcutableFile, EFileAttrib_Link) && (CFile::fs_GetAttributesOnLink(ExcutableFile) & EFileAttrib_Link);
 		if
 		(
-			!CFile::fs_FileExists
+			!bLink
+			&& !CFile::fs_FileExists
 			(
 				ExcutableFile
 #ifdef DPlatformFamily_Windows
@@ -430,6 +437,22 @@ namespace NMib::NCloud::NAppManager
 		{
 			DMibError(fg_Format("Executable file '{}' does not exist or does not have the executable flag set", ExcutableFile));
 		}
+	}
+
+	// The directory of an application, and of each child application in it, can have directories for environments and VM images. A package can have files and
+	// deeper directories with these names.
+	bool CAppManagerActor::CPackageInstaller::fsp_IsInEnvironmentStorage(CStr const &_RelativePath, bool _bDirectory)
+	{
+		auto Components = _RelativePath.f_Split("/");
+		for (umint iComponent = 0; iComponent < fg_Min(Components.f_GetLen(), umint(2)); ++iComponent)
+		{
+			CStr Component = fg_AppManager_FoldFileName(Components[iComponent]);
+			bool bDirectory = _bDirectory || iComponent + 1 < Components.f_GetLen();
+			if (bDirectory && (Component == fg_AppManager_FoldFileName(mcp_pEnvironmentStorageDirectory) || Component == fg_AppManager_FoldFileName(mcp_pVMImagesDirectory)))
+				return true;
+		}
+
+		return false;
 	}
 
 	TCVector<CStr> CAppManagerActor::CPackageInstaller::fp_FinishFiles()
@@ -454,7 +477,7 @@ namespace NMib::NCloud::NAppManager
 		{
 			fp_CheckAbort();
 
-			if (fp_IsAllowedToExist(File.m_Path))
+			if (fp_IsAllowedToExist(File.m_Path) || fsp_IsInEnvironmentStorage(File.m_Path.f_Extract(PrefixLen), (File.m_Attribs & EFileAttrib_Directory) != 0))
 				continue;
 
 			// Ownership and mode changes can follow a link. Leave the link target untouched, including targets that exist only on another

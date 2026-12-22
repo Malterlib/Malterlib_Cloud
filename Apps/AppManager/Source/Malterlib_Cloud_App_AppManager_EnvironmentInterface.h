@@ -4,6 +4,7 @@
 #pragma once
 
 #include <Mib/Cloud/AppManager>
+#include <Mib/Cloud/VersionManager>
 
 namespace NMib::NCloud::NAppManager
 {
@@ -39,7 +40,7 @@ namespace NMib::NCloud::NAppManager
 			void f_Stream(tf_CStream &_Stream);
 
 			NStr::CStr m_Name;
-			NStr::CStr m_Directory;                                                           /// Local agents use the host directory.
+			NStr::CStr m_Directory;                                                           /// Empty for environment-managed storage. Local agents use the host directory.
 			NStr::CStr m_Executable;
 			NContainer::TCVector<NStr::CStr> m_Parameters;
 			NStr::CStr m_RunAsUser;
@@ -60,13 +61,78 @@ namespace NMib::NCloud::NAppManager
 
 			NStr::CStr m_Description;
 			NStr::CStr m_Script;                  /// The agent expands the configured path against the directory inside the environment.
-			NStr::CStr m_Directory;
+			NStr::CStr m_Application;             /// Used to find the working directory when m_Directory is empty.
+			NStr::CStr m_Directory;               /// Empty when the environment manages the application storage.
 			NStr::CStr m_Parameter;
 			NContainer::TCMap<NStr::CStr, NStr::CStr> m_Environment;
 			NStr::CStr m_RunAsUser;               /// The agent resolves the configured account name.
 			NStr::CStr m_RunAsGroup;              /// The agent resolves the configured group name.
 			NStr::CStrSecure m_RunAsUserPassword; /// Password for a Windows Local agent to use the host-created account.
 			bool m_bRunAsUserHasShell = false;
+		};
+
+		struct CStageFileContents
+		{
+			template <typename tf_CStream>
+			void f_Stream(tf_CStream &_Stream);
+
+			NConcurrency::TCAsyncGenerator<NContainer::CIOByteVector> m_DataGenerator;
+			NConcurrency::TCActorSubscriptionWithID<> m_Subscription;
+			uint64 m_StartPosition;
+		};
+
+		struct CStageFile
+		{
+			using CDownloadFileContents = CStageFileContents;
+
+			template <typename tf_CStream>
+			void f_Stream(tf_CStream &_Stream);
+
+			NStr::CStr m_FilePath;
+			NFile::EFileAttrib m_FileAttributes = NFile::EFileAttrib_None;
+			NTime::CTime m_WriteTime;
+			uint64 m_FileSize = 0;
+			NStr::CStr m_SymlinkContents;
+			NConcurrency::TCActorFunctorWithID<NConcurrency::TCFuture<CStageFileContents> (uint64 _StartPosition, NCryptography::CHashDigest_SHA256 _StartDigest)> m_fGetDataGenerator;
+		};
+
+		struct CApplicationStage
+		{
+			template <typename tf_CStream>
+			void f_Stream(tf_CStream &_Stream);
+
+			NStr::CStr m_Name;
+			uint64 m_QueueSize = NFile::gc_IdealNetworkQueueSize;
+			NStorage::TCOptional<NConcurrency::TCAsyncGeneratorWithID<CStageFile>> m_FilesGenerator;
+			NStr::CStr m_RunAsUser; /// The staged files belong to the account that will run the new version.
+			NStr::CStr m_RunAsGroup;
+			bool m_bRunAsUserHasShell = false;
+		};
+
+		struct CApplicationStageResult
+		{
+			template <typename tf_CStream>
+			void f_Stream(tf_CStream &_Stream);
+
+			NStr::CStr m_StageID;
+			NStr::CStr m_Directory;                                                        /// Application directory as seen by the agent.
+			NStr::CStr m_StageDirectory;                                                   /// Staging directory as seen by the agent and guest update scripts.
+			NConcurrency::TCActorFunctorWithID<NConcurrency::TCFuture<void> ()> m_fFinish; /// Waits for the receive. Dropping it uncalled aborts an in-flight receive.
+		};
+
+		struct CApplicationApply
+		{
+			template <typename tf_CStream>
+			void f_Stream(tf_CStream &_Stream);
+
+			NStr::CStr m_Name;
+			NStr::CStr m_StageID;
+			NContainer::TCVector<NStr::CStr> m_Files;
+			NContainer::TCVector<NStr::CStr> m_OldFiles; /// Installed paths to clean up before moving staged entries. Keep nonempty directories and entries below linked parents.
+			NStr::CStr m_RunAsUser;
+			NStr::CStr m_RunAsGroup;
+			bool m_bRunAsUserHasShell = false;
+			bool m_bFailOnExisting = false;              /// When set, only TempVersion, lost+found, .home and .tmp may already exist.
 		};
 
 		struct CApplicationStateChange
@@ -89,7 +155,14 @@ namespace NMib::NCloud::NAppManager
 		virtual NConcurrency::TCFuture<uint32> f_TerminateApplication(NStr::CStr _Name) = 0;
 		virtual NConcurrency::TCFuture<void> f_RunScript(CEnvironmentScript _Script) = 0;
 
+		virtual NConcurrency::TCFuture<CApplicationStageResult> f_StageApplicationFiles(CApplicationStage _Stage) = 0;
+		virtual NConcurrency::TCFuture<void> f_ApplyApplicationFiles(CApplicationApply _Apply) = 0;
+		virtual NConcurrency::TCFuture<void> f_DiscardApplicationStage(NStr::CStr _Name, NStr::CStr _StageID) = 0;
+		virtual NConcurrency::TCFuture<void> f_RemoveApplicationStorage(NStr::CStr _Name) = 0;
+
 		virtual NConcurrency::TCFuture<void> f_ConfigureAgent(CAgentConfig _Config) = 0;
+
+		virtual NConcurrency::TCFuture<void> f_ShutdownEnvironment() = 0;
 
 		static constexpr ch8 const *mc_pDefaultNamespace = "com.malterlib/Cloud/AppManagerEnvironment";
 	};

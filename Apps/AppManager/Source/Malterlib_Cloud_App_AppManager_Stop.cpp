@@ -183,28 +183,55 @@ namespace NMib::NCloud::NAppManager
 
 	TCFuture<void> CAppManagerActor::fp_StopApplication_StopDependents(TCSharedPointer<CApplication> _pApplication, TCFuture<void> _SaveState)
 	{
-		TCFutureVector<uint32> ChildrenCloses;
-		TCVector<CStr> ChildrenEnvironments;
-
-		// Stop all children and dependents first
+		// Classify dependent and child stops as they start. Count the parent as waiting only for guests after the host stops and state save finish.
+		TCFutureVector<uint32> HostChildrenCloses;
+		TCFutureVector<uint32> GuestChildrenCloses;
+		TCVector<CStr> HostChildrenEnvironments;
+		TCVector<CStr> GuestChildrenEnvironments;
 		for (auto &pDependent : _pApplication->f_GetDependents())
 		{
-			pDependent->f_Stop(EStopFlag_AutoStart) > ChildrenCloses;
-			ChildrenEnvironments.f_Insert(pDependent->m_Settings.m_LaunchEnvironment);
+			bool bGuestOnly = mp_pEnvironmentManager->f_StopWaitsOnlyForGuests(*pDependent);
+			pDependent->f_Stop(EStopFlag_AutoStart) > (bGuestOnly ? GuestChildrenCloses : HostChildrenCloses);
+			(bGuestOnly ? GuestChildrenEnvironments : HostChildrenEnvironments).f_Insert(pDependent->m_Settings.m_LaunchEnvironment);
 		}
 
 		for (auto &ChildApp : _pApplication->m_Children)
 		{
-			ChildApp.f_Stop(EStopFlag_AutoStart) > ChildrenCloses;
-			ChildrenEnvironments.f_Insert(ChildApp.m_Settings.m_LaunchEnvironment);
+			bool bGuestOnly = mp_pEnvironmentManager->f_StopWaitsOnlyForGuests(ChildApp);
+			ChildApp.f_Stop(EStopFlag_AutoStart) > (bGuestOnly ? GuestChildrenCloses : HostChildrenCloses);
+			(bGuestOnly ? GuestChildrenEnvironments : HostChildrenEnvironments).f_Insert(ChildApp.m_Settings.m_LaunchEnvironment);
 		}
+
+		bool bChildrenGuestWait = !GuestChildrenCloses.f_IsEmpty();
 
 		fp_AppLaunchStateChanged(_pApplication, "Stopping", CAppManagerInterface::EStatusSeverity_Warning);
 
-		auto [ChildrenCloseResults, SaveStateResult] = co_await ((fg_AllDoneWrapped(ChildrenCloses) + fg_Move(_SaveState)) % "Failed to stop child application");
+		auto [HostChildrenCloseResults, SaveStateResult] = co_await (fg_AllDoneWrapped(HostChildrenCloses) + fg_Move(_SaveState)).f_Wrap();
 
-		// A force-stop marks the environment before terminating the agent. Log dependent and child stop errors from marked environments and continue
-		// stopping this application.
+		if (bChildrenGuestWait)
+			++_pApplication->m_nGuestWaits;
+		auto EndChildrenGuestWait = g_OnScopeExit / [_pApplication, bChildrenGuestWait]
+			{
+				if (bChildrenGuestWait)
+					--_pApplication->m_nGuestWaits;
+			}
+		;
+
+		auto GuestChildrenCloseResults = co_await fg_AllDoneWrapped(GuestChildrenCloses);
+
+		EndChildrenGuestWait.f_Clear();
+		if (bChildrenGuestWait)
+			--_pApplication->m_nGuestWaits;
+
+		// The caller can continue with other work after an error, so report it only when every dependent has stopped
+		if (!HostChildrenCloseResults || !SaveStateResult)
+		{
+			CStr Error = !HostChildrenCloseResults ? HostChildrenCloseResults.f_GetExceptionStr() : SaveStateResult.f_GetExceptionStr();
+			co_return DMibErrorInstance("Failed to stop child application: {}"_f << Error);
+		}
+
+		// A force-stop marks the environment before terminating the guest. Log dependent and child stop errors from marked environments
+		// and continue stopping this application.
 		auto fForceStopped = [&](CStr const &_Environment)
 			{
 				auto *pEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(_Environment);
@@ -213,29 +240,36 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		CStr ChildCloseErrors;
-		for (umint iChild = 0; iChild < ChildrenCloseResults.f_GetLen(); ++iChild)
-		{
-			auto &CloseResult = ChildrenCloseResults[iChild];
-			if (CloseResult)
-				continue;
-
-			if (fForceStopped(ChildrenEnvironments[iChild]))
+		auto fAddChildCloseErrors = [&](auto const &_CloseResults, TCVector<CStr> const &_Environments)
 			{
-				DMibLogWithCategory
-					(
-						Malterlib/Cloud/AppManager
-						, Warning
-						, "Stopping application '{}' after an application in the force-stopped environment '{}' failed to stop: {}"
-						, _pApplication->m_Name
-						, ChildrenEnvironments[iChild]
-						, CloseResult.f_GetExceptionStr()
-					)
-				;
-				continue;
-			}
+				for (umint iChild = 0; iChild < _CloseResults.f_GetLen(); ++iChild)
+				{
+					auto &CloseResult = _CloseResults[iChild];
+					if (CloseResult)
+						continue;
 
-			fg_AddStrSep(ChildCloseErrors, CloseResult.f_GetExceptionStr(), "\n");
-		}
+					if (fForceStopped(_Environments[iChild]))
+					{
+						DMibLogWithCategory
+							(
+								Malterlib/Cloud/AppManager
+								, Warning
+								, "Stopping application '{}' after an application in the force-stopped environment '{}' failed to stop: {}"
+								, _pApplication->m_Name
+								, _Environments[iChild]
+								, CloseResult.f_GetExceptionStr()
+							)
+						;
+						continue;
+					}
+
+					fg_AddStrSep(ChildCloseErrors, CloseResult.f_GetExceptionStr(), "\n");
+				}
+			}
+		;
+
+		fAddChildCloseErrors(*HostChildrenCloseResults, HostChildrenEnvironments);
+		fAddChildCloseErrors(GuestChildrenCloseResults, GuestChildrenEnvironments);
 
 		if (!ChildCloseErrors.f_IsEmpty())
 			co_return DMibErrorInstance(fg_Format("Errors stopping child applications: {}", ChildCloseErrors));
@@ -298,6 +332,16 @@ namespace NMib::NCloud::NAppManager
 
 		if (!pEnvironment->m_AgentInterface || _pApplication->m_bDeleted)
 			co_return 0;
+
+		bool bGuestWait = pEnvironment->m_Settings.f_Traits().m_bRunsInGuest;
+		if (bGuestWait)
+			++_pApplication->m_nGuestWaits;
+		auto EndGuestWait = g_OnScopeExit / [_pApplication, bGuestWait]
+			{
+				if (bGuestWait)
+					--_pApplication->m_nGuestWaits;
+			}
+		;
 
 		co_await fp_PreStopApplication(_pApplication);
 

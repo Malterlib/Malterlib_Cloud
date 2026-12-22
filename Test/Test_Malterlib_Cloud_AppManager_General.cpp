@@ -1037,6 +1037,36 @@ TCFuture<void> CAppManager_General_Tests::f_TestKnownHostsAfterReconnect(EKnownH
 
 void CAppManager_General_Tests::f_DoTests()
 {
+	DMibTestSuite("Remove Settings Of Older Versions")
+	{
+		// Stream the optional removal settings only when both sides support them because remote call parameters are consecutive on the
+		// stream.
+		auto fRoundTrip = [](uint32 _Version, uint64 &o_nBytes) -> bool
+			{
+				CAppManagerInterface::CApplicationRemove Remove;
+				Remove.m_bDeleteApplicationData = true;
+
+				NStream::TCBinaryStreamMemory<> Stream;
+				DMibBinaryStreamVersion(Stream, _Version);
+				Stream << Remove;
+				o_nBytes = Stream.f_GetLength();
+
+				Stream.f_SetPosition(0);
+				CAppManagerInterface::CApplicationRemove Received;
+				Stream >> Received;
+
+				return Received.m_bDeleteApplicationData;
+			}
+		;
+
+		uint64 nBytes = 0;
+		DMibExpectFalse(fRoundTrip(CAppManagerInterface::EProtocolVersion_AddLaunchEnvironment - 1, nBytes));
+		DMibExpect(nBytes, ==, 0);
+
+		DMibExpectTrue(fRoundTrip(CAppManagerInterface::EProtocolVersion_Current, nBytes));
+		DMibExpect(nBytes, >, 0);
+	};
+
 	DMibTestSuite("Upgrades") -> TCFuture<void>
 	{
 		CAppManagerTestHelper::EOption Options
@@ -1830,7 +1860,12 @@ void CAppManager_General_Tests::f_DoTests()
 		}
 
 		for (auto &Name : TCVector<CStr>{"TestApp2", "TestApp3"})
-			co_await AppManagerInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_Remove)(Name).f_Timeout(gs_Timeout, "Timed out removing application");
+		{
+			co_await AppManagerInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_Remove)
+				(Name, CAppManagerInterface::CApplicationRemove())
+				.f_Timeout(gs_Timeout, "Timed out removing application")
+			;
+		}
 
 		{
 			DMibTestPath("Group and application");
@@ -2991,7 +3026,10 @@ void CAppManager_General_Tests::f_DoTests()
 			;
 			DMibExpectFalse(bDownloadRootExists);
 
-			co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)("InterruptedDownload").f_Timeout(gs_Timeout, "Timed out removing application");
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)
+				("InterruptedDownload", CAppManagerInterface::CApplicationRemove())
+				.f_Timeout(gs_Timeout, "Timed out removing application")
+			;
 		}
 
 		{

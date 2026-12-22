@@ -371,28 +371,92 @@ namespace NMib::NCloud::NAppManager
 		if (!_pState->m_VersionID.f_IsValid())
 			return;
 
+		// A cancelled update isn't tried again, also when it was deferred before
+		if (_pState->m_bCancel)
+			_pState->m_bRefusedBeforeStop = false;
+
 		auto &Application = *_pState->m_pApplication;
 
-		EUpdateStage FailureStage = _pState->m_bPendingSelfUpdate ? EUpdateStage::EUpdateStage_StartNewApp : Application.m_UpdateStage;
+		CFailedUpdateAttempt Attempt;
+		Attempt.m_FailureStage = _pState->m_bPendingSelfUpdate ? EUpdateStage::EUpdateStage_StartNewApp : Application.m_UpdateStage;
+		Attempt.m_VersionTime = _pState->m_VersionTime;
+		Attempt.m_VersionRetrySequence = _pState->m_VersionRetrySequence;
+		Attempt.m_Error = _Message;
 
-		if (Application.m_LastFailedInstalledVersionFailureStage != FailureStage)
-			Application.m_LastFailedInstalledVersionFailureStage = FailureStage;
-		if (FailureStage > EUpdateStage::EUpdateStage_DownloadVersion)
+		if (_pState->m_bRefusedBeforeStop)
+			mp_bPendingAutoUpdate = true;
+		if (_pState->m_bRefusedBeforeStop || Attempt.m_FailureStage <= EUpdateStage::EUpdateStage_DownloadVersion)
+			fp_KeepFailureHold(*_pState, Attempt);
+
+		if (Application.m_LastFailedInstalledVersionFailureStage != Attempt.m_FailureStage)
+			Application.m_LastFailedInstalledVersionFailureStage = Attempt.m_FailureStage;
+		if (Attempt.m_FailureStage > EUpdateStage::EUpdateStage_DownloadVersion)
 		{
 			Application.m_LastFailedInstalledVersion = _pState->m_VersionID;
-			Application.m_LastFailedInstalledVersionTime = _pState->m_VersionTime;
-			Application.m_LastFailedInstalledVersionRetrySequence = _pState->m_VersionRetrySequence;
+			Application.m_LastFailedInstalledVersionTime = Attempt.m_VersionTime;
+			Application.m_LastFailedInstalledVersionRetrySequence = Attempt.m_VersionRetrySequence;
 		}
 		if (!_pState->m_bSetLastTried)
 		{
 			Application.m_LastTriedInstalledVersion = _pState->m_VersionID;
-			Application.m_LastTriedInstalledVersionInfo.m_Time = _pState->m_VersionTime;
-			Application.m_LastTriedInstalledVersionInfo.m_RetrySequence = _pState->m_VersionRetrySequence;
+			Application.m_LastTriedInstalledVersionInfo.m_Time = Attempt.m_VersionTime;
+			Application.m_LastTriedInstalledVersionInfo.m_RetrySequence = Attempt.m_VersionRetrySequence;
 
 			auto pPending = mp_pPendingSelfUpdate.f_Lock();
 			if (pPending && pPending.f_Get() != _pState.f_Get() && pPending->m_pApplication.f_Get() == _pState->m_pApplication.f_Get())
 				pPending->m_bSuperseded = true;
 		}
-		Application.m_LastTriedInstalledVersionError = _Message;
+		Application.m_LastTriedInstalledVersionError = Attempt.m_Error;
+
+		// Pending updates of other applications repeat the checks after each operation without a pause, so those skip the version for a moment
+		if (_pState->m_bAutomatic && !_pState->m_bRefusedBeforeStop && Attempt.m_FailureStage <= EUpdateStage::EUpdateStage_DownloadVersion)
+		{
+			Application.m_FailedDownload = fg_Tuple(_pState->m_VersionID, _pState->m_VersionTime, _pState->m_VersionRetrySequence);
+			++Application.m_iFailedDownload;
+		}
+	}
+
+	// Keep the retry hold for a matching version ID when the time is unknown, or when the time matches and the retry sequence has not advanced.
+	// Without a matching hold, record a refusal before stop at the download stage so it can be retried.
+	void CAppManagerActor::fp_KeepFailureHold(CUpdateApplicationState const &_State, CFailedUpdateAttempt &o_Attempt)
+	{
+		auto &Application = *_State.m_pApplication;
+
+		bool bSameBuild
+			= !o_Attempt.m_VersionTime.f_IsValid()
+			|| (Application.m_LastFailedInstalledVersionTime == o_Attempt.m_VersionTime && Application.m_LastFailedInstalledVersionRetrySequence >= o_Attempt.m_VersionRetrySequence)
+		;
+
+		bool bKeepsFailureHold
+			= Application.m_LastFailedInstalledVersionFailureStage > EUpdateStage::EUpdateStage_DownloadVersion
+			&& Application.m_LastFailedInstalledVersion == _State.m_VersionID
+			&& bSameBuild
+		;
+
+		if (bKeepsFailureHold)
+		{
+			o_Attempt.m_FailureStage = Application.m_LastFailedInstalledVersionFailureStage;
+			o_Attempt.m_VersionTime = Application.m_LastFailedInstalledVersionTime;
+			o_Attempt.m_VersionRetrySequence = Application.m_LastFailedInstalledVersionRetrySequence;
+
+			// Application info keeps the error that holds automatic retries. The failure notification and result still describe the current
+			// attempt.
+			CStr FailureHoldError = _State.m_FailureHoldError;
+			if
+			(
+				!_State.m_bSetLastTried
+				&& Application.m_LastTriedInstalledVersion == Application.m_LastFailedInstalledVersion
+				&& Application.m_LastTriedInstalledVersionInfo.m_Time == o_Attempt.m_VersionTime
+				&& Application.m_LastTriedInstalledVersionInfo.m_RetrySequence == o_Attempt.m_VersionRetrySequence
+			)
+			{
+				FailureHoldError = Application.m_LastTriedInstalledVersionError;
+			}
+
+			if (!FailureHoldError.f_IsEmpty())
+				o_Attempt.m_Error = FailureHoldError;
+		}
+		else if (_State.m_bRefusedBeforeStop)
+			o_Attempt.m_FailureStage = EUpdateStage::EUpdateStage_DownloadVersion;
 	}
 }

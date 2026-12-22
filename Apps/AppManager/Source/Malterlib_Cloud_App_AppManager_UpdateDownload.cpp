@@ -114,7 +114,24 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
-		CStr DownloadDirectoryRoot = State.m_pApplication->f_GetDirectory() / "TempVersionDownload";
+		CEnvironmentLease DownloadStaging;
+
+		if (State.m_pRemoteStorageEnvironment)
+		{
+			if (CStr Error = mp_pEnvironmentManager->f_CheckEnvironmentStagingStorage(*State.m_pRemoteStorageEnvironment); !Error.f_IsEmpty())
+			{
+				State.m_bRefusedBeforeStop = true;
+				co_return DMibErrorInstance(Error);
+			}
+
+			DownloadStaging = State.m_pRemoteStorageEnvironment->f_HoldForHostStaging();
+		}
+
+		CStr DownloadDirectoryRoot;
+		if (State.m_pRemoteStorageEnvironment)
+			DownloadDirectoryRoot = mp_pEnvironmentManager->f_GetEnvironmentStorageDirectory(*State.m_pRemoteStorageEnvironment) / ".AppStage" / State.m_pApplication->m_Name / "Download";
+		else
+			DownloadDirectoryRoot = State.m_pApplication->f_GetDirectory() / "TempVersionDownload";
 		CStr DownloadDirectory = DownloadDirectoryRoot / fg_FastRandomID();
 		State.m_SourcePath = DownloadDirectory;
 		State.m_AllowSourceExist[DownloadDirectoryRoot];
@@ -268,8 +285,16 @@ namespace NMib::NCloud::NAppManager
 		State.m_VersionTime = VersionInfo.m_Time;
 		State.m_VersionRetrySequence = VersionInfo.m_RetrySequence;
 
-		// Recording the attempt sends no application change, so change subscribers see it with the next one, at the latest when the
-		// attempt saves its state or fails.
+		if
+		(
+			Application.m_LastTriedInstalledVersion == Application.m_LastFailedInstalledVersion
+			&& Application.m_LastTriedInstalledVersionInfo.m_Time == Application.m_LastFailedInstalledVersionTime
+			&& Application.m_LastTriedInstalledVersionInfo.m_RetrySequence == Application.m_LastFailedInstalledVersionRetrySequence
+		)
+		{
+			State.m_FailureHoldError = Application.m_LastTriedInstalledVersionError;
+		}
+
 		State.m_bSetLastTried = true;
 		Application.m_LastTriedInstalledVersion = State.m_VersionID;
 		Application.m_LastTriedInstalledVersionInfo = VersionInfo;

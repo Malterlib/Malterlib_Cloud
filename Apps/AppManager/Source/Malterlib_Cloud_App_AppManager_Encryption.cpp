@@ -35,18 +35,36 @@ namespace NMib::NCloud::NAppManager
 	void CAppManagerActor::fp_AppEncryptionStateChanged(TCSharedPointer<CApplication> const &_pApplication, bool _bEncrypted)
 	{
 		_pApplication->m_bEncryptionOpened = _bEncrypted;
+
+		if (_bEncrypted && !mp_pEnvironmentManager->m_Environments.f_IsEmpty())
+			mp_bPendingAutoUpdate = true;
+
 		fp_UpdateApplicationDependencies();
 	}
 
 #ifdef DPlatformFamily_Linux
 	TCFuture<void> CAppManagerActor::fp_CloseEncryption_ReleaseStorage(TCSharedPointer<CApplication> _pApplication)
 	{
-		// A forced stop detaches the agent before it attempts termination. Do not treat detachment as proof that the storage is unused.
+		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+		TCSharedPointer<CFileApplyClosure> pFileApplyClosure = fg_Construct();
+		pFileApplyClosure->m_Deadline = GuestDeferralsEnd;
+
+		auto fUsesStorage = [&](CEnvironment const &_Environment)
+			{
+				if (_Environment.m_Settings.m_ParentApplication == _pApplication->m_Name)
+					return true;
+
+				auto *pParent = mp_Applications.f_FindEqual(_Environment.m_Settings.m_ParentApplication);
+				return pParent && (*pParent)->m_Settings.m_ParentApplication == _pApplication->m_Name;
+			}
+		;
+
+		// A forced stop detaches the guest before it attempts termination. Do not treat detachment as proof that the storage is unused.
 		{
 			TCVector<TCSharedPointer<CEnvironment>> ForceStoppingEnvironments;
 			for (auto &pEnvironment : mp_pEnvironmentManager->m_Environments)
 			{
-				if (pEnvironment->m_bForceStopping)
+				if (pEnvironment->m_bForceStopping && fUsesStorage(*pEnvironment))
 					ForceStoppingEnvironments.f_Insert(fg_TempCopy(pEnvironment));
 			}
 
@@ -57,18 +75,43 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
-		TCVector<TCSharedPointer<CEnvironment>> ConfinedEnvironments;
-		for (auto &pEnvironment : mp_pEnvironmentManager->m_Environments)
 		{
-			auto *pParent = mp_Applications.f_FindEqual(pEnvironment->m_Settings.m_ParentApplication);
-			if (pEnvironment->m_Settings.m_ParentApplication == _pApplication->m_Name || (pParent && (*pParent)->m_Settings.m_ParentApplication == _pApplication->m_Name))
-				ConfinedEnvironments.f_Insert(fg_TempCopy(pEnvironment));
-		}
+			TCVector<TCSharedPointer<CEnvironment>> ConfinedEnvironments;
+			for (auto &pEnvironment : mp_pEnvironmentManager->m_Environments)
+			{
+				if (fUsesStorage(*pEnvironment))
+					ConfinedEnvironments.f_Insert(fg_TempCopy(pEnvironment));
+			}
 
-		for (auto &pEnvironment : ConfinedEnvironments)
-		{
-			if (pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_bStopping)
-				co_await (mp_pEnvironmentManager->f_StopEnvironmentAfterAgentUpdates(pEnvironment) % "Failed to stop environment before closing encryption");
+			for (auto &pEnvironment : ConfinedEnvironments)
+				pFileApplyClosure->f_AddEnvironment(pEnvironment);
+
+			// During shutdown, the environment stop skips the guest package and file-apply waits.
+			for (auto &pEnvironment : ConfinedEnvironments)
+			{
+				if (pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_bStopping)
+					co_await (mp_pEnvironmentManager->f_StopEnvironmentAfterAgentUpdates(pEnvironment, GuestDeferralsEnd) % "Failed to stop environment before closing encryption");
+			}
+
+			// Wait for blocking operations that still write by path because an unmount can redirect those writes to the mount point.
+			for (auto &pEnvironment : ConfinedEnvironments)
+			{
+				while (pEnvironment->m_nHostStagings)
+				{
+					auto StagingsEnded = pEnvironment->m_OnHostStagingsEnded.f_Insert().f_Future();
+					if (mp_Shutdown.f_IsShuttingDown())
+					{
+						co_await
+							(
+								fg_Move(StagingsEnded).f_Timeout(mp_Shutdown.f_GracefulTimeLeft(), "Timed out waiting for the staging of applications on the host")
+								% "Not closing encryption while applications are staged into its storage"
+							)
+						;
+					}
+					else
+						co_await fg_Move(StagingsEnded);
+				}
+			}
 		}
 
 		co_return {};
@@ -134,6 +177,18 @@ namespace NMib::NCloud::NAppManager
 
 			pEncryptionApplication = fg_Explicit(pEncryptionApplication->m_pParentApplication);
 		}
+
+		// The device is named after the application, so the close for a removed application would also close the storage of a new one.
+		// A new application without encrypted storage would lose the files that it installs below the old mount.
+		auto *pCloses = mp_EncryptionCloses.f_FindEqual(pEncryptionApplication->m_Name.f_LowerCase());
+		bool bUsesClosingStorage = false;
+		if (pCloses && !pEncryptionApplication->m_Settings.m_EncryptionStorage.f_IsEmpty())
+			bUsesClosingStorage = true;
+		else if (pCloses && _Operation == EEncryptOperation_Setup && !mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(*pEncryptionApplication))
+			bUsesClosingStorage = pCloses->f_FindEqual(pEncryptionApplication->m_Name) != nullptr;
+
+		if (_Operation != EEncryptOperation_Close && !pEncryptionApplication->m_bClosingEncryption && bUsesClosingStorage)
+			co_return DMibErrorInstance("The encrypted storage of a removed application '{}' is still being closed. Try again later."_f << pEncryptionApplication->m_Name);
 
 		if (pEncryptionApplication->m_Settings.m_EncryptionStorage.f_IsEmpty())
 			co_return {};

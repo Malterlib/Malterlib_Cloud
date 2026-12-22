@@ -129,6 +129,8 @@ namespace NMib::NCloud::NAppManager
 			)
 		;
 
+		auto Address = co_await pThis->mp_pEnvironmentManager->f_EnsureEnvironmentListen(pEnvironment);
+
 		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Generating connection ticket for '{}' in environment '{}'", pApplication->m_Name, pEnvironment->m_Name);
 
 		CStr NotificationID = NCryptography::fg_RandomID();
@@ -136,7 +138,7 @@ namespace NMib::NCloud::NAppManager
 		auto Ticket = co_await pThis->mp_State.m_TrustManager
 			(
 				&CDistributedActorTrustManager::f_GenerateConnectionTicket
-				, pThis->mp_State.m_LocalAddress
+				, Address
 				, g_ActorFunctor
 				(
 					g_ActorSubscription / [NotificationID, pApplication]
@@ -197,7 +199,7 @@ namespace NMib::NCloud::NAppManager
 		co_return Ticket.m_Ticket.f_ToStringTicket();
 	}
 
-	// Hold reboot prevention while the connected agent reports an admitted update.
+	// Hold reboot prevention while the connected agent reports an admitted update. Limit the deferral for VM guests.
 	TCFuture<void> CAppManagerActor::CAppManagerEnvironmentHostInterfaceImplementation::f_ReportEnvironmentUpdateState(bool _bUpdating, CStr _Description)
 	{
 		auto pThis = m_pThis;
@@ -233,11 +235,10 @@ namespace NMib::NCloud::NAppManager
 		CStr Description = fg_AppManager_SanitizeGuestText(_Description, 256);
 		CStr PreviousState = pEnvironment->m_AgentUpdateInProgress;
 		if (_bUpdating)
-			pEnvironment->m_AgentUpdateInProgress = Description.f_IsEmpty() ? CStr("Installing updates") : fg_Move(Description);
+			pEnvironment->f_SetAgentUpdateInProgress(Description.f_IsEmpty() ? CStr("Installing updates") : fg_Move(Description));
 		else
-			pEnvironment->m_AgentUpdateInProgress = {};
+			pEnvironment->f_SetAgentUpdateInProgress({});
 
-		// Log only state changes
 		if (pEnvironment->m_AgentUpdateInProgress == PreviousState)
 			co_return {};
 

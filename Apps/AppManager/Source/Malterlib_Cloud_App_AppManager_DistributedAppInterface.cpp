@@ -74,8 +74,9 @@ namespace NMib::NCloud::NAppManager
 		{
 			pApplication = pThis->fp_ApplicationFromLaunchID(*_RegisterInfo.m_LaunchID);
 
-			// Require an environment application's registration to match its current host association once one exists. Ticket redemption normally
-			// establishes the association.
+			// Require an environment application's registration to match its current host association once one exists. Ticket redemption
+			// normally establishes the association. Retained guest installations can reconnect under the host ID saved in their trust
+			// database.
 			bool bBindsUnassociated
 				= pApplication && pApplication->m_AssociatedHostID.f_IsEmpty() && !pThis->fp_ApplicationFromHostID(HostID) && !pThis->mp_pEnvironmentManager->f_EnvironmentFromHostID(HostID)
 			;
@@ -139,7 +140,8 @@ namespace NMib::NCloud::NAppManager
 				pThis->fp_OnAppUpdateInfoChange(pApplication);
 			bApplicationJsonChanged = true;
 
-			pThis->fp_UpdateLimits();
+			if (pThis->fp_ApplicationCountsTowardHostLimits(Application))
+				pThis->fp_UpdateLimits();
 		}
 
 		if (bHostIDChanged)
@@ -197,7 +199,8 @@ namespace NMib::NCloud::NAppManager
 
 		CCallingHostInfo CallingHostInfo = NConcurrency::fg_GetCallingHostInfo();
 
-		// The host monitor can read configuration files for applications. Let agents register without adding their paths to the monitor.
+		// The host monitor can read configuration files for host or Local applications. Let guests register without adding their
+		// inaccessible paths to the monitor.
 		auto pApplication = pThis->fp_ApplicationFromHostID(CallingHostInfo.f_GetRealHostID());
 		if (!pApplication)
 		{
@@ -210,6 +213,23 @@ namespace NMib::NCloud::NAppManager
 				)
 			;
 			co_return {};
+		}
+
+		if (auto *pEnvironment = pThis->mp_pEnvironmentManager->m_Environments.f_FindEqual(pApplication->m_Settings.m_LaunchEnvironment))
+		{
+			if ((*pEnvironment)->m_Settings.f_Traits().m_bRunsInGuest)
+			{
+				DMibLogWithCategory
+					(
+						Malterlib/Cloud/AppManager
+						, Info
+						, "Application '{}' runs in environment '{}', whose config files are not monitored"
+						, pApplication->m_Name
+						, (*pEnvironment)->m_Name
+					)
+				;
+				co_return {};
+			}
 		}
 
 		DMibLogWithCategory

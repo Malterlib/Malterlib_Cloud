@@ -132,6 +132,29 @@ namespace NMib::NCloud::NAppManager
 		return m_bLaunching || !m_ProcessLaunch.f_IsOfType<void>() || m_bLaunched;
 	}
 
+	bool CAppManagerActor::CApplication::f_InProgressWaitsOnlyForGuest() const
+	{
+		auto fHostWork = [](CApplication const &_Application)
+			{
+				return _Application.m_bOperationInProgress && !_Application.m_nGuestWaits;
+			}
+		;
+
+		if (fHostWork(*this))
+			return false;
+
+		if (m_pParentApplication && fHostWork(*m_pParentApplication))
+			return false;
+
+		for (auto &Child : m_Children)
+		{
+			if (fHostWork(Child))
+				return false;
+		}
+
+		return true;
+	}
+
 	bool CAppManagerActor::CApplication::f_IsInProgress() const
 	{
 		if (m_bOperationInProgress)

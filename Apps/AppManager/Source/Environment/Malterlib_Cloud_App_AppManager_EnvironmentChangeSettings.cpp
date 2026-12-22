@@ -26,11 +26,15 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		CSettingsChangeAccess Access;
+		Access.m_QueriedType = _Settings.m_Type;
 		bool bQueriedAutoStart = false;
 		if (auto *pFindEnvironment = m_Environments.f_FindEqual(_Name))
+		{
+			Access.m_QueriedType = (*pFindEnvironment)->m_Settings.m_Type;
 			bQueriedAutoStart = (*pFindEnvironment)->m_Settings.m_bAutoStart;
+		}
 
-		_Settings.f_AddPermissionQueries(Permissions, _ChangedSettings);
+		_Settings.f_AddPermissionQueries(Permissions, _ChangedSettings, Access.m_QueriedType);
 
 		Access.m_bRequestsAutoStart = (_ChangedSettings & EEnvironmentSetting_AutoStart) && _Settings.m_bAutoStart;
 		Access.m_bEnablesAutoStart = Access.m_bRequestsAutoStart && !bQueriedAutoStart;
@@ -71,8 +75,15 @@ namespace NMib::NCloud::NAppManager
 		if (!f_EnvironmentStorageReady(_Environment, StorageError, StorageSeverity))
 			return "The parent application cannot change while the environment storage is unavailable: {}"_f << StorageError;
 
-		if (_Environment.m_nPendingInstalls)
+		// Check for host staging work before changing the parent. Its files still resolve through the current parent's storage.
+		if (_Environment.m_nPendingInstalls || _Environment.m_nHostStagings)
 			return fg_Format("Applications are being installed in environment '{}'", _Environment.m_Name);
+
+		for (auto &pAdding : mp_pThis->mp_AddingApplicationsInStorage)
+		{
+			if (pAdding->m_Settings.m_LaunchEnvironment == _Environment.m_Name)
+				return fg_Format("Application '{}' is being added to environment '{}'", pAdding->m_Name, _Environment.m_Name);
+		}
 
 		if (_Environment.f_IsStarted() || _Environment.m_bStarting)
 			return "Stop the environment before changing the parent application, because it moves the environment storage";
@@ -84,6 +95,49 @@ namespace NMib::NCloud::NAppManager
 	{
 		if (!_ParentApplication.f_IsEmpty() && !mp_pThis->mp_Applications.f_FindEqual(_ParentApplication))
 			return fg_Format("Parent application '{}' does not exist", _ParentApplication);
+
+		if (auto *pParent = mp_pThis->mp_Applications.f_FindEqual(_ParentApplication); pParent && f_ApplicationRemoteStorageEnvironment(**pParent))
+			return fg_Format("Parent application '{}' keeps its files in environment-managed storage", _ParentApplication);
+		else if (pParent && (*pParent)->f_IsChildApp() && !(*pParent)->m_pParentApplication)
+			return fg_Format("The parent of application '{}' does not exist", _ParentApplication);
+
+		return {};
+	}
+
+	EEnvironmentSetting CAppManagerActor::CEnvironmentManager::fsp_VMBundleSettings(CEnvironmentSettings const &_Settings)
+	{
+		// Treat a parent change as a possible bundle change, even if the image name stays the same.
+		if (_Settings.f_Traits().m_bHasMachineBundle)
+			return EEnvironmentSetting_VMImage | EEnvironmentSetting_ParentApplication;
+
+		return EEnvironmentSetting_VMImage;
+	}
+
+	auto CAppManagerActor::CEnvironmentManager::fp_CheckSettingsChangeState(CEnvironment const &_Environment, CEnvironmentSettings const &_NewSettings, EEnvironmentSetting _ChangedSettings)
+		-> CStr
+	{
+		// The deletion would continue in the storage of the new parent, which can hold the data of an earlier environment with this name
+		if ((_ChangedSettings & EEnvironmentSetting_ParentApplication) && _Environment.m_bDataRemovalStarted)
+			return fg_Format("The data of environment '{}' is being deleted. Remove the environment with --delete-application-data to finish that.", _Environment.m_Name);
+
+		if ((_ChangedSettings & (EEnvironmentSetting_VMImage | EEnvironmentSetting_ParentApplication)))
+		{
+			if (CStr Sharing = fp_FindEnvironmentSharingVMImage(_Environment.m_Name, _NewSettings); !Sharing.f_IsEmpty())
+				return fg_Format("VM image '{}' is used by environment '{}'", _NewSettings.m_VMImage, Sharing);
+		}
+
+		// Refuse a bundle change while the environment still uses its current image. The sharing check follows its configured image.
+		if
+		(
+			(_ChangedSettings & fsp_VMBundleSettings(_NewSettings))
+			&& (_Environment.f_IsStarted() || _Environment.m_bStarting || _Environment.m_bStopping || _Environment.m_bWindowOpen || _Environment.m_Actor)
+		)
+		{
+			return "Stop the environment before changing its VM image or parent application";
+		}
+
+		if (_ChangedSettings & EEnvironmentSetting_Type)
+			return "Remove and add the environment to change its type";
 
 		return {};
 	}
@@ -108,6 +162,12 @@ namespace NMib::NCloud::NAppManager
 
 		auto pEnvironment = *pFindEnvironment;
 
+		if (pEnvironment->m_bRemoving)
+			co_return Auditor.f_Exception(fg_Format("Environment '{}' is being added or removed", _Name));
+
+		if (pEnvironment->m_Settings.m_Type != Access.m_QueriedType)
+			co_return Auditor.f_Exception(fg_Format("Environment '{}' was replaced while its settings changed", _Name));
+
 		// Recheck whether the change would enable automatic start because permissions may have been checked before another command disabled
 		// it.
 		if (Access.m_bRequestsAutoStart && !Access.m_bEnablesAutoStart && !pEnvironment->m_Settings.m_bAutoStart)
@@ -116,6 +176,9 @@ namespace NMib::NCloud::NAppManager
 		auto OldSettings = pEnvironment->m_Settings;
 		auto NewSettings = OldSettings;
 		NewSettings.f_ApplySettings(_ChangedSettings, _Settings);
+
+		if (NewSettings.m_AgentApplication.f_IsEmpty() && NewSettings.f_Traits().m_bRunsInGuest)
+			NewSettings.m_AgentApplication = "SelfUpdate.{}"_f << NewSettings.f_Traits().m_GuestPlatform;
 
 		{
 			CStr Error;
@@ -179,7 +242,24 @@ namespace NMib::NCloud::NAppManager
 				co_return Auditor.f_Exception(Error);
 		}
 
+		if (ChangedSettings & (EEnvironmentSetting_ParentApplication | EEnvironmentSetting_AgentApplication))
+		{
+			if (CStr Error = fp_CheckEnvironmentAccounts(NewSettings); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
+		}
+
+		if (CStr Error = fp_CheckSettingsChangeState(*pEnvironment, NewSettings, ChangedSettings); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
+
 		pEnvironment->m_Settings = NewSettings;
+
+		// Clear the saved launch ID and agent fingerprint when changing bundles so setup cannot reuse the previous bundle’s recorded agent identity.
+		if (ChangedSettings & fsp_VMBundleSettings(NewSettings))
+		{
+			pEnvironment->m_LaunchID = {};
+			pEnvironment->m_InstanceState.m_VMAgentLaunchID = {};
+			pEnvironment->m_InstanceState.m_VMAgentFingerprint = {};
+		}
 
 		// Queue configuration before saving so host-dispatched launches and update scripts can wait for the required packages. Keep the
 		// request even if persistence fails because the new settings are already in memory.
@@ -196,6 +276,9 @@ namespace NMib::NCloud::NAppManager
 			co_return Auditor.f_Exception(fg_Format("Failed to save environment state: {}", SaveResult.f_GetExceptionStr()));
 
 		_fOnInfo("Environment settings were successfully changed");
+		if (ChangedSettings & EEnvironmentSetting_VMDataDiskGB)
+			_fOnInfo("The data disk size only applies to a data disk that doesn't exist yet");
+
 		Auditor.f_Info(fg_Format("Updated settings for environment '{}'", _Name));
 
 		if (!mp_pThis->mp_Shutdown.f_IsShuttingDown())

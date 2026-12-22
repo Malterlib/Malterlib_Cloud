@@ -41,7 +41,8 @@ namespace NMib::NCloud::NAppManager
 		if (!pEnvironment)
 			return;
 
-		--((*pEnvironment).*mp_pCount);
+		if (--((*pEnvironment).*mp_pCount) == 0 && mp_pCount == &CEnvironment::m_nHostStagings)
+			pEnvironment->f_ResolveHostStagingWaits();
 	}
 
 	CEnvironmentLease CEnvironment::f_HoldForInstall()
@@ -49,9 +50,29 @@ namespace NMib::NCloud::NAppManager
 		return CEnvironmentLease(*this, &CEnvironment::m_nPendingInstalls);
 	}
 
+	CEnvironmentLease CEnvironment::f_HoldForInstallGuestWait()
+	{
+		return CEnvironmentLease(*this, &CEnvironment::m_nPendingInstallGuestWaits);
+	}
+
+	CEnvironmentLease CEnvironment::f_HoldForHostStaging()
+	{
+		return CEnvironmentLease(*this, &CEnvironment::m_nHostStagings);
+	}
+
+	CEnvironmentLease CEnvironment::f_HoldForFileApply()
+	{
+		return CEnvironmentLease(*this, &CEnvironment::m_nFileApplies);
+	}
+
 	CEnvironmentLease CEnvironment::f_HoldForScript()
 	{
 		return CEnvironmentLease(*this, &CEnvironment::m_nRunningScripts);
+	}
+
+	CEnvironmentLease CEnvironment::f_HoldForStorageRemoval()
+	{
+		return CEnvironmentLease(*this, &CEnvironment::m_nStorageRemovals);
 	}
 
 	CEnvironmentLease CEnvironment::f_HoldForStopWait()
@@ -67,5 +88,10 @@ namespace NMib::NCloud::NAppManager
 	CEnvironmentLease CEnvironment::f_CloseGuestWork()
 	{
 		return CEnvironmentLease(*this, &CEnvironment::m_nGuestWorkClosed);
+	}
+
+	CEnvironmentLease CEnvironment::f_CloseGuestWorkWhileStopped()
+	{
+		return CEnvironmentLease(*this, &CEnvironment::m_nStoppedGuestWorkClosed);
 	}
 }

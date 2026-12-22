@@ -40,7 +40,8 @@ namespace NMib::NCloud::NAppManager
 		if (_NewSettings.m_RunAsUser.f_IsEmpty() && f_FindApplicationWithAccount(_NewSettings.m_ParentApplication).f_IsEmpty())
 			return {};
 
-		// The application can be one that is added again after its directory remained
+		// The application can be one that is added again after its directory remained. The files of an application in a guest are not in that directory.
+		bool bOnHost = !f_LaunchEnvironmentRemoteStorage(_NewSettings.m_LaunchEnvironment);
 		CStr Directory = mp_pThis->mp_State.m_RootDirectory / "App";
 		if (!_NewSettings.m_ParentApplication.f_IsEmpty())
 			Directory = Directory / _NewSettings.m_ParentApplication;
@@ -52,18 +53,61 @@ namespace NMib::NCloud::NAppManager
 					return true;
 
 				auto pUsedApplication = fp_FindInstalledOrAddingApplication(_UsedApplication);
-				return pUsedApplication && fsp_IsInDirectory(pUsedApplication->f_GetDirectory(), Directory);
+				return bOnHost && pUsedApplication && fsp_IsInDirectory(pUsedApplication->f_GetDirectory(), Directory);
 			}
 		;
+
+		CStr BundlePrefix = Directory.f_LowerCase() + "/";
+		for (auto &Bundle : m_CreatingVMImageBundles)
+		{
+			if (bOnHost && Bundle.f_StartsWith(BundlePrefix))
+				return "A VM image is being created in the directory of the application, which therefore cannot run as its own user";
+		}
 
 		for (auto &pEnvironment : m_Environments)
 		{
 			auto &Settings = pEnvironment->m_Settings;
-			if (fInDirectoryTree(Settings.m_ParentApplication) || fInDirectoryTree(Settings.m_AgentApplication))
+			bool bUsed = fInDirectoryTree(Settings.m_ParentApplication);
+			for (auto &AgentApplication : fp_AgentApplicationNames(Settings.m_AgentApplication))
+				bUsed = bUsed || fInDirectoryTree(AgentApplication);
+
+			// The new settings can make the application the source that the alias finds
+			if (_NewSettings.m_bSelfUpdateSource && Settings.m_AgentApplication == CStr("SelfUpdate.{}"_f << DMalterlibCloudPlatform))
+			{
+				auto pAgentApplication = fp_FindAgentApplication(Settings.m_AgentApplication);
+				bUsed = bUsed || !pAgentApplication || pAgentApplication->m_Settings.m_bSelfUpdateSource;
+			}
+
+			if (bUsed)
 				return fg_Format("Environment '{}' uses the directory of the application, which therefore cannot run as its own user", pEnvironment->m_Name);
 		}
 
 		return {};
+	}
+
+	// The applications that an agent name selects now, or can select once the applications that are being added are installed
+	TCVector<CStr> CAppManagerActor::CEnvironmentManager::fp_AgentApplicationNames(CStr const &_AgentApplication)
+	{
+		if (_AgentApplication.f_IsEmpty())
+			return {};
+
+		TCVector<CStr> Names = {_AgentApplication};
+		auto pAgentApplication = fp_FindAgentApplication(_AgentApplication);
+		if (pAgentApplication)
+			Names.f_Insert(pAgentApplication->m_Name);
+
+		// An installed distribution goes before a self-update source
+		bool bCanSelectSource = !pAgentApplication || pAgentApplication->m_Settings.m_bSelfUpdateSource;
+		if (bCanSelectSource && _AgentApplication == CStr("SelfUpdate.{}"_f << DMalterlibCloudPlatform))
+		{
+			for (auto &pAdding : mp_pThis->mp_AddingApplications)
+			{
+				if (pAdding->m_Settings.m_bSelfUpdateSource)
+					Names.f_Insert(pAdding->m_Name);
+			}
+		}
+
+		return Names;
 	}
 
 	// Keep the storage and the agent files of environments outside directories assigned to configured application accounts.
@@ -76,8 +120,12 @@ namespace NMib::NCloud::NAppManager
 			;
 		}
 
-		if (CStr Application = f_FindApplicationWithAccount(_Settings.m_AgentApplication); !Application.f_IsEmpty())
-			return "Environments cannot run their agent from the directory of application '{}', which runs as its own user, since that account could replace the agent"_f << Application;
+		// Check the parent of the aliased self-update source because its run-as account can own the source directory.
+		for (auto &AgentApplication : fp_AgentApplicationNames(_Settings.m_AgentApplication))
+		{
+			if (CStr Application = f_FindApplicationWithAccount(AgentApplication); !Application.f_IsEmpty())
+				return "Environments cannot run their agent from the directory of application '{}', which runs as its own user, since that account could replace the agent"_f << Application;
+		}
 
 		return {};
 	}
@@ -134,7 +182,7 @@ namespace NMib::NCloud::NAppManager
 		{
 			for (auto &pOther : *pApplications)
 			{
-				if (fHasAccount(pOther) && fsp_IsInDirectory(Directory, pOther->f_GetDirectory()))
+				if (fHasAccount(pOther) && fsp_IsInDirectory(Directory, pOther->f_GetDirectory()) && (pOther == pUsedApplication || !f_ApplicationRemoteStorageEnvironment(*pOther)))
 					return pOther->m_Name;
 			}
 		}
@@ -189,6 +237,92 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+	bool CAppManagerActor::CEnvironmentManager::fp_EnvironmentUsesRemoteStorage(CEnvironment const &_Environment)
+	{
+		return _Environment.m_Settings.f_Traits().m_bRunsInGuest;
+	}
+
+	// Each VM image bundle includes a writable boot disk. Reserve it for one environment.
+	CStr CAppManagerActor::CEnvironmentManager::fp_FindEnvironmentSharingVMImage(CStr const &_Name, CEnvironmentSettings const &_Settings)
+	{
+		if (!_Settings.f_Traits().m_bHasMachineBundle)
+			return {};
+
+		for (auto &pEnvironment : m_Environments)
+		{
+			if (pEnvironment->m_Name == _Name || !pEnvironment->m_Settings.f_Traits().m_bHasMachineBundle)
+				continue;
+
+			// Compare image names without case within the configured parent because those names become bundle paths.
+			if (pEnvironment->m_Settings.m_VMImage.f_CmpNoCase(_Settings.m_VMImage) == 0 && pEnvironment->m_Settings.m_ParentApplication == _Settings.m_ParentApplication)
+				return pEnvironment->m_Name;
+		}
+
+		return {};
+	}
+
+	// Compare guest application names without case because different spellings can resolve to the same storage directory.
+	CStr CAppManagerActor::CEnvironmentManager::f_FindApplicationSharingEnvironmentStorage(CStr const &_Name, CApplicationSettings const &_Settings)
+	{
+		auto pEnvironment = f_LaunchEnvironmentRemoteStorage(_Settings.m_LaunchEnvironment);
+		if (!pEnvironment)
+			return {};
+
+		for (auto *pApplications : {&mp_pThis->mp_Applications, &mp_pThis->mp_AddingApplicationsInStorage})
+		{
+			for (auto &pApplication : *pApplications)
+			{
+				if (pApplication->m_Name != _Name && pApplication->m_Name.f_CmpNoCase(_Name) == 0 && f_ApplicationRemoteStorageEnvironment(*pApplication) == pEnvironment)
+					return pApplication->m_Name;
+			}
+		}
+
+		return {};
+	}
+
+	CStr CAppManagerActor::CEnvironmentManager::f_CheckApplicationEncryptionStorage(CApplication const &_Application)
+	{
+		auto pEnvironment = f_ApplicationRemoteStorageEnvironment(_Application);
+		if (!pEnvironment || _Application.m_Settings.m_EncryptionStorage.f_IsEmpty())
+			return {};
+
+		return "Remove the application's encryption setting to use environment-managed storage in '{}'."_f << pEnvironment->m_Name;
+	}
+
+	CStr CAppManagerActor::CEnvironmentManager::f_CheckParentApplicationStorage(CApplicationSettings const &_Settings)
+	{
+		if (_Settings.m_ParentApplication.f_IsEmpty())
+			return {};
+
+		if (f_LaunchEnvironmentRemoteStorage(_Settings.m_LaunchEnvironment))
+			return "Applications in environment-managed storage cannot have a parent application";
+
+		if (auto *pParent = mp_pThis->mp_Applications.f_FindEqual(_Settings.m_ParentApplication); pParent && f_ApplicationRemoteStorageEnvironment(**pParent))
+			return fg_Format("Parent application '{}' keeps its files in environment-managed storage", _Settings.m_ParentApplication);
+
+		return {};
+	}
+
+	auto CAppManagerActor::CEnvironmentManager::f_ApplicationRemoteStorageEnvironment(CApplication const &_Application) -> TCSharedPointer<CEnvironment>
+	{
+		return f_LaunchEnvironmentRemoteStorage(_Application.m_Settings.m_LaunchEnvironment);
+	}
+
+	auto CAppManagerActor::CEnvironmentManager::f_LaunchEnvironmentRemoteStorage(CStr const &_LaunchEnvironment) -> TCSharedPointer<CEnvironment>
+	{
+		if (_LaunchEnvironment.f_IsEmpty())
+			return {};
+
+		auto *pFindEnvironment = m_Environments.f_FindEqual(_LaunchEnvironment);
+		if (!pFindEnvironment)
+			return {};
+
+		if (!fp_EnvironmentUsesRemoteStorage(**pFindEnvironment))
+			return {};
+
+		return *pFindEnvironment;
+	}
+
 	bool CAppManagerActor::CEnvironmentManager::f_EnvironmentStorageReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity)
 	{
 		if (_Environment.m_Settings.m_ParentApplication.f_IsEmpty())
@@ -217,5 +351,17 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		return true;
+	}
+
+	// Refuse staging while the parent is unmounted or closing. Otherwise writes can reach the unencrypted mount point and cleanup can miss
+	// the files.
+	CStr CAppManagerActor::CEnvironmentManager::f_CheckEnvironmentStagingStorage(CEnvironment const &_Environment)
+	{
+		CStr Error;
+		CAppManagerInterface::EStatusSeverity Severity;
+		if (!f_EnvironmentStorageReady(_Environment, Error, Severity))
+			return "The storage of environment '{}' is unavailable: {}"_f << _Environment.m_Name << Error;
+
+		return {};
 	}
 }

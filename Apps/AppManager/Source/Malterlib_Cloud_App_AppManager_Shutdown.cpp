@@ -31,12 +31,22 @@ namespace NMib::NCloud::NAppManager
 	{
 		mp_Budget = _Budget;
 		mp_Stopwatch.f_Start();
+
+		mp_Launcher(&CProcessLauncherActor::f_SetShortCommandDeadline, mp_Stopwatch, fp_ForceStopDeadline())
+			> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to set the deadline of commands at shutdown")
+		;
 	}
 
 	void CShutdownController::f_EndLaunches()
 	{
 		mp_bRefusesLaunches = true;
 		mp_Launcher(&CProcessLauncherActor::f_EndLaunches) > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end the process launches at shutdown");
+	}
+
+	// Force-stops can still need short commands. End them after the force-stop waits.
+	void CShutdownController::f_EndShortCommands()
+	{
+		mp_Launcher(&CProcessLauncherActor::f_EndShortCommands) > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end the commands at shutdown");
 	}
 
 	// Abort currently registered work. Callers must check f_RefusesLaunches before starting work that would register after this pass.

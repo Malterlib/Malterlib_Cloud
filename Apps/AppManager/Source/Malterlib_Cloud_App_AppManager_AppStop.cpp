@@ -102,7 +102,8 @@ namespace NMib::NCloud::NAppManager
 		// End application startup waits, version requests and notification waits. Subscribers still receive notifications in order.
 		mp_Shutdown.f_EndWaits();
 
-		// Close admission to new agent updates at shutdown. Environment stops end the updates that run.
+		// Close admission to new guest work at shutdown. Environment stops end work inside the guest, while storage close can still need to
+		// wait for host staging writes.
 		mp_pEnvironmentManager->f_CloseGuestWorkAtShutdown();
 
 		for (auto &Download : mp_Downloads)
@@ -284,11 +285,35 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	TCFuture<void> CAppManagerActor::fsp_DestroyLaunch(TCActor<CProcessLaunchActor> _Launch)
+	// Cancel both sides of staging before disconnecting. Cleanup of guest files needs the agent connection while it is available.
+	TCFuture<void> CAppManagerActor::fp_Destroy_AbortStages()
 	{
-		co_await _Launch(&CProcessLaunchActor::f_TerminateProcessTree).f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to terminate the process tree of a launch");
+		CLogError LogError("Malterlib/Cloud/AppManager");
 
-		co_await fg_Move(_Launch).f_Destroy();
+		TCFutureVector<void> Destroys;
+
+		for (auto &pUpdateWeak : mp_RunningUpdates)
+		{
+			auto pUpdate = pUpdateWeak.f_Lock();
+			if (!pUpdate)
+				continue;
+
+			if (!pUpdate->m_fStageFinish.f_IsEmpty())
+				fg_Move(pUpdate->m_fStageFinish).f_Destroy() > Destroys;
+
+			if (pUpdate->m_StageSend)
+				fg_Move(pUpdate->m_StageSend).f_Destroy() > Destroys;
+
+			if (pUpdate->m_AgentStageCleanup)
+				fg_Exchange(pUpdate->m_AgentStageCleanup, nullptr)->f_Destroy() > Destroys;
+		}
+
+		if (mp_pEnvironmentAgent)
+			mp_pEnvironmentAgent->f_DestroyStageReceives(Destroys);
+
+		co_await fg_AllDone(Destroys).f_Timeout(mp_Shutdown.f_GracefulTimeLeft(), "Timed out destroying pending application stage transfers").f_Wrap()
+			> LogError.f_Warning("Failed to destroy pending application stage transfers")
+		;
 
 		co_return {};
 	}
@@ -296,6 +321,15 @@ namespace NMib::NCloud::NAppManager
 	TCFuture<void> CAppManagerActor::fsp_TerminateLaunch(TCActor<CProcessLaunchActor> _Launch)
 	{
 		co_await _Launch(&CProcessLaunchActor::f_TerminateProcessTree);
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::fsp_DestroyLaunch(TCActor<CProcessLaunchActor> _Launch)
+	{
+		co_await _Launch(&CProcessLaunchActor::f_TerminateProcessTree).f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to terminate the process tree of a launch");
+
+		co_await fg_Move(_Launch).f_Destroy();
 
 		co_return {};
 	}
@@ -380,7 +414,8 @@ namespace NMib::NCloud::NAppManager
 		mp_Shutdown.f_AbortWork();
 		mp_Shutdown.f_EndLaunches();
 
-		// Abort starts before any direct-destroy wait. A start waiting before launch has no running instance for the force-stop pass to find.
+		// Abort VM starts before any direct-destroy wait. A start waiting before boot has no running instance for the force-stop pass to
+		// find.
 		mp_pEnvironmentManager->f_AbortStarts();
 
 		co_await mp_pHostMonitor->f_CancelScheduledReboot();
@@ -394,9 +429,14 @@ namespace NMib::NCloud::NAppManager
 
 		co_await mp_pRebootPrevention->f_Destroy();
 
+		co_await fp_Destroy_AbortStages();
+
 		co_await fp_Destroy_ForceStop();
 
 		co_await CDistributedAppActor::fp_Destroy();
+
+		if (mp_pEnvironmentAgent)
+			co_await mp_pEnvironmentAgent->f_DestroyHostSocketForwarder();
 
 		co_return {};
 	}

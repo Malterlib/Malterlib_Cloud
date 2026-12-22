@@ -30,6 +30,7 @@ namespace NMib::NCloud::NAppManager
 		co_return co_await m_pThis->mp_pEnvironmentManager->f_RemoveEnvironment
 			(
 				_Name
+				, false
 				, [](CStr const &_Info)
 				{
 					DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Environment Remove: {}", _Info);

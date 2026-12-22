@@ -196,7 +196,7 @@ namespace NMib::NCloud::NAppManager
 			{
 				"Names"_o= _o["--launch-environment"]
 				, "Type"_o= ""
-				, "Description"_o= "Launch the application inside the named environment managed by this AppManager.\n"
+				, "Description"_o= "Launch the application inside the named environment (a virtual machine managed by this AppManager).\n"
 				"Set to an empty string to launch directly on the host (the default). See --environment-add."
 			}
 		;
@@ -796,6 +796,14 @@ namespace NMib::NCloud::NAppManager
 							, "Description"_o= "Force removal when a launch, update or other operation is stuck.\n"
 							"AppManager cancels pending launches and proceeds without waiting for the operation.\n"
 							"File work already in progress can continue after removal."
+						}
+						, "DeleteApplicationData?"_o=
+						{
+							"Names"_o= _o["--delete-application-data"]
+							, "Type"_o= false
+							, "Description"_o= "Delete the files of the application in the storage its launch environment manages.\n"
+							"Without it the environment keeps them, and an application added later with the same name\n"
+							"needs --force-install, which reuses them. Files in host storage are always kept."
 						}
 					}
 				}

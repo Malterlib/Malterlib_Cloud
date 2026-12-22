@@ -419,6 +419,8 @@ namespace NMib::NCloud::NAppManager
 			if (!pUpdate || !pUpdate->m_pApplication->f_IsRemoving())
 				continue;
 
+			pUpdate->f_AbortStageTransfer();
+
 			// The new version must not start on data that is not migrated when the parent is added again or the AppManager restarts
 			if (pUpdate->m_bMigrationPending && !pUpdate->m_pApplication->m_bDeleted)
 			{

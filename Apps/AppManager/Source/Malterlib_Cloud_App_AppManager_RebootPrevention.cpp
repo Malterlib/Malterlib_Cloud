@@ -131,7 +131,7 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
-		Application.m_PreventRebootSensorFlags = Prevented;
+		fsp_SetApplicationFlags(Application, Prevented);
 	}
 
 	// Change the watch flags and their per-host counts together so clearing one sensor leaves any other sensor's contribution in place.
@@ -173,6 +173,12 @@ namespace NMib::NCloud::NAppManager
 		}
 	}
 
+	void CAppManagerActor::CRebootPreventionTracker::fsp_SetApplicationFlags(CApplication &_Application, CDistributedAppSensorReporter::ESensorInfoFlag _Prevented)
+	{
+		_Application.m_PreventRebootSensorFlags = _Prevented;
+		_Application.m_PreventRebootDeferral.f_Update(fg_IsSet(_Prevented, CDistributedAppSensorReporter::ESensorInfoFlag::mc_AllPreventRebootFlags), CAppManagerGuestDeferral::fs_Now());
+	}
+
 	void CAppManagerActor::CRebootPreventionTracker::fp_UpdateWatchFlags(CDistributedAppSensorReporter::CSensorInfoKey const &_Key, CWatch &_Watch, NTime::CTime const &_Now)
 	{
 		if (!_Watch.m_LastReading)
@@ -211,6 +217,17 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		fp_SetWatchFlags(_Key, _Watch, Prevented);
+	}
+
+	bool CAppManagerActor::CRebootPreventionTracker::f_ApplicationPreventsReboot(CApplication const &_Application, fp64 _Now)
+	{
+		if (!fg_IsSet(_Application.m_PreventRebootSensorFlags, CDistributedAppSensorReporter::ESensorInfoFlag::mc_AllPreventRebootFlags))
+			return false;
+
+		if (!mp_pThis->mp_pEnvironmentManager->f_ApplicationRunsInGuest(_Application))
+			return true;
+
+		return _Application.m_PreventRebootDeferral.f_Defers(_Now);
 	}
 
 	TCFuture<void> CAppManagerActor::CRebootPreventionTracker::f_WatchSensor(TCSharedPointer<CApplication> _pApplication, CDistributedAppSensorReporter::CSensorInfo _SensorInfo)
@@ -318,22 +335,33 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	TCFuture<bool> CAppManagerActor::CRebootPreventionTracker::f_CheckAndLog(CCheckParams _Params)
+	auto CAppManagerActor::CRebootPreventionTracker::f_CheckAndLog(CCheckParams _Params) -> TCFuture<EPreventedReboot>
 	{
 		CStr PreventRebootDescription;
 		bool bPreventReboot = false;
+		bool bHostPreventsReboot = false;
+		fp64 Now = CAppManagerGuestDeferral::fs_Now();
 
 		for (auto &pApplication : mp_pThis->mp_Applications)
 		{
 			auto &Application = *pApplication;
 
+			bool bGuest = mp_pThis->mp_pEnvironmentManager->f_ApplicationRunsInGuest(Application);
+
+			// Treat a stop waiting only for guests as guest work even if its application entry is on the host.
 			if (Application.f_IsInProgress())
 			{
-				fg_AddStrSep(PreventRebootDescription, "    Operation in progress ({}): {}"_f << Application.m_Name << Application.f_InProgressDescription(), "\n");
-				bPreventReboot = true;
+				bool bGuestWait = Application.f_InProgressWaitsOnlyForGuest();
+				if (!(bGuestWait && _Params.m_bIgnoreGuestDeferrals) || Application.m_bUpdateHoldsReboot)
+				{
+					fg_AddStrSep(PreventRebootDescription, "    Operation in progress ({}): {}"_f << Application.m_Name << Application.f_InProgressDescription(), "\n");
+					bPreventReboot = true;
+					if (!bGuestWait)
+						bHostPreventsReboot = true;
+				}
 			}
 
-			if (fg_IsSet(Application.m_PreventRebootSensorFlags, CDistributedAppSensorReporter::ESensorInfoFlag::mc_AllPreventRebootFlags))
+			if (f_ApplicationPreventsReboot(Application, Now) && !(bGuest && _Params.m_bIgnoreGuestDeferrals))
 			{
 				fg_AddStrSep
 					(
@@ -343,6 +371,8 @@ namespace NMib::NCloud::NAppManager
 					)
 				;
 				bPreventReboot = true;
+				if (!bGuest)
+					bHostPreventsReboot = true;
 			}
 		}
 
@@ -350,16 +380,52 @@ namespace NMib::NCloud::NAppManager
 		{
 			fg_AddStrSep(PreventRebootDescription, "    OS dependency installations in progress: {}"_f << mp_pThis->mp_nOSDependencyInstalls, "\n");
 			bPreventReboot = true;
+			bHostPreventsReboot = true;
 		}
 
 		for (auto &pEnvironment : mp_pThis->mp_pEnvironmentManager->m_Environments)
 		{
 			auto &Environment = *pEnvironment;
-			if (Environment.m_AgentUpdateInProgress.f_IsEmpty())
+
+			// An add downloads before it counts as a pending install
+			if (Environment.m_nHostStagings)
+			{
+				fg_AddStrSep(PreventRebootDescription, "    Application files being prepared ({}): {}"_f << Environment.m_Name << Environment.m_nHostStagings, "\n");
+				bPreventReboot = true;
+				bHostPreventsReboot = true;
+			}
+
+			// Files being replaced in a guest hold a reboot also after the guest deadline. Their own limit applies instead of the one for host work.
+			if (Environment.m_nFileApplies)
+			{
+				fg_AddStrSep(PreventRebootDescription, "    Application files being replaced ({}): {}"_f << Environment.m_Name << Environment.m_nFileApplies, "\n");
+				bPreventReboot = true;
+			}
+
+			// An add appears in the application list only after installation, so pending installs need a separate check.
+			if (Environment.m_nPendingInstalls)
+			{
+				bool bGuestWait = Environment.m_nPendingInstalls <= Environment.m_nPendingInstallGuestWaits;
+				if (!(bGuestWait && _Params.m_bIgnoreGuestDeferrals))
+				{
+					fg_AddStrSep(PreventRebootDescription, "    Applications being installed ({}): {}"_f << Environment.m_Name << Environment.m_nPendingInstalls, "\n");
+					bPreventReboot = true;
+					if (!bGuestWait)
+						bHostPreventsReboot = true;
+				}
+			}
+
+			if (!Environment.f_AgentUpdateDefers())
+				continue;
+
+			bool bGuest = Environment.m_Settings.f_Traits().m_bRunsInGuest;
+			if (bGuest && _Params.m_bIgnoreGuestDeferrals)
 				continue;
 
 			fg_AddStrSep(PreventRebootDescription, "    Environment update in progress ({}): {}"_f << Environment.m_Name << Environment.m_AgentUpdateInProgress, "\n");
 			bPreventReboot = true;
+			if (!bGuest)
+				bHostPreventsReboot = true;
 		}
 
 		if (PreventRebootDescription != mp_LastDescription)
@@ -377,6 +443,12 @@ namespace NMib::NCloud::NAppManager
 		if (bPreventReboot && _Params.m_bErrorOnPreventReboot)
 			co_return DMibErrorInstance("Prevented reboot:\n{}"_f << PreventRebootDescription);
 
-		co_return bPreventReboot;
+		if (bHostPreventsReboot)
+			co_return EPreventedReboot::mc_Host;
+
+		if (bPreventReboot)
+			co_return EPreventedReboot::mc_GuestDeferrals;
+
+		co_return EPreventedReboot::mc_None;
 	}
 }

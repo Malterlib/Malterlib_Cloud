@@ -280,6 +280,7 @@ namespace NMib::NCloud::NAppManager
 			, CVersionManager::CVersionIDAndPlatform _PreviousVersionID
 			, CVersionManager::CVersionInformation _PreviousVersionInformation
 			, fp64 _TimeSinceUpdateStart
+			, bool _bOperationWaits
 		)
 		-> TCFuture<void>
 	{
@@ -296,18 +297,22 @@ namespace NMib::NCloud::NAppManager
 		CAppManagerEnvironmentInterface::CEnvironmentScript EnvironmentScript;
 		EnvironmentScript.m_Description = fg_Format("{}/{}", _pApplication->m_Name, _pApplication->m_Settings.m_UpdateScripts.f_GetName(_Script));
 		EnvironmentScript.m_Script = Script;
+		EnvironmentScript.m_Application = _pApplication->m_Name;
 		EnvironmentScript.m_Parameter = _Param;
 
 		auto &Environment = EnvironmentScript.m_Environment;
 
-		EnvironmentScript.m_Directory = _pApplication->f_GetDirectory();
+		if (!mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(*_pApplication))
+		{
+			EnvironmentScript.m_Directory = _pApplication->f_GetDirectory();
 
-		Environment["HOME"] = _pApplication->f_GetDirectory() + "/.home";
-		Environment["TMPDIR"] = _pApplication->f_GetDirectory() + "/.tmp";
+			Environment["HOME"] = _pApplication->f_GetDirectory() + "/.home";
+			Environment["TMPDIR"] = _pApplication->f_GetDirectory() + "/.tmp";
 #ifdef DPlatformFamily_Windows
-		Environment["TMP"] = _pApplication->f_GetDirectory() + "/.tmp";
-		Environment["TEMP"] = _pApplication->f_GetDirectory() + "/.tmp";
+			Environment["TMP"] = _pApplication->f_GetDirectory() + "/.tmp";
+			Environment["TEMP"] = _pApplication->f_GetDirectory() + "/.tmp";
 #endif
+		}
 
 		Environment["MalterlibCloud_TimeSinceStart"] = fg_Format("{fe1}", _TimeSinceUpdateStart);
 		Environment["MalterlibCloud_Application"] = _pApplication->m_Name;
@@ -384,6 +389,18 @@ namespace NMib::NCloud::NAppManager
 			if (pEnvironment->m_bStoppedManually)
 				co_return DMibErrorInstance("Cannot run update script: environment '{}' was stopped. Start it with --environment-start."_f << pEnvironment->m_Name);
 
+			// Treat scripts running in VMs as guest waits. Count them separately so idle checks still see them if the application operation ends
+			// first.
+			bool bGuestWait = _bOperationWaits && pEnvironment->m_Settings.f_Traits().m_bRunsInGuest;
+			if (bGuestWait)
+				++_pApplication->m_nGuestWaits;
+			auto EndGuestWait = g_OnScopeExit / [_pApplication, bGuestWait]
+				{
+					if (bGuestWait)
+						--_pApplication->m_nGuestWaits;
+				}
+			;
+
 			co_await mp_pEnvironmentManager->f_EnsureEnvironmentStarted(pEnvironment);
 
 			// Repeat the wait if a settings change queued a new configuration before the script could start.
@@ -393,7 +410,8 @@ namespace NMib::NCloud::NAppManager
 			}
 			while (pEnvironment->m_nPendingAgentConfigurations);
 
-			if (_pApplication->m_bDeleted)
+			// Recheck the application before sending a script. Forced removal can let a different application reuse the guest storage name.
+			if (_pApplication->f_IsRemoving() || fp_UpdateLostParent(*_pApplication))
 				co_return DMibErrorInstance("Cannot run update script: application '{}' was removed"_f << _pApplication->m_Name);
 
 			// The script can wait for the application, which only starts again after its update has ended

@@ -208,6 +208,9 @@ namespace NMib::NCloud::NAppManager
 				co_return Auditor.f_Exception(Error);
 		}
 
+		if (CStr Error = fp_ChangeSettings_CheckStorage(State); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
+
 #ifdef DPlatformFamily_Windows
 		if (!State.m_NewSettings.m_RunAsUser.f_IsEmpty() && ((State.m_ChangedSettings & EApplicationSetting_RunAsUser) || State.m_NewSettings.m_RunAsUserPassword.f_IsEmpty()))
 		{
@@ -359,6 +362,47 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+	// Keep installed files in their storage. A settings change can reuse host storage or the same guest, but cannot move files to another
+	// environment or to the host.
+	CStr CAppManagerActor::fp_ChangeSettings_CheckStorage(CChangeSettingsState const &_State)
+	{
+		auto &Application = *_State.m_pApplication;
+
+		if (_State.m_ChangedSettings & EApplicationSetting_LaunchEnvironment)
+		{
+			auto pOldStorage = mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(Application);
+			auto pNewStorage = mp_pEnvironmentManager->f_LaunchEnvironmentRemoteStorage(_State.m_NewSettings.m_LaunchEnvironment);
+			if (pOldStorage != pNewStorage)
+			{
+				if (pOldStorage)
+				{
+					return fg_Format
+						(
+							"Application '{}' keeps its files in the storage of environment '{}', so it cannot move out of it. Remove the application and add it "
+							"again with the new launch environment instead."
+							, Application.m_Name
+							, pOldStorage->m_Name
+						)
+					;
+				}
+
+				return fg_Format
+					(
+						"Environment '{}' keeps application files in storage it manages, so application '{}' cannot move into it from host storage. Remove the "
+						"application and add it again with the new launch environment instead."
+						, _State.m_NewSettings.m_LaunchEnvironment
+						, Application.m_Name
+					)
+				;
+			}
+		}
+
+		if (_State.m_ChangedSettings & (EApplicationSetting_LaunchEnvironment | EApplicationSetting_ParentApplication))
+			return mp_pEnvironmentManager->f_CheckParentApplicationStorage(_State.m_NewSettings);
+
+		return {};
+	}
+
 	TCFuture<void> CAppManagerActor::fp_ChangeSettings_ApplyWithoutRestart(TCSharedPointer<CChangeSettingsState> _pState)
 	{
 		auto &State = *_pState;
@@ -465,9 +509,18 @@ namespace NMib::NCloud::NAppManager
 				co_return Auditor.f_Exception(AccountError);
 		}
 
+		if (CStr StorageError = fp_ChangeSettings_CheckStorage(State); !StorageError.f_IsEmpty())
+			co_return Auditor.f_Exception(StorageError);
+
+		bool bCountedTowardHostLimits = fp_ApplicationCountsTowardHostLimits(*pApplication);
+
+		LaunchAgain.f_Clear();
 		pApplication->m_Settings = State.m_NewSettings;
 		if (State.m_ChangedSettings & (EApplicationSetting_VersionManagerApplication | EApplicationSetting_UpdateGroup | EApplicationSetting_AutoUpdate))
 			fp_OnAppUpdateInfoChange(pApplication);
+
+		if ((State.m_ChangedSettings & EApplicationSetting_LaunchEnvironment) && fp_ApplicationCountsTowardHostLimits(*pApplication) != bCountedTowardHostLimits)
+			fp_UpdateLimits();
 
 		fp_SendAppChange_AddedOrChanged(*pApplication);
 
@@ -498,13 +551,17 @@ namespace NMib::NCloud::NAppManager
 						, fOnInfo = State.m_Params.m_fOnInfo
 						, Directory = pApplication->f_GetDirectory()
 						, pUniqueUserGroup = mp_pUniqueUserGroup
+						, bRemoteStorage = (bool)mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(*pApplication)
 						, VersionInfo = pApplication->m_LastInstalledVersionInfo
 						, pAbort = mp_pAbortFileReplacements
 					]
-					() -> TCMap<CStr, CStr>
+					() -> TCOptional<TCMap<CStr, CStr>>
 					{
-						// After a crash between file replacement and the state save, VersionInfo still describes the previous files; packages are
-						// trusted, so granting the previous version's low-port executables to the new files is accepted.
+						// Let the agent apply account and ownership changes at the next launch. Saved settings can get ahead of guest
+						// ownership if startup is interrupted.
+						if (bRemoteStorage)
+							return {};
+
 						fsp_CreateApplicationUserGroup(NewSettings, fOnInfo, Directory / ".home", pUniqueUserGroup);
 						return fsp_UpdateApplicationFilePermissions
 							(
@@ -539,9 +596,9 @@ namespace NMib::NCloud::NAppManager
 			State.m_Params.m_fOnInfo("Application state successfully stored, so any changes will persist");
 
 		// Persist the pending capability list after the ownership pass because changing ownership can clear a grant.
-		if (pApplication->m_LowPortExecutablesToGrant != *Result)
+		if (*Result && pApplication->m_LowPortExecutablesToGrant != **Result)
 		{
-			pApplication->m_LowPortExecutablesToGrant = fg_Move(*Result);
+			pApplication->m_LowPortExecutablesToGrant = fg_Move(**Result);
 			co_await (fp_UpdateApplicationJson(pApplication) % "Failed to save application state" % Auditor);
 		}
 

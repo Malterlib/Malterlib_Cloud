@@ -71,10 +71,69 @@ namespace NMib::NCloud::NAppManager
 		co_return fg_Move(*Result);
 	}
 
+	// At launch, limit the command timeout to the remaining shutdown time if a deadline is set. Request process-tree termination if the wait fails.
+	auto CProcessLauncherActor::f_LaunchShortCommand(CLaunch _Launch, fp64 _Timeout) -> TCFuture<CLaunchResult>
+	{
+		_Launch.m_Params.m_bCreateNewProcessGroup = true;
+
+		if (mp_DeadlineStart.f_IsValid())
+			_Timeout = fg_Min(_Timeout, fg_Max(mp_DeadlineSeconds - mp_DeadlineStart.f_GetTime(), fp64(0.001)));
+
+		TCActor<CProcessLaunchActor> LaunchActor = fg_ConstructActor<CProcessLaunchActor>();
+
+		uint64 iLaunch = ++mp_iLaunch;
+		mp_ShortCommands[iLaunch] = LaunchActor;
+		auto RemoveLaunch = g_OnScopeExit / [this, iLaunch]
+			{
+				mp_ShortCommands.f_Remove(iLaunch);
+			}
+		;
+
+		CStr Command = _Launch.m_LogName;
+		auto Result = co_await LaunchActor(&CProcessLaunchActor::f_LaunchSimple, fg_Move(_Launch))
+			.f_Timeout(_Timeout, "Timed out after {} seconds running '{}'"_f << _Timeout << Command)
+			.f_Wrap()
+		;
+
+		if (!Result)
+			co_await fg_TempCopy(LaunchActor)(&CProcessLaunchActor::f_TerminateProcessTree).f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end a command that timed out");
+
+		co_await fsp_DestroyLaunch(fg_Move(LaunchActor));
+
+		if (!Result)
+			co_return Result.f_GetException();
+
+		co_return fg_Move(*Result);
+	}
+
+	TCFuture<void> CProcessLauncherActor::f_SetShortCommandDeadline(NTime::CStopwatch _Start, fp64 _Seconds)
+	{
+		mp_DeadlineStart = _Start;
+		mp_DeadlineSeconds = _Seconds;
+
+		co_return {};
+	}
+
+	TCFuture<void> CProcessLauncherActor::f_CheckLaunchesNotEnded()
+	{
+		if (mp_bLaunchesEnded)
+			co_return DMibErrorInstance("The AppManager is shutting down");
+
+		co_return {};
+	}
+
 	TCFuture<void> CProcessLauncherActor::f_EndLaunches()
 	{
 		mp_bLaunchesEnded = true;
 		fsp_TerminateProcessTrees(mp_LaunchesEndedAtShutdown);
+
+		co_return {};
+	}
+
+	// A short command started before shutdown can have a longer timeout. End remaining commands after the force-stop waits.
+	TCFuture<void> CProcessLauncherActor::f_EndShortCommands()
+	{
+		fsp_TerminateProcessTrees(mp_ShortCommands);
 
 		co_return {};
 	}
@@ -84,9 +143,12 @@ namespace NMib::NCloud::NAppManager
 		mp_bLaunchesEnded = true;
 
 		TCFutureVector<void> Destroys;
-		fsp_TerminateProcessTrees(mp_LaunchesEndedAtShutdown);
-		for (auto &LaunchActor : mp_LaunchesEndedAtShutdown)
-			fsp_DestroyLaunch(LaunchActor) > Destroys;
+		for (auto *pLaunchActors : {&mp_LaunchesEndedAtShutdown, &mp_ShortCommands})
+		{
+			fsp_TerminateProcessTrees(*pLaunchActors);
+			for (auto &LaunchActor : *pLaunchActors)
+				fsp_DestroyLaunch(LaunchActor) > Destroys;
+		}
 
 		co_await fg_AllDone(Destroys).f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to destroy the process launches");
 

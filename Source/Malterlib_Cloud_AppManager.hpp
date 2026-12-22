@@ -91,6 +91,13 @@ namespace NMib::NCloud
 	}
 
 	template <typename tf_CStream>
+	void CAppManagerInterface::CApplicationRemove::f_Stream(tf_CStream &_Stream)
+	{
+		if (_Stream.f_GetVersion() >= EProtocolVersion_AddLaunchEnvironment)
+			_Stream % m_bDeleteApplicationData;
+	}
+
+	template <typename tf_CStream>
 	void CAppManagerInterface::CApplicationInfo::f_Stream(tf_CStream &_Stream)
 	{
 		_Stream % m_Status;
@@ -210,6 +217,12 @@ namespace NMib::NCloud
 		_Stream % m_ParentApplication;
 		_Stream % m_AutoStart;
 
+		_Stream % m_VMImage;
+		_Stream % m_VMBackend;
+		_Stream % m_VMCPUCount;
+		_Stream % m_VMMemoryMB;
+		_Stream % m_VMDataDiskGB;
+
 		_Stream % m_OSDependencies;
 	}
 
@@ -225,7 +238,13 @@ namespace NMib::NCloud
 		_Stream % m_ParentApplication;
 		_Stream % m_bAutoStart;
 
+		_Stream % m_VMImage;
+		_Stream % m_VMBackend;
+		_Stream % m_VMCPUCount;
+		_Stream % m_VMMemoryMB;
+
 		_Stream % m_Applications;
+		_Stream % m_VMDataDiskGB;
 
 		_Stream % m_OSDependencies;
 	}

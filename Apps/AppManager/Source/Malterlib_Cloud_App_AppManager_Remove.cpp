@@ -9,12 +9,12 @@
 
 namespace NMib::NCloud::NAppManager
 {
-	NConcurrency::TCFuture<void> CAppManagerActor::CAppManagerInterfaceImplementation::f_Remove(NStr::CStr _Name)
+	NConcurrency::TCFuture<void> CAppManagerActor::CAppManagerInterfaceImplementation::f_Remove(NStr::CStr _Name, CApplicationRemove _Remove)
 	{
-		co_return co_await f_RemoveInternal(fg_Move(_Name), false);
+		co_return co_await f_RemoveInternal(fg_Move(_Name), fg_Move(_Remove), false);
 	}
 
-	NConcurrency::TCFuture<void> CAppManagerActor::CAppManagerInterfaceImplementation::f_RemoveInternal(NStr::CStr _Name, bool _bForce)
+	NConcurrency::TCFuture<void> CAppManagerActor::CAppManagerInterfaceImplementation::f_RemoveInternal(NStr::CStr _Name, CApplicationRemove _Remove, bool _bForce)
 	{
 		auto pThis = m_pThis;
 		auto Auditor = pThis->f_Auditor();
@@ -40,6 +40,27 @@ namespace NMib::NCloud::NAppManager
 			co_return Auditor.f_Exception(fg_Format("Cannot remove application '{}' because environment '{}' stores its data inside it", _Name, Environment));
 
 		auto pApplicationPtr = *pApplication;
+
+		TCSharedPointer<CEnvironment> pStopEnvironmentAfterRemoval;
+		umint nExplicitStartsBeforeRemoval = 0;
+		auto StopEnvironmentAfterRemoval = co_await fg_AsyncDestroy
+			(
+				[pThis, &pStopEnvironmentAfterRemoval, &nExplicitStartsBeforeRemoval]() -> TCFuture<void>
+				{
+					auto pEnvironment = fg_Move(pStopEnvironmentAfterRemoval);
+					umint nExplicitStarts = nExplicitStartsBeforeRemoval;
+
+					if (pEnvironment)
+					{
+						pThis->mp_pEnvironmentManager->f_StopEnvironmentAfterStorageRemoval(fg_Move(pEnvironment), nExplicitStarts)
+							> fg_LogError("Malterlib/Cloud/AppManager", "Failed to stop the environment after removing the application storage")
+						;
+					}
+
+					co_return {};
+				}
+			)
+		;
 
 		CActorSubscription InProgressScope;
 		if (!_bForce)
@@ -93,7 +114,12 @@ namespace NMib::NCloud::NAppManager
 			co_await pThis->fp_AbortWorkOfRemovedApplications(Stopped);
 		}
 
-		auto StopFuture = pApplicationPtr->f_Stop(EStopFlag_CloseEncryption);
+		// Save the launch block before deleting data. If deletion ends early, the application should not launch on its remaining files.
+		EStopFlag StopFlags = EStopFlag_CloseEncryption;
+		if (_Remove.m_bDeleteApplicationData && pThis->mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(*pApplicationPtr))
+			StopFlags |= EStopFlag_PreventLaunchUser;
+
+		auto StopFuture = pApplicationPtr->f_Stop(StopFlags);
 		if (_bForce)
 			StopFuture = fg_Move(StopFuture).f_Timeout(30.0, "Timed out stopping the application during forced removal");
 
@@ -191,6 +217,10 @@ namespace NMib::NCloud::NAppManager
 		if (AgentStopResult)
 			StopResult = fg_Move(AgentStopResult);
 
+		// The stop can have failed because the launch block was not saved, and the application must not launch on partially deleted files
+		if (_bForce && _Remove.m_bDeleteApplicationData)
+			co_await (pThis->fp_UpdateApplicationJson(pApplicationPtr) % "Failed to save that the application must not be launched" % Auditor);
+
 		pApplication = pThis->mp_Applications.f_FindEqual(_Name);
 		if (!pApplication || *pApplication != pApplicationPtr)
 			co_return Auditor.f_Exception(fg_Format("Application '{}' was removed while it stopped", _Name));
@@ -198,6 +228,47 @@ namespace NMib::NCloud::NAppManager
 		// Recheck that the application does not hold environment storage because a new environment can select it during the stop.
 		if (CStr Environment = pThis->mp_pEnvironmentManager->f_FindEnvironmentStoringDataInApplication(_Name); !Environment.f_IsEmpty())
 			co_return Auditor.f_Exception(fg_Format("Cannot remove application '{}' because environment '{}' stores its data inside it", _Name, Environment));
+
+		auto pRemoteStorageEnvironment = pThis->mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(*pApplicationPtr);
+
+		// Keep guest storage if the application may still be using it.
+		if (_Remove.m_bDeleteApplicationData && !StopResult && pRemoteStorageEnvironment)
+			co_return Auditor.f_Exception(fg_Format("Application '{}' did not stop, so it and its files in the environment storage are kept", _Name));
+
+		CStr StorageError;
+		if (_Remove.m_bDeleteApplicationData)
+		{
+			if (pRemoteStorageEnvironment)
+			{
+				pStopEnvironmentAfterRemoval = pRemoteStorageEnvironment;
+				nExplicitStartsBeforeRemoval = pRemoteStorageEnvironment->m_nExplicitStarts;
+			}
+
+			auto RemoveStorageResult = co_await pThis->mp_pEnvironmentManager->f_RemoveApplicationEnvironmentStorage(pApplicationPtr).f_Wrap();
+			if (!RemoveStorageResult && !_bForce)
+			{
+				co_return Auditor.f_Exception
+					(
+						fg_Format("Failed to remove the application storage in the environment, so application '{}' is kept for a retry: {}", _Name, RemoveStorageResult.f_GetExceptionStr())
+					)
+				;
+			}
+			else if (!RemoveStorageResult)
+			{
+				StorageError = fg_Format
+					(
+						"Application '{}' was removed, but it is not confirmed that its files in the environment were deleted: {}\n"
+						"To delete them, add an application with the same name with --force-install and remove it with --delete-application-data."
+						, _Name
+						, RemoveStorageResult.f_GetExceptionStr()
+					)
+				;
+			}
+		}
+
+		pApplication = pThis->mp_Applications.f_FindEqual(_Name);
+		if (!pApplication || *pApplication != pApplicationPtr)
+			co_return Auditor.f_Exception(fg_Format("Application '{}' was removed while its storage was removed", _Name));
 
 		// Tell the agent to stop a surviving process before a later add can reuse the name. A suspended stop can otherwise return after the
 		// old entry is gone.
@@ -242,12 +313,24 @@ namespace NMib::NCloud::NAppManager
 
 		auto SaveResult = co_await pThis->mp_State.m_StateDatabase.f_Save().f_Wrap();
 		if (!SaveResult)
-			co_return Auditor.f_Exception("Failed to save state: {}"_f << SaveResult.f_GetExceptionStr());
+		{
+			CStr Error = "Failed to save state: {}"_f << SaveResult.f_GetExceptionStr();
+			if (!StorageError.f_IsEmpty())
+				Error += "\n" + StorageError;
 
-		Auditor.f_Info(fg_Format("Removed application '{}'", _Name));
+			co_return Auditor.f_Exception(Error);
+		}
+
+		if (pRemoteStorageEnvironment && !_Remove.m_bDeleteApplicationData)
+			Auditor.f_Info(fg_Format("Removed application '{}' and kept its storage in environment '{}'", _Name, pRemoteStorageEnvironment->m_Name));
+		else
+			Auditor.f_Info(fg_Format("Removed application '{}'", _Name));
 
 		co_await fg_Move(DestroyInProgress);
 		co_await pThis->fp_SyncNotifications(_Name);
+
+		if (!StorageError.f_IsEmpty())
+			co_return Auditor.f_Exception(StorageError);
 
 		co_return {};
 	}
@@ -257,10 +340,32 @@ namespace NMib::NCloud::NAppManager
 		CStr ApplicationName = _Params["Name"].f_String();
 		bool bForce = _Params.f_GetMemberValue("Force", false).f_Boolean();
 
+		CAppManagerInterface::CApplicationRemove Remove;
+		Remove.m_bDeleteApplicationData = _Params.f_GetMemberValue("DeleteApplicationData", false).f_Boolean();
+
+		CStr KeptStorageEnvironment;
+		if (auto *pApplication = mp_Applications.f_FindEqual(ApplicationName); pApplication && !Remove.m_bDeleteApplicationData)
+		{
+			if (auto pEnvironment = mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(**pApplication))
+				KeptStorageEnvironment = pEnvironment->m_Name;
+		}
+
 		if (!bForce)
 			fp_ReportInProgress(_pCommandLine, ApplicationName);
 
-		co_await mp_AppManagerInterface.m_Actor(&CAppManagerInterfaceImplementation::f_RemoveInternal, ApplicationName, bForce);
+		co_await mp_AppManagerInterface.m_Actor(&CAppManagerInterfaceImplementation::f_RemoveInternal, ApplicationName, Remove, bForce);
+
+		if (!KeptStorageEnvironment.f_IsEmpty())
+		{
+			co_await _pCommandLine->f_StdOut
+				(
+					"Kept the files of application '{}' in environment '{}'. Adding an application with the same name needs --force-install, which\n"
+					"reuses them. To delete them, add it with --force-install and remove it with --delete-application-data.\n"_f
+					<< ApplicationName
+					<< KeptStorageEnvironment
+				)
+			;
+		}
 
 		co_return 0;
 	}

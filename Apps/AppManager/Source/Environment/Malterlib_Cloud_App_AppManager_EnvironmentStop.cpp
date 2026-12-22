@@ -29,6 +29,7 @@ namespace NMib::NCloud::NAppManager
 	void CAppManagerActor::CEnvironmentManager::fp_StopEnvironmentAfterFailedStart(TCSharedPointer<CEnvironment> const &_pEnvironment, CStr const &_Failure)
 	{
 		++_pEnvironment->m_nAutoStartDelays;
+		_pEnvironment->m_bLastStartFailed = true;
 		fp_StopEnvironmentInternal(_pEnvironment) > [this, _pEnvironment, _Failure](TCAsyncResult<void> &&_Result)
 			{
 				if (!_Result)
@@ -42,15 +43,16 @@ namespace NMib::NCloud::NAppManager
 		;
 	}
 
-	// Stops without waiting for application idle state. Let the agent finish its updates so interruption does not leave broken packages. Shutdown
-	// doesn't wait for them: the stop ends them.
-	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment)
+	// Stop without waiting for all application operations. Give package maintenance time to finish within the applicable budget so
+	// interruption does not leave broken packages.
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_StopEnvironmentAfterAgentUpdates(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _GuestDeferralsEnd)
 	{
 		auto CheckDestroy = co_await mp_pThis->f_CheckDestroyedOnResume();
 
 		auto GuestWorkClosed = _pEnvironment->f_CloseGuestWork();
 
-		while (!_pEnvironment->m_AgentUpdateInProgress.f_IsEmpty() && !_pEnvironment->m_bDeleted && !mp_pThis->mp_Shutdown.f_IsShuttingDown())
+		// During an ordinary close, wait for admitted package work and in-flight file-apply calls. During orderly shutdown, skip this wait.
+		while ((_pEnvironment->f_AgentUpdateDefersStop(_GuestDeferralsEnd) || _pEnvironment->m_nFileApplies) && !_pEnvironment->m_bDeleted && !mp_pThis->mp_Shutdown.f_IsShuttingDown())
 			co_await fg_Timeout(1.0);
 
 		// An environment that was added again has the same names, so the stop would reach its instance
@@ -69,10 +71,7 @@ namespace NMib::NCloud::NAppManager
 		if (_pEnvironment->m_bStarting && !_pEnvironment->m_bStopping && !_pEnvironment->m_bStartAbortRequested)
 		{
 			_pEnvironment->f_AbortStart();
-
-			auto OnAgentConnected = fg_Move(_pEnvironment->m_OnAgentConnected);
-			for (auto &Promise : OnAgentConnected)
-				Promise.f_SetException(DMibErrorInstance("Environment '{}' is stopping"_f << _pEnvironment->m_Name));
+			_pEnvironment->f_EndAgentWaits();
 		}
 
 		// Keep new starts waiting for this stop when the pending start finishes and the stop resumes.
@@ -95,18 +94,31 @@ namespace NMib::NCloud::NAppManager
 
 		_pEnvironment->m_bStopping = true;
 
-		// Concurrent stops wait for this stop.
-		auto Cleanup = g_OnScopeExit / [_pEnvironment]
+		// Release the admission closure of a waiting guest restart that this stop supersedes.
+		for (auto *pClosure : _pEnvironment->m_FileApplyClosures)
+		{
+			if (pClosure->m_bEndsWithStop)
+				pClosure->f_End();
+		}
+
+		CStr StopError;
+		auto Cleanup = g_OnScopeExit / [_pEnvironment, &StopError]
 			{
 				_pEnvironment->m_bStopping = false;
 
 				auto OnStopFinished = fg_Move(_pEnvironment->m_OnStopFinished);
 				for (auto &Promise : OnStopFinished)
-					Promise.f_SetResult();
+				{
+					if (StopError.f_IsEmpty())
+						Promise.f_SetResult();
+					else
+						Promise.f_SetException(DMibErrorInstance(StopError));
+				}
 			}
 		;
 
-		// Keep the agent connected while current and pending application stops can still use it. Bound agent calls by their own stop deadlines.
+		// Keep the agent connected while current and pending application stops can still use it. Bound guest calls by their own stop
+		// deadlines.
 		{
 			TCFutureVector<uint32> ApplicationStops;
 			TCFutureVector<void> StartedStops;
@@ -128,6 +140,31 @@ namespace NMib::NCloud::NAppManager
 
 		_pEnvironment->m_bStarted = false;
 		++_pEnvironment->m_nStops;
+
+		// Ask the connected agent to shut down the guest before using a host stop, which can display a confirmation dialog in a logged-in
+		// VM.
+		bool bGuestShutdown = false;
+		bool bWindowGuestShutdownFailed = false;
+		if (_pEnvironment->m_Settings.f_Traits().m_bAgentShutsDownMachine && _pEnvironment->m_AgentInterface)
+		{
+			// A VM owned by the window client has no host-side machine actor. Request shutdown through its guest agent.
+			bool bWindowHostedVM = _pEnvironment->m_bWindowOpen && !_pEnvironment->m_Actor;
+
+			auto ShutdownResult = co_await _pEnvironment->m_AgentInterface.f_CallActor(&CAppManagerEnvironmentInterface::f_ShutdownEnvironment)()
+				.f_Timeout(30.0, "Timed out requesting the environment shutdown")
+				.f_Wrap()
+			;
+
+			if (ShutdownResult)
+				bGuestShutdown = true;
+			else
+			{
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to shut down environment '{}' from inside: {}", _pEnvironment->m_Name, ShutdownResult.f_GetExceptionStr());
+				bWindowGuestShutdownFailed = bWindowHostedVM;
+			}
+		}
+
+		f_OnEnvironmentAgentLost(_pEnvironment, "Environment '{}' stopped"_f << _pEnvironment->m_Name);
 
 		{
 			TCFutureVector<void> InterfaceDestroys;
@@ -153,12 +190,31 @@ namespace NMib::NCloud::NAppManager
 		_pEnvironment->m_AgentHostID = {};
 		++_pEnvironment->m_AgentInterfaceAssignSequence; // The end of this registration can arrive after the stop
 
-		_pEnvironment->m_AgentUpdateInProgress = {};
+		_pEnvironment->f_SetAgentUpdateInProgress({});
 
-		co_await fp_StopEnvironmentInstance(_pEnvironment);
+		// A missing local machine actor can mean a client session or a surviving window host owns the VM. Leave teardown of the
+		// client-owned VM to its session.
+		co_await fp_StopEnvironmentInstance(_pEnvironment, bGuestShutdown);
 
-		// The process of an application whose stop failed ended with the agent, as when its agent disconnects, so the launch that waits for a
-		// stop that completes doesn't wait for one that nothing would run.
+		if (bWindowGuestShutdownFailed && _pEnvironment->m_bWindowOpen)
+		{
+			StopError = "The virtual machine of environment '{}' runs in a window and did not shut down. Close the window to stop it."_f << _pEnvironment->m_Name;
+			_pEnvironment->f_SetStatus(StopError, CAppManagerInterface::EStatusSeverity_Error);
+			co_return DMibErrorInstance(StopError);
+		}
+
+		fp_ClearStoppedEnvironmentApplications(_pEnvironment);
+
+		// Preserve the earlier error when teardown follows a failed start or agent exit.
+		if (_pEnvironment->m_StatusSeverity != CAppManagerInterface::EStatusSeverity_Error)
+			_pEnvironment->f_SetStatus("Stopped", CAppManagerInterface::EStatusSeverity_Warning);
+
+		co_return {};
+	}
+
+	// Treat stopped guests as unable to run their old processes even if an individual application stop failed
+	void CAppManagerActor::CEnvironmentManager::fp_ClearStoppedEnvironmentApplications(TCSharedPointer<CEnvironment> const &_pEnvironment)
+	{
 		for (auto &pApplication : mp_pThis->mp_Applications)
 		{
 			if (pApplication->m_pLaunchedEnvironment != _pEnvironment)
@@ -169,12 +225,6 @@ namespace NMib::NCloud::NAppManager
 			pApplication->m_bStopIncomplete = false;
 			mp_pThis->fp_AbortPendingDistributedAppWaits(*pApplication, "Environment '{}' stopped"_f << _pEnvironment->m_Name);
 		}
-
-		// Preserve the earlier error when teardown follows a failed start or agent exit.
-		if (_pEnvironment->m_StatusSeverity != CAppManagerInterface::EStatusSeverity_Error)
-			_pEnvironment->f_SetStatus("Stopped", CAppManagerInterface::EStatusSeverity_Warning);
-
-		co_return {};
 	}
 
 	// Ends the waits for replies of the agent and fails the launches in the environment
@@ -248,7 +298,7 @@ namespace NMib::NCloud::NAppManager
 
 		_pEnvironment->m_bStarted = false;
 
-		// Start process shutdown while the connection closes. An agent that cannot respond can delay the connection teardown.
+		// Start runtime shutdown while the connection closes. A guest that cannot respond can delay the connection teardown.
 		TCFutureVector<void> Disconnects;
 
 		if (_pEnvironment->m_AgentInterface)
@@ -273,7 +323,7 @@ namespace NMib::NCloud::NAppManager
 			;
 		}
 
-		co_await fg_AllDone(Disconnects).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to disconnect the agent of an environment");
+		co_await fg_AllDone(Disconnects).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to disconnect the guest of an environment");
 
 		co_return {};
 	}
@@ -294,7 +344,7 @@ namespace NMib::NCloud::NAppManager
 			;
 		}
 
-		// Give a force-stop already in progress time to finish. Shutdown ends short commands after the environment stop pass.
+		// Give a force-stop already in progress time to finish using the runtime. Shutdown ends short commands after the environment stop pass.
 		if (_pEnvironment->m_bForceStopping)
 		{
 			co_await _pEnvironment->m_OnForceStopFinished.f_Insert()
@@ -324,6 +374,8 @@ namespace NMib::NCloud::NAppManager
 		for (auto &pEnvironment : m_Environments)
 		{
 			++pEnvironment->m_nGuestWorkClosed;
+
+			pEnvironment->f_ResolveHostStagingWaits();
 
 			// Abort startup early because the environment's stop can begin later in AppManager shutdown.
 			if (pEnvironment->m_bStarting)

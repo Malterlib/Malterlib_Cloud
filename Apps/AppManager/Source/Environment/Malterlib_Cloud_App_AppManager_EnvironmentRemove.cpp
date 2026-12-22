@@ -2,31 +2,94 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include <Mib/Concurrency/LogError>
+#include <Mib/File/FileBeneath>
 
 #include "../Malterlib_Cloud_App_AppManager.h"
 
 namespace NMib::NCloud::NAppManager
 {
 	// Reserve removal in the same actor turn as this check.
-	CStr CAppManagerActor::CEnvironmentManager::fp_CheckEnvironmentRemoval(CEnvironment const &_Environment)
+	CStr CAppManagerActor::CEnvironmentManager::fp_CheckEnvironmentRemoval(CEnvironment const &_Environment, bool _bDeleteApplicationData)
 	{
 		for (auto &pApplication : mp_pThis->mp_Applications)
 		{
-			if (pApplication->m_Settings.m_LaunchEnvironment == _Environment.m_Name)
-				return fg_Format("Environment '{}' is used by application '{}'. Change the application settings first.", _Environment.m_Name, pApplication->m_Name);
+			if (pApplication->m_Settings.m_LaunchEnvironment != _Environment.m_Name)
+				continue;
+
+			// Require removal of the application entry for guest-managed storage because a settings change cannot move its files.
+			CStr Step = "Change the application settings first.";
+			if (fp_EnvironmentUsesRemoteStorage(_Environment))
+				Step = "Remove the application first. Its files stay in the environment unless it is removed with --delete-application-data.";
+
+			return "Environment '{}' is used by application '{}'. {}"_f << _Environment.m_Name << pApplication->m_Name << Step;
 		}
 
 		if (_Environment.m_bRemoving)
 			return fg_Format("Environment '{}' is already being removed", _Environment.m_Name);
 
-		if (_Environment.m_nPendingInstalls)
+		// Check both leases because downloads can hold host staging storage before an add reserves its install.
+		if (_Environment.m_nPendingInstalls || _Environment.m_nHostStagings)
 			return fg_Format("Applications are being installed in environment '{}'", _Environment.m_Name);
+
+		if (_Environment.m_bWindowOpen)
+			return fg_Format("Close the window of environment '{}' before removing it", _Environment.m_Name);
+
+		// Keep the data-removal flag until deletion succeeds.
+		if (_Environment.m_bDataRemovalStarted && !_bDeleteApplicationData)
+			return fg_Format("A removal of environment '{}' deleted part of its data. Remove it again with --delete-application-data.", _Environment.m_Name);
 
 		return {};
 	}
 
-	// Removal keeps the storage. Adding an environment with the same name reuses retained storage.
-	auto CAppManagerActor::CEnvironmentManager::f_RemoveEnvironment(CStr _Name, TCFunction<void (CStr const &_Info)> _fOnInfo, CCallingHostInfo _CallingHostInfo) -> TCFuture<void>
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_DeleteRemovedEnvironmentData(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		auto fStopping = [this]
+			{
+				return mp_pThis->mp_State.m_bStoppingApp;
+			}
+		;
+
+		bool bStorageDeleted = co_await fp_RunEnvironmentDataDeletion
+			(
+				_pEnvironment
+				, [this, _pEnvironment]
+				{
+					return fp_DeleteEnvironmentStorage(_pEnvironment);
+				}
+			)
+		;
+
+		if (!bStorageDeleted && (fStopping() || mp_pThis->mp_Shutdown.f_RefusesLaunches()))
+		{
+			if (_pEnvironment->m_bDataRemovalStarted)
+			{
+				co_return DMibErrorInstance
+					(
+						fg_Format
+						(
+							"The AppManager is stopping, so the application data of environment '{}' can be partly deleted. Remove the environment"
+							" again with --delete-application-data to finish deleting it."
+							, _pEnvironment->m_Name
+						)
+					)
+				;
+			}
+
+			co_return DMibErrorInstance(fg_Format("The AppManager is stopping, so the application data of environment '{}' is kept", _pEnvironment->m_Name));
+		}
+
+		co_return {};
+	}
+
+	// Keep storage by default. A later environment with the same name and storage location can reuse it.
+	auto CAppManagerActor::CEnvironmentManager::f_RemoveEnvironment
+		(
+			CStr _Name
+			, bool _bDeleteApplicationData
+			, TCFunction<void (CStr const &_Info)> _fOnInfo
+			, CCallingHostInfo _CallingHostInfo
+		)
+		-> TCFuture<void>
 	{
 		auto Auditor = mp_pThis->f_Auditor({}, _CallingHostInfo);
 
@@ -57,7 +120,7 @@ namespace NMib::NCloud::NAppManager
 
 		auto pEnvironment = *pFindEnvironment;
 
-		if (CStr Error = fp_CheckEnvironmentRemoval(*pEnvironment); !Error.f_IsEmpty())
+		if (CStr Error = fp_CheckEnvironmentRemoval(*pEnvironment, _bDeleteApplicationData); !Error.f_IsEmpty())
 			co_return Auditor.f_Exception(Error);
 
 		// Clear the removal flag before retrying dependency processing so a failed removal can leave an automatic environment eligible to
@@ -76,14 +139,51 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		// Cancel the instance's pending startup before waiting for idle. Otherwise startup can continue while removal waits.
+		// Cancel the instance's pending startup before waiting for idle. Otherwise image setup can continue while removal waits.
 		if (pEnvironment->m_bStarting)
 			pEnvironment->f_AbortInstanceStart();
 
-		// Even an environment with no applications may be installing OS packages. Stopping then can leave the host packages broken.
-		auto UpdateAdmissionClosed = co_await (fp_CloseUpdateAdmissionWhenIdle(pEnvironment) % "Failed to wait for the environment operations" % Auditor);
+		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+		TCSharedPointer<CFileApplyClosure> pFileApplyClosure = fg_Construct();
+		pFileApplyClosure->m_Deadline = GuestDeferralsEnd;
+		auto UpdateAdmissionClosed = co_await
+			(
+				fp_CloseUpdateAdmissionWhenIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment operations" % Auditor
+			)
+		;
+
+		// Require the encrypted parent to be open, and keep it open until the data is deleted. The files would remain in closed storage.
+		CEnvironmentLease StorageUse;
+		if (_bDeleteApplicationData)
+		{
+			CStr StorageError;
+			CAppManagerInterface::EStatusSeverity StorageSeverity;
+			if (!f_EnvironmentStorageReady(*pEnvironment, StorageError, StorageSeverity))
+				co_return Auditor.f_Exception(fg_Format("Cannot delete the data of environment '{}': {}", _Name, StorageError));
+
+			StorageUse = pEnvironment->f_HoldForHostStaging();
+		}
 
 		co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
+
+		if (_bDeleteApplicationData)
+		{
+			auto DeleteResult = co_await fp_DeleteRemovedEnvironmentData(pEnvironment).f_Wrap();
+			if (!DeleteResult)
+				co_return Auditor.f_Exception(fg_AppManager_SanitizeGuestError(DeleteResult.f_GetExceptionStr(), 16 * 1024));
+
+			StorageUse.f_Release();
+		}
+		else if (fp_EnvironmentUsesRemoteStorage(*pEnvironment))
+		{
+			_fOnInfo
+				(
+					"Kept the application data of environment '{}'. To delete it, add the environment again with the same settings and --auto-start=false, and remove it with"
+					" --delete-application-data."_f
+					<< _Name
+				)
+			;
+		}
 
 		// Publish a final status before removing the environment because the sensor retains its last report.
 		co_await f_SetEnvironmentSensorStatus(pEnvironment, "Removed", CAppManagerInterface::EStatusSeverity_None).f_Timeout(10.0, "Timed out reporting the status").f_Wrap()
@@ -100,13 +200,7 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		if (auto *pEnvironmentsState = mp_pThis->mp_State.m_StateDatabase.m_Data.f_GetMember("Environments"))
-		{
-			if (pEnvironmentsState->f_GetMember(_Name))
-				pEnvironmentsState->f_RemoveMember(_Name);
-		}
-
-		co_await (mp_pThis->mp_State.m_StateDatabase.f_Save() % "Failed to save state" % Auditor);
+		co_await fp_RemoveEnvironmentListen(pEnvironment).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to remove environment listen");
 
 		fp_UnregisterEnvironmentPermissions(pEnvironment) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to unregister environment permissions");
 
@@ -114,5 +208,120 @@ namespace NMib::NCloud::NAppManager
 		Auditor.f_Info(fg_Format("Removed environment '{}'", _Name));
 
 		co_return {};
+	}
+
+	// Save the data-removal flag before deleting storage so the environment cannot start with partially deleted files.
+	TCFuture<bool> CAppManagerActor::CEnvironmentManager::fp_RunEnvironmentDataDeletion(TCSharedPointer<CEnvironment> _pEnvironment, TCFunctionMovable<TCFuture<bool> ()> _fDelete)
+	{
+		if (fp_RefusesDataDeletion())
+			co_return false;
+
+		bool bSetGuard = !_pEnvironment->m_bDataRemovalStarted;
+		if (bSetGuard)
+		{
+			_pEnvironment->m_bDataRemovalStarted = true;
+
+			// If saving the flag fails before deletion, restore the previous startable state.
+			auto SaveResult = co_await fp_UpdateEnvironmentJson(_pEnvironment).f_Wrap();
+			if (!SaveResult)
+			{
+				_pEnvironment->m_bDataRemovalStarted = false;
+				if (!_pEnvironment->m_bDeleted)
+				{
+					fp_WriteEnvironmentJson(*_pEnvironment);
+					mp_pThis->mp_State.m_StateDatabase.f_Save() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to save the restored environment state");
+				}
+
+				co_return DMibErrorInstance("Failed to save environment state: {}"_f << SaveResult.f_GetExceptionStr());
+			}
+		}
+
+		bool bDeleted = false;
+		if (!fp_RefusesDataDeletion())
+			bDeleted = co_await _fDelete();
+
+		if (bDeleted || !bSetGuard)
+			co_return bDeleted;
+
+		_pEnvironment->m_bDataRemovalStarted = false;
+		co_await (fp_UpdateEnvironmentJson(_pEnvironment) % "Failed to save environment state");
+
+		co_return false;
+	}
+
+	bool CAppManagerActor::CEnvironmentManager::fp_RefusesDataDeletion()
+	{
+		return mp_pThis->mp_State.m_bStoppingApp || mp_pThis->mp_Shutdown.f_RefusesLaunches();
+	}
+
+	// Delete host-owned environment storage after stopping the instance.
+	TCFuture<bool> CAppManagerActor::CEnvironmentManager::fp_DeleteEnvironmentStorage(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		if (mp_pThis->mp_State.m_bStoppingApp)
+			co_return false;
+
+		CStr StorageDirectory = f_GetEnvironmentStorageDirectory(*_pEnvironment);
+
+		auto BlockingActorCheckout = fg_BlockingActor();
+
+		co_return co_await
+			(
+				(
+					g_Dispatch(BlockingActorCheckout) / [StorageDirectory, pAbort = mp_pThis->mp_pAbortFileReplacements]() -> bool
+					{
+						if (pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+							return false;
+
+						if (!CFile::fs_FileExists(StorageDirectory, EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link))
+							return false;
+
+						bool bCheckPassed = false;
+						bool bAbortedBeforeDeletion = false;
+						auto fCheckAbort = [&]
+							{
+								if (!pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
+								{
+									bCheckPassed = true;
+									return;
+								}
+
+								bAbortedBeforeDeletion = !bCheckPassed;
+								DMibError
+									(
+										"The AppManager is stopping, so the application data can be partly deleted. Remove the environment again with "
+										"--delete-application-data to finish deleting it."
+									)
+								;
+							}
+						;
+
+						try
+						{
+#ifndef DPlatformFamily_Windows
+							if (CFile::fs_FileExists(StorageDirectory, EFileAttrib_Directory))
+							{
+								for (auto &Entry : CFileBeneath::fs_ListDirectory(StorageDirectory, ""))
+									CFileBeneath::fs_DeleteRecursive(StorageDirectory, Entry.m_Name, fCheckAbort);
+							}
+#endif
+							fCheckAbort();
+						}
+						catch (NException::CException const &)
+						{
+							if (bAbortedBeforeDeletion)
+								return false;
+
+							throw;
+						}
+
+						if (CFile::fs_FileExists(StorageDirectory, EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link))
+							CFile::fs_DeleteDirectoryRecursive(StorageDirectory);
+
+						return true;
+					}
+				)
+				% "Failed to delete the environment storage"
+			)
+		;
 	}
 }

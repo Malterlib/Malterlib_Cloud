@@ -210,6 +210,7 @@ namespace NMib::NCloud::NAppManager
 			_pState->m_bReplacedSelfUpdateSource = true;
 
 		co_await (fp_UpdateApplicationJson(_pState->m_pApplication) % "Failed to save application state");
+		_pState->m_pApplication->m_bUpdateHoldsReboot = false;
 
 		auto pCanDestroy = mp_pCanDestroy;
 		if (!pCanDestroy || mp_State.m_bStoppingApp)
@@ -239,7 +240,28 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
-		CStr TemporaryDirectoryRoot = State.m_pApplication->f_GetDirectory() / "TempVersion";
+		bool bRemoteStorage = (bool)State.m_pRemoteStorageEnvironment;
+
+		// Keep the environment staging lease until blocking writes finish. Unmounting storage earlier can redirect paths onto the host
+		// mount point.
+		CEnvironmentLease HostStaging;
+
+		if (bRemoteStorage)
+		{
+			if (CStr Error = mp_pEnvironmentManager->f_CheckEnvironmentStagingStorage(*State.m_pRemoteStorageEnvironment); !Error.f_IsEmpty())
+			{
+				State.m_bRefusedBeforeStop = true;
+				co_return DMibErrorInstance(Error);
+			}
+
+			HostStaging = State.m_pRemoteStorageEnvironment->f_HoldForHostStaging();
+		}
+
+		CStr TemporaryDirectoryRoot;
+		if (bRemoteStorage)
+			TemporaryDirectoryRoot = mp_pEnvironmentManager->f_GetEnvironmentStorageDirectory(*State.m_pRemoteStorageEnvironment) / ".AppStage" / State.m_pApplication->m_Name / "Unpack";
+		else
+			TemporaryDirectoryRoot = State.m_pApplication->f_GetDirectory() / "TempVersion";
 		CStr BuggyTemporaryDirectoryRoot = State.m_pApplication->f_GetDirectory() / "{}";
 		CStr TemporaryDirectory = TemporaryDirectoryRoot / fg_FastRandomID();
 		State.m_TempraryPath = TemporaryDirectory;
@@ -251,6 +273,12 @@ namespace NMib::NCloud::NAppManager
 
 		auto Settings = State.m_pNewSettings ? *State.m_pNewSettings : State.m_pApplication->m_Settings;
 
+		if (bRemoteStorage)
+		{
+			Settings.m_RunAsUser = {};
+			Settings.m_RunAsGroup = {};
+		}
+
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
 
@@ -258,13 +286,14 @@ namespace NMib::NCloud::NAppManager
 				(
 					g_Dispatch(BlockingActorCheckout) / [=, OutputDirectory = State.m_pApplication->f_GetDirectory(), fOnInfo = State.m_fOnInfo, pUniqueUserGroup = mp_pUniqueUserGroup]()
 					{
-						fsp_CreateApplicationUserGroup(Settings, fOnInfo, OutputDirectory / ".home", pUniqueUserGroup);
+						if (!bRemoteStorage)
+							fsp_CreateApplicationUserGroup(Settings, fOnInfo, OutputDirectory / ".home", pUniqueUserGroup);
 
 						try
 						{
 							if (CFile::fs_FileExists(TemporaryDirectoryRoot))
 								CFile::fs_DeleteDirectoryRecursive(TemporaryDirectoryRoot);
-							if (CFile::fs_FileExists(BuggyTemporaryDirectoryRoot))
+							if (!bRemoteStorage && CFile::fs_FileExists(BuggyTemporaryDirectoryRoot))
 								CFile::fs_DeleteDirectoryRecursive(BuggyTemporaryDirectoryRoot);
 						}
 						catch (CExceptionFile const &_Exception)
@@ -299,6 +328,7 @@ namespace NMib::NCloud::NAppManager
 						Options.m_AllowExist = AllowSourceExist;
 						Options.m_pUniqueUserGroup = pUniqueUserGroup;
 						Options.m_pAbort = pAbort;
+						Options.m_bEnvironmentManagedStorage = bRemoteStorage;
 
 						return CPackageInstaller(fg_Move(Options)).f_Install();
 					}
@@ -306,7 +336,27 @@ namespace NMib::NCloud::NAppManager
 			;
 		}
 
-		co_return {};
+		HostStaging.f_Release();
+
+		if (!bRemoteStorage || State.m_bDryRun)
+			co_return {};
+
+		// Record the stop count before staging starts so failure handling can detect a stop even if staging fails before dispatch.
+		State.m_nStageEnvironmentStops = State.m_pRemoteStorageEnvironment->m_nStops;
+		auto StageResult = co_await mp_pEnvironmentManager->f_StageApplicationInEnvironment(_pState, State.m_pRemoteStorageEnvironment).f_Wrap();
+
+		// Use the environment state at the time of failure to decide whether staging should be retried.
+		auto &RemoteStorageEnvironment = *State.m_pRemoteStorageEnvironment;
+		bool bRefusesFileApplies = RemoteStorageEnvironment.f_RefusesFileApplies();
+		if (!StageResult && !State.f_CheckAbort() && mp_pEnvironmentManager->f_EnvironmentRefusesUpdate(State.m_pRemoteStorageEnvironment, State.m_nStageEnvironmentStops))
+		{
+			State.m_bRefusedBeforeStop = true;
+
+			if (bRefusesFileApplies)
+				co_return DMibErrorInstance("Environment '{}' is stopping: {}"_f << RemoteStorageEnvironment.m_Name << StageResult.f_GetExceptionStr());
+		}
+
+		co_return fg_Move(StageResult);
 	}
 
 	TCFuture<void> CAppManagerActor::fp_UpdateApplication_StopOldApp(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState)
@@ -323,6 +373,29 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = State.f_CheckAbort())
 			co_return pException;
 
+		if (State.m_pRemoteStorageEnvironment && mp_pEnvironmentManager->f_EnvironmentRefusesUpdate(State.m_pRemoteStorageEnvironment, State.m_nStageEnvironmentStops))
+		{
+			auto &Environment = *State.m_pRemoteStorageEnvironment;
+			State.m_bRefusedBeforeStop = true;
+
+			if (Environment.f_RefusesFileApplies())
+				co_return DMibErrorInstance("Environment '{}' is stopping"_f << Environment.m_Name);
+
+			if (CStr Error = mp_pEnvironmentManager->f_CheckEnvironmentStagingStorage(Environment); !Error.f_IsEmpty())
+				co_return DMibErrorInstance(Error);
+
+			co_return DMibErrorInstance("Environment '{}' is stopped or being restarted"_f << Environment.m_Name);
+		}
+
+		if (fp_RebootRefusesUpdate(*State.m_pApplication))
+		{
+			State.m_bRefusedBeforeStop = true;
+			co_return DMibErrorInstance("The host is about to reboot");
+		}
+
+		// A reboot after the stop would leave the application blocked from launching, or launch the new version before its data is migrated
+		State.m_pApplication->m_bUpdateHoldsReboot = true;
+
 		TCAsyncResult<uint32> ExitStatus = co_await State.m_pApplication->f_Stop(EStopFlag_PreventLaunchUpdate).f_Wrap();
 
 		NStr::CStr Error = fp_GetApplicationStopErrors(ExitStatus, State.m_pApplication->m_Name);
@@ -332,6 +405,40 @@ namespace NMib::NCloud::NAppManager
 
 		if (!ExitStatus)
 			co_return DMibErrorInstance("Failed to exit old application, aborting update");
+
+		// The stop succeeds without its agent when that was disconnected, but the application can still run in a virtual machine in a window
+		if (auto pEnvironment = State.m_pRemoteStorageEnvironment)
+		{
+			// After a forced removal, the name can belong to a new application
+			if (auto pException = State.f_CheckAbort())
+				co_return pException;
+
+			if (!pEnvironment->m_AgentInterface)
+				co_return DMibErrorInstance("The agent of environment '{}' disconnected while the old application was stopped"_f << pEnvironment->m_Name);
+
+			++State.m_pApplication->m_nGuestWaits;
+			auto EndGuestWait = g_OnScopeExit / [pApplication = State.m_pApplication]
+				{
+					--pApplication->m_nGuestWaits;
+				}
+			;
+
+			auto StopResult = co_await pEnvironment->f_EndWithAgent<uint32>
+				(
+					[&]
+					{
+						return pEnvironment->m_AgentInterface.f_CallActor(&CAppManagerEnvironmentInterface::f_StopApplication)
+							(State.m_pApplication->m_Name)
+							.f_Timeout(60.0 * 60.0, "Timed out stopping application in environment (1 hour)")
+						;
+					}
+				)
+				.f_Wrap()
+			;
+
+			if (!StopResult)
+				co_return DMibErrorInstance("Failed to confirm that the old application stopped: {}"_f << fg_AppManager_SanitizeGuestError(StopResult.f_GetExceptionStr(), 16 * 1024));
+		}
 
 		co_return {};
 	}
@@ -365,6 +472,7 @@ namespace NMib::NCloud::NAppManager
 				, State.m_LastInstalledVersion
 				, State.m_LastInstalledVersionInfo
 				, State.m_pStopwatch->f_GetTime()
+				, true
 			)
 		;
 		co_return {};
@@ -392,6 +500,64 @@ namespace NMib::NCloud::NAppManager
 
 			if (auto pException = State.f_CheckAbort())
 				co_return pException;
+		}
+
+		if (State.m_pRemoteStorageEnvironment)
+		{
+			auto pEnvironment = State.m_pRemoteStorageEnvironment;
+
+			++State.m_pApplication->m_nGuestWaits;
+			auto EndGuestWait = g_OnScopeExit / [pApplication = State.m_pApplication]
+				{
+					--pApplication->m_nGuestWaits;
+				}
+			;
+
+			co_await mp_pEnvironmentManager->f_EnsureEnvironmentStarted(pEnvironment);
+
+			if (auto pException = State.f_CheckAbort())
+				co_return pException;
+
+			if (!pEnvironment->m_AgentInterface)
+				co_return DMibErrorInstance("The environment agent is not connected");
+
+			if (pEnvironment->f_RefusesFileApplies())
+				co_return DMibErrorInstance("Environment '{}' is stopping"_f << pEnvironment->m_Name);
+
+			auto &Settings = State.m_pNewSettings ? *State.m_pNewSettings : State.m_pApplication->m_Settings;
+
+			CAppManagerEnvironmentInterface::CApplicationApply Apply;
+			Apply.m_Name = State.m_pApplication->m_Name;
+			Apply.m_StageID = State.m_AgentStageID;
+			Apply.m_Files = State.m_Files;
+			Apply.m_OldFiles = State.m_pApplication->m_Files;
+			Apply.m_RunAsUser = Settings.m_RunAsUser;
+			Apply.m_RunAsGroup = Settings.m_RunAsGroup;
+			Apply.m_bRunAsUserHasShell = Settings.m_bRunAsUserHasShell;
+
+			// Check the distributed app's stopping flag because shutdown marks running updates cancelled later.
+			if (mp_State.m_bStoppingApp)
+				co_return DMibErrorInstance("AppManager stopped");
+
+			// Let the host save matching state if the apply succeeds during shutdown.
+			State.m_bReplacingFiles = true;
+			auto FileApply = pEnvironment->f_HoldForFileApply();
+
+			auto ApplyResult = co_await pEnvironment->m_AgentInterface.f_CallActor(&CAppManagerEnvironmentInterface::f_ApplyApplicationFiles)
+				(fg_Move(Apply))
+				.f_Timeout(60.0 * 60.0, "Timed out applying the application files in the environment (1 hour)")
+				.f_Wrap()
+			;
+
+			if (!ApplyResult)
+				co_return DMibErrorInstance(fg_AppManager_SanitizeGuestError(ApplyResult.f_GetExceptionStr(), 16 * 1024));
+
+			State.m_AgentStageCleanup.f_Clear();
+
+			State.m_pApplication->m_Files = State.m_Files;
+			State.f_SetFilesInstalled();
+
+			co_return {};
 		}
 
 		if (mp_State.m_bStoppingApp)
@@ -565,6 +731,7 @@ namespace NMib::NCloud::NAppManager
 				, State.m_LastInstalledVersion
 				, State.m_LastInstalledVersionInfo
 				, State.m_pStopwatch->f_GetTime()
+				, true
 			)
 			.f_Wrap()
 		;
@@ -673,6 +840,7 @@ namespace NMib::NCloud::NAppManager
 					, State.m_LastInstalledVersion
 					, State.m_LastInstalledVersionInfo
 					, State.m_pStopwatch->f_GetTime()
+					, false
 				)
 				> fg_LogError("Malterlib/Cloud/AppManager", "Error script failed")
 			;
@@ -707,19 +875,30 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = fCheckAbort())
 			co_return pException;
 
-		TCAsyncResult<void> ScriptResult = co_await fp_RunUpdateScript
-			(
-				State.m_pApplication
-				, EUpdateScript_PostLaunch
-				, CStr{}
-				, State.m_VersionID
-				, State.m_pVersionInfo.f_Get()
-				, State.m_LastInstalledVersion
-				, State.m_LastInstalledVersionInfo
-				, State.m_pStopwatch->f_GetTime()
-			)
-			.f_Wrap()
-		;
+		// A removal since the launch began stopped the application or kept it from launching, and it starts again after this update
+		if (State.m_pApplication->m_nDependencyRemovals != State.m_nLaunchDependencyRemovals)
+			State.m_bLaunchPostponed = true;
+
+		TCAsyncResult<void> ScriptResult;
+		if (State.m_bLaunchPostponed)
+			ScriptResult.f_SetResult(); // The script can wait for the application, which only starts after this update has ended
+		else
+		{
+			ScriptResult = co_await fp_RunUpdateScript
+				(
+					State.m_pApplication
+					, EUpdateScript_PostLaunch
+					, CStr{}
+					, State.m_VersionID
+					, State.m_pVersionInfo.f_Get()
+					, State.m_LastInstalledVersion
+					, State.m_LastInstalledVersionInfo
+					, State.m_pStopwatch->f_GetTime()
+					, true
+				)
+				.f_Wrap()
+			;
+		}
 
 		if (!ScriptResult)
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Post launch script failed: {}", ScriptResult.f_GetExceptionStr());

@@ -76,6 +76,7 @@ namespace NMib::NCloud::NAppManager
 		auto Result = co_await mp_pEnvironmentManager->f_RemoveEnvironment
 			(
 				Name
+				, _Params["DeleteApplicationData"].f_Boolean()
 				, [=](CStr const &_Info)
 				{
 					*_pCommandLine += _Info + DMibNewLine;
@@ -139,6 +140,15 @@ namespace NMib::NCloud::NAppManager
 				fAddProperty(Settings, "Parent application", Environment.m_ParentApplication);
 			fAddProperty(Settings, "Auto start", Environment.m_bAutoStart);
 
+			if (Environment.m_Type == CAppManagerInterface::EEnvironmentType_VM)
+			{
+				fAddProperty(Settings, "Image", Environment.m_VMImage);
+				fAddProperty(Settings, "Backend", Environment.m_VMBackend);
+				fAddProperty(Settings, "CPU count", Environment.m_VMCPUCount);
+				fAddProperty(Settings, "Memory MiB", Environment.m_VMMemoryMB);
+				fAddProperty(Settings, "Initial data disk GiB", Environment.m_VMDataDiskGB);
+			}
+
 			if (!Environment.m_OSDependencies.f_IsEmpty())
 				fAddProperty(Settings, "OS dependencies", "{vs}"_f << Environment.m_OSDependencies);
 
@@ -156,5 +166,24 @@ namespace NMib::NCloud::NAppManager
 		TableRenderer.f_Output(_Params);
 
 		co_return 0;
+	}
+
+	TCFuture<bool> CAppManagerActor::fp_CommandLineProgress(NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine, bool _bConnected, CStr _Output, bool _bError)
+	{
+		if (_bConnected)
+		{
+			auto Result = co_await (_bError ? _pCommandLine->f_StdErr(_Output) : _pCommandLine->f_StdOut(_Output)).f_Timeout(10.0, "Timed out writing to the command line").f_Wrap();
+			if (Result)
+				co_return true;
+
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Stopped reporting to the command line: {}", Result.f_GetExceptionStr());
+		}
+
+		if (_bError)
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "{}", _Output.f_Trim());
+		else
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "{}", _Output.f_Trim());
+
+		co_return false;
 	}
 }

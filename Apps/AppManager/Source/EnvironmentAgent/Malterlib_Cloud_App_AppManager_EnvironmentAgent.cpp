@@ -11,12 +11,47 @@ namespace NMib::NCloud::NAppManager
 	CAppManagerActor::CEnvironmentAgentRole::CEnvironmentAgentRole(CAppManagerActor *_pThis, CAgentDeploymentSettings const &_Deployment)
 		: mp_pThis(_pThis)
 		, mp_HostID(_Deployment.m_EnvironmentHostID)
+		, mp_DataRoot(_Deployment.m_EnvironmentDataRoot)
 	{
+		if (fg_IsDaemonRun())
+			fp_StartHostSocketForwarder();
 	}
 
 	bool CAppManagerActor::CEnvironmentAgentRole::f_IsHostConnected() const
 	{
 		return !!mp_HostActor;
+	}
+
+	void CAppManagerActor::CEnvironmentAgentRole::fp_StartHostSocketForwarder()
+	{
+		try
+		{
+			CStr ConnectFile = CFile::fs_GetProgramDirectory() / "AppManagerAgentConnect.json";
+			if (!CFile::fs_FileExists(ConnectFile))
+				return;
+
+			CEJsonSorted Json = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(ConnectFile, true), ConnectFile);
+
+			auto *pHostPort = Json.f_GetMember("HostPort", EJsonType_Integer);
+			auto *pSocketPath = Json.f_GetMember("SocketPath", EJsonType_String);
+			if (!pHostPort || !pSocketPath)
+				return;
+
+			int64 HostPort = pHostPort->f_Integer();
+			if (HostPort < 0 || HostPort > int64(TCLimitsInt<uint32>::mc_Max))
+				DMibError("Host port {} is out of range"_f << HostPort);
+
+			CStr SocketPath = pSocketPath->f_String();
+			CDistributedAppActor_Settings::fs_PrepareLocalSocketDirectory(CFile::fs_GetPath(SocketPath));
+
+			mp_HostSocketForwarder = NVirtualization::CGuestHostSocketForwarder::fs_Start(SocketPath, uint32(HostPort));
+
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Forwarding '{}' to port {} of the host", SocketPath, HostPort);
+		}
+		catch ([[maybe_unused]] CException const &_Exception)
+		{
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to forward the connection to the host: {}", _Exception);
+		}
 	}
 
 	void CAppManagerActor::CEnvironmentAgentRole::f_ForwardApplicationStateChange(CAppManagerEnvironmentInterface::CApplicationStateChange &&_Change)
@@ -193,6 +228,52 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+#ifndef DPlatformFamily_Windows
+	namespace
+	{
+		TCFuture<void> fg_ShutdownEnvironmentAfterDelay()
+		{
+			co_await fg_Timeout(2.0);
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			auto Result = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / []()
+					{
+						CStr StdOut;
+						CStr StdErr;
+						uint32 ExitCode = 0;
+						if (!CProcessLaunch::fs_LaunchBlock("/sbin/shutdown", fg_CreateVector<CStr>("-h", "now"), StdOut, StdErr, ExitCode))
+							DMibError(fg_Format("Failed to launch shutdown: {}", StdErr));
+
+						if (ExitCode != 0)
+							DMibError(fg_Format("Shutting down failed with status {}: {}", ExitCode, fg_ConcatOutput(StdOut, StdErr)));
+					}
+				)
+				.f_Wrap()
+			;
+
+			if (!Result)
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to shut down the environment: {}", Result.f_GetExceptionStr());
+
+			co_return {};
+		}
+	}
+#endif
+
+	// Queue power-off without awaiting it so the reply can reach the host before the guest closes the connection.
+	TCFuture<void> CAppManagerActor::CEnvironmentAgentRole::CInterface::f_ShutdownEnvironment()
+	{
+#ifdef DPlatformFamily_Windows
+		co_return DMibErrorInstance("Shutting down the environment from inside is not supported on this platform");
+#else
+		fg_ShutdownEnvironmentAfterDelay().f_DiscardResult();
+
+		co_return {};
+#endif
+	}
+
 	TCFuture<void> CAppManagerActor::CEnvironmentAgentRole::f_DestroyHostConnection()
 	{
 		if (mp_HostRegistration)
@@ -202,6 +283,15 @@ namespace NMib::NCloud::NAppManager
 
 		co_await mp_Interface.f_Destroy().f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to destroy environment interface");
 		co_await mp_HostActors.f_Destroy().f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to destroy environment host interface subscription");
+
+		co_return {};
+	}
+
+	// Destroy the forwarder after disconnecting because it carries the host connection.
+	TCFuture<void> CAppManagerActor::CEnvironmentAgentRole::f_DestroyHostSocketForwarder()
+	{
+		if (mp_HostSocketForwarder)
+			co_await fg_Move(mp_HostSocketForwarder).f_Destroy().f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to destroy the host socket forwarder");
 
 		co_return {};
 	}

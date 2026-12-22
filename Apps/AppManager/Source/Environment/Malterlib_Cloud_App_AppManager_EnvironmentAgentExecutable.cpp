@@ -28,24 +28,31 @@ namespace NMib::NCloud::NAppManager
 			CStr ExecutableName = CFile::fs_GetFile(Source);
 
 			TCVector<CStr> Files;
-			auto Candidates = fg_CreateVector<CStr>(ExecutableName, "MalterlibHelper", CFile::fs_GetFileNoExt(ExecutableName) + "VersionInfo.json");
+			auto fReadVersionName = [&]() -> CStr
+				{
+					Files.f_Clear();
+					auto Candidates = fg_CreateVector<CStr>(ExecutableName, "MalterlibHelper", CFile::fs_GetFileNoExt(ExecutableName) + "VersionInfo.json");
 #ifdef DMibLLVMSanitizerRuntime
-			Candidates.f_Insert(DMibLLVMSanitizerRuntime);
+					Candidates.f_Insert(DMibLLVMSanitizerRuntime);
 #endif
-			for (auto &File : Candidates)
-			{
-				if (CFile::fs_FileExists(SourceDirectory / File, EFileAttrib_File))
-					Files.f_Insert(File);
-			}
+					for (auto &File : Candidates)
+					{
+						if (CFile::fs_FileExists(SourceDirectory / File, EFileAttrib_File))
+							Files.f_Insert(File);
+					}
+
+					CStr VersionData = _DeploymentSettings;
+					for (auto &File : Files)
+						VersionData += "\n{}:{}:{}"_f << File << CFile::fs_GetFileSize(SourceDirectory / File) << CFile::fs_GetWriteTime(SourceDirectory / File).f_GetSeconds();
+
+					return NCryptography::CHash_SHA256::fs_DigestFromData(VersionData.f_GetStr(), VersionData.f_GetLen()).f_GetString().f_Left(32);
+				}
+			;
 
 			CStr VersionName;
 			try
 			{
-				CStr VersionData = _DeploymentSettings;
-				for (auto &File : Files)
-					VersionData += "\n{}:{}:{}"_f << File << CFile::fs_GetFileSize(SourceDirectory / File) << CFile::fs_GetWriteTime(SourceDirectory / File).f_GetSeconds();
-
-				VersionName = NCryptography::CHash_SHA256::fs_DigestFromData(VersionData.f_GetStr(), VersionData.f_GetLen()).f_GetString().f_Left(32);
+				VersionName = fReadVersionName();
 			}
 			catch (CException const &_Exception)
 			{
@@ -69,6 +76,10 @@ namespace NMib::NCloud::NAppManager
 
 					for (auto &File : Files)
 						CFile::fs_CopyFile(SourceDirectory / File, NewDirectory / File);
+
+					// An update of the agent application can replace the files at any time
+					if (fReadVersionName() != VersionName)
+						DMibError("The files in '{}' changed while they were copied"_f << SourceDirectory);
 
 					CFile::fs_WriteStringToFile(NewDirectory / "AppManagerSettings.json", _DeploymentSettings);
 
@@ -107,11 +118,19 @@ namespace NMib::NCloud::NAppManager
 	// launches.
 	CStr CAppManagerActor::CEnvironmentManager::fp_GetAgentDeploymentSettings(CEnvironment const &_Environment)
 	{
+		auto Traits = _Environment.m_Settings.f_Traits();
+
 		CEJsonSorted SettingsJson(EJsonType_Object);
 		SettingsJson["EnvironmentAgent"] = true;
 		SettingsJson["EnvironmentHostID"] = mp_pThis->mp_State.m_HostID;
 		SettingsJson["UserGroupNameTransform"] = mp_pThis->mp_pUniqueUserGroup->m_UserGroupNameTransform;
-		SettingsJson["EnvironmentStateRoot"] = f_GetEnvironmentStorageDirectory(_Environment) / "State";
+
+		if (fp_EnvironmentUsesRemoteStorage(_Environment))
+			SettingsJson["EnvironmentDataRoot"] = Traits.m_GuestDataRoot;
+
+		// A VM agent installs its files inside the guest.
+		if (!Traits.m_bRunsInGuest)
+			SettingsJson["EnvironmentStateRoot"] = f_GetEnvironmentStorageDirectory(_Environment) / "State";
 
 		return SettingsJson.f_ToString();
 	}
@@ -147,12 +166,30 @@ namespace NMib::NCloud::NAppManager
 		TCVector<CStr> Candidates;
 
 		if (_pEnvironment->m_Settings.m_AgentApplication.f_IsEmpty())
+		{
+			if (_pEnvironment->m_Settings.f_Traits().m_bRunsInGuest)
+				co_return DMibErrorInstance("Environment '{}' has no agent application configured. Set one with --agent-application."_f << _pEnvironment->m_Name);
+
 			Candidates.f_Insert(CFile::fs_GetProgramPath());
+		}
 		else
 		{
 			auto pAgentApplication = fp_FindEnvironmentAgentApplication(*_pEnvironment);
 			if (!pAgentApplication)
 				co_return DMibErrorInstance("Agent application '{}' for environment '{}' is not installed"_f << _pEnvironment->m_Settings.m_AgentApplication << _pEnvironment->m_Name);
+
+			if (f_ApplicationRemoteStorageEnvironment(*pAgentApplication))
+			{
+				co_return DMibErrorInstance
+					(
+						"Agent application '{}' for environment '{}' keeps its files in an environment, but the host needs them"_f << pAgentApplication->m_Name << _pEnvironment->m_Name
+					)
+				;
+			}
+
+			// Its files can be incomplete until the update has saved its state
+			if (pAgentApplication->m_bUpdateHoldsReboot)
+				co_return DMibErrorInstance("Agent application '{}' for environment '{}' is being updated"_f << pAgentApplication->m_Name << _pEnvironment->m_Name);
 
 			CStr Directory = pAgentApplication->f_GetDirectory();
 

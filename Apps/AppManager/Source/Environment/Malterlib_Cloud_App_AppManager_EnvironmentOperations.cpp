@@ -144,18 +144,47 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		// After a stop, applications that waited for a retry of the environment no longer do, as the stop prevents it.
-		auto UpdateDependencies = g_OnScopeExit / [this]
+		// Pass the same guest deadline across idle waits, saves and the eventual stop.
+		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+		TCSharedPointer<CFileApplyClosure> pFileApplyClosure = fg_Construct();
+		pFileApplyClosure->m_Deadline = GuestDeferralsEnd;
+		pFileApplyClosure->m_bEndsWithExplicitStart = true;
+		pFileApplyClosure->m_bAbortsStarts = true;
+
+		// Recheck dependencies after releasing the closure. A manual stop supersedes scheduled restarts and allows deferred work to see the
+		// revised state.
+		auto UpdateDependencies = g_OnScopeExit / [this, &pFileApplyClosure]
 			{
+				pFileApplyClosure.f_Clear();
+
 				if (!mp_pThis->mp_Shutdown.f_IsShuttingDown())
 					mp_pThis->fp_UpdateApplicationDependencies();
 			}
 		;
 
-		// Close update admission so the stop cannot interrupt a newly admitted update
-		auto UpdateAdmissionClosed = co_await (fp_CloseUpdateAdmissionWhenIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+		pFileApplyClosure->f_AddEnvironment(pEnvironment);
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
+
+		// Wait again after closing update admission to catch work admitted before the first wait resumed. A superseding start releases the
+		// closure immediately.
+		pFileApplyClosure->f_CloseUpdateAdmission();
+
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
+
+		// Recheck the agent before requesting shutdown of a VM owned by a window client. The host cannot stop that VM directly.
+		auto fWindowAgentError = [&]() -> CStr
+			{
+				if (pEnvironment->m_bWindowOpen && !pEnvironment->m_AgentInterface)
+					return fg_Format("Environment '{}' runs in a window and its agent is not connected. Close the window, and stop the environment again if it starts by itself.", _Name);
+
+				return {};
+			}
+		;
+
+		if (CStr Error = fWindowAgentError(); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
 
 		if (fStartedMeanwhile())
 			co_return Auditor.f_Exception(fg_Format("A start superseded the stop request for environment '{}'", _Name));
@@ -165,12 +194,15 @@ namespace NMib::NCloud::NAppManager
 		co_await (fp_SetEnvironmentStoppedManually(pEnvironment, true) % "Failed to save environment state" % Auditor);
 
 		// Check idle state after saving because work started during the save can still need to finish.
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
 		if (!pEnvironment->m_bStoppedManually || fStartedMeanwhile())
 			co_return Auditor.f_Exception(fg_Format("A start superseded the stop request for environment '{}'", _Name));
+
+		if (CStr Error = fWindowAgentError(); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
 
 		co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
 
@@ -214,15 +246,23 @@ namespace NMib::NCloud::NAppManager
 		auto pEnvironment = *pFindEnvironment;
 		umint nManualStopRequests = pEnvironment->m_nManualStopRequests;
 
-		// Run dependency handling after a restart attempt because applications could not launch while the environment was stopping.
-		auto UpdateDependencies = g_OnScopeExit / [this]
+		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
+		TCSharedPointer<CFileApplyClosure> pFileApplyClosure = fg_Construct();
+		pFileApplyClosure->m_Deadline = GuestDeferralsEnd;
+		pFileApplyClosure->m_bEndsWithManualStop = true;
+		pFileApplyClosure->m_bAbortsStarts = true;
+
+		// Release the file-apply closure before rechecking dependencies at the end of the restart.
+		auto UpdateDependencies = g_OnScopeExit / [this, &pFileApplyClosure]
 			{
+				pFileApplyClosure.f_Clear();
+
 				if (!mp_pThis->mp_Shutdown.f_IsShuttingDown())
 					mp_pThis->fp_UpdateApplicationDependencies();
 			}
 		;
 
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
@@ -258,11 +298,11 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		{
-			// Close update admission so the stop cannot interrupt a newly admitted update. The idle wait's result resumes this coroutine through
-			// the actor queue, where an update can be admitted first, so wait again with admission closed.
-			auto UpdateAdmissionClosed = pEnvironment->f_CloseUpdateAdmission();
+			// Close update admission after the idle wait and repeat the check. Keep it closed through the restart's stop unless a competing
+			// manual stop supersedes the restart.
+			pFileApplyClosure->f_CloseUpdateAdmission();
 
-			co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+			co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
 			if (pEnvironment->m_bDeleted)
 				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
@@ -270,16 +310,27 @@ namespace NMib::NCloud::NAppManager
 			if (pEnvironment->m_nManualStopRequests != nManualStopRequests)
 				co_return Auditor.f_Exception(fg_Format("Environment '{}' was stopped while it waited to restart", _Name));
 
+			// Refuse restart while a window client owns the VM. The host could request shutdown but could not restart that client's
+			// instance.
+			auto fWindowOpenError = [&]
+				{
+					return Auditor.f_Exception(fg_Format("Environment '{}' is open in a window. Close the window, and start the environment if it doesn't start by itself.", _Name));
+				}
+			;
+			if (pEnvironment->m_bWindowOpen)
+				co_return fWindowOpenError();
+
 			if (mp_pThis->mp_State.m_bStoppingApp)
 				co_return Auditor.f_Exception("The AppManager is stopping");
 
+			bool bClearsStopMark = pEnvironment->m_bStoppedManually;
 			bWasStoppedManually = pEnvironment->f_BeginStartKeepingStopMark();
 			nExplicitStarts = pEnvironment->f_CountExplicitStart();
 			nSucceededExplicitStarts = pEnvironment->m_nSucceededExplicitStarts;
 
 			co_await (fp_SetEnvironmentStoppedManually(pEnvironment, false) % "Failed to save environment state" % Auditor);
 
-			co_await (fp_WaitForEnvironmentIdle(pEnvironment) % "Failed to wait for the environment applications" % Auditor);
+			co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
 			if (pEnvironment->m_bDeleted)
 				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
@@ -287,8 +338,19 @@ namespace NMib::NCloud::NAppManager
 			if (pEnvironment->m_bStoppedManually || pEnvironment->m_nManualStopRequests != nManualStopRequests)
 				co_return Auditor.f_Exception(fg_Format("Environment '{}' was stopped while it waited to restart", _Name));
 
+			if (pEnvironment->m_bWindowOpen)
+			{
+				// Restore the manual-stop flag only if this restart cleared it and no later explicit start superseded it.
+				if (bClearsStopMark && pEnvironment->m_nExplicitStarts == nExplicitStarts)
+					co_await (fp_SetEnvironmentStoppedManually(pEnvironment, true) % "Failed to save environment state" % Auditor);
+
+				co_return fWindowOpenError();
+			}
+
 			co_await (fp_StopEnvironmentInternal(pEnvironment) % "Failed to stop environment" % Auditor);
 		}
+
+		pFileApplyClosure.f_Clear();
 
 		// Check again after the stop completes so a later manual stop can prevent the restart from launching.
 		if (pEnvironment->m_nManualStopRequests != nManualStopRequests)

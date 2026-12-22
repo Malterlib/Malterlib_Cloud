@@ -289,7 +289,9 @@ namespace NMib::NCloud::NAppManager
 		return VersionID;
 	}
 
-	void CAppManagerActor::fp_AutoUpdate_Update()
+	// The checks for pending updates after each operation don't retry a download that just failed, since they follow each other without a pause.
+	// A version manager that offers a version is always asked, as it can have been unavailable a moment ago.
+	void CAppManagerActor::fp_AutoUpdate_Update(bool _bRetryFailedDownloads)
 	{
 		if (mp_bPendingSelfUpdateInProgress || mp_State.m_bStoppingApp)
 			return;
@@ -341,6 +343,22 @@ namespace NMib::NCloud::NAppManager
 				continue;
 			}
 
+			// Remember the retry until the update starts, since the application can be busy now
+			if (_bRetryFailedDownloads)
+				pApplication->m_bRetryFailedDownload = true;
+
+			// Without a request for another check, since two failing downloads would then repeat each other forever
+			if
+			(
+				!pApplication->m_bRetryFailedDownload
+				&& pApplication->m_FailedDownload
+				&& *pApplication->m_FailedDownload == fg_Tuple(VersionID, VersionInfo.m_Time, VersionInfo.m_RetrySequence)
+			)
+			{
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "The download just failed, skip '{}'", pApplication->m_Name);
+				continue;
+			}
+
 			if (pApplication->f_IsInProgress())
 			{
 				DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "In progress, reschedule '{}': {}", pApplication->m_Name, pApplication->f_InProgressDescription());
@@ -355,6 +373,59 @@ namespace NMib::NCloud::NAppManager
 				bReschedule = true;
 				continue;
 			}
+
+			// Defer updates that would start an environment before its settings batch has finished stopping the other environments.
+			if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
+			{
+				auto *pEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(pApplication->m_Settings.m_LaunchEnvironment);
+				if (pEnvironment && mp_pEnvironmentManager->f_EnvironmentWaitsForSettingsRestart(*pEnvironment))
+				{
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "Waiting for the settings restart of its environment, reschedule '{}'", pApplication->m_Name);
+					bReschedule = true;
+					continue;
+				}
+			}
+
+			if (fp_RebootRefusesUpdate(*pApplication))
+			{
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "The host is about to reboot, reschedule '{}'", pApplication->m_Name);
+				bReschedule = true;
+				continue;
+			}
+
+			if (auto pEnvironment = mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(*pApplication))
+			{
+				// Defer automatic updates when the environment is manually stopped or parent encryption is unavailable. Dependency
+				// processing retries them after the state changes.
+				CStr StorageError;
+				CAppManagerInterface::EStatusSeverity StorageSeverity;
+				if (pEnvironment->m_bStoppedManually || !mp_pEnvironmentManager->f_EnvironmentStorageReady(*pEnvironment, StorageError, StorageSeverity))
+				{
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "Its environment is stopped or its storage is closed, skip '{}'", pApplication->m_Name);
+					continue;
+				}
+
+				// An environment that refuses file applies would refuse the update before it stops the application, and staging refuses an
+				// environment whose window session has no agent yet, which would hold the version. The restart or stop that refuses them ends
+				// with a dependency pass, and the agent of a window session runs the check when it connects, as does the end of a window
+				// session whose agent never connected.
+				if (pEnvironment->f_RefusesFileApplies() || (pEnvironment->m_bWindowOpen && !pEnvironment->m_AgentInterface))
+				{
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "Its environment refuses file applies, reschedule '{}'", pApplication->m_Name);
+					bReschedule = true;
+					continue;
+				}
+
+				bool bStartsEnvironment = !pEnvironment->m_bStarting && (!pEnvironment->f_IsStarted() || pEnvironment->m_bStopping || pEnvironment->m_nStopsWaitingForStart);
+				if ((bStartsEnvironment && pEnvironment->m_nAutoStartDelays) || (pEnvironment->m_bLastStartFailed && !pApplication->m_bRetryFailedDownload))
+				{
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Debug, "The last start of its environment failed, reschedule '{}'", pApplication->m_Name);
+					bReschedule = true;
+					continue;
+				}
+			}
+
+			pApplication->m_bRetryFailedDownload = false;
 
 			CAppManagerInterface::CApplicationUpdate Update;
 			Update.m_Version = VersionID.m_VersionID;
@@ -374,6 +445,8 @@ namespace NMib::NCloud::NAppManager
 					}
 					, fg_GetCallingHostInfo()
 					, false
+					, {}
+					, true
 				)
 				> [](TCAsyncResult<> &&_Results) mutable
 				{

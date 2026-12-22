@@ -13,9 +13,12 @@ namespace NMib::NCloud::NAppManager
 		bool m_bEnvironmentAgent = false;
 		CStr m_EnvironmentHostID;
 		TCOptional<CStr> m_UserGroupNameTransform;
+		CStr m_EnvironmentDataRoot;
 		CStr m_EnvironmentStateRoot;
 	};
 
 	CAgentDeploymentSettings const &fg_GetAgentDeploymentSettings();
+	bool fg_IsDaemonRun();
 	void fg_SetAgentAppSettings(CDistributedAppActor_Settings &o_Settings);
+	void fg_ApplyEnvironmentHostName(CStr const &_HostName);
 }

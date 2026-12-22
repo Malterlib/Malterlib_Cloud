@@ -23,6 +23,22 @@ namespace NMib::NCloud::NAppManager
 		if (_Launch.m_Name.f_IsEmpty() || _Launch.m_Executable.f_IsEmpty())
 			co_return DMibErrorInstance("Invalid launch of application in environment: name and executable are required");
 
+		bool bManagedStorage = _Launch.m_Directory.f_IsEmpty();
+		CActorSubscription FilesTurn;
+
+		if (bManagedStorage)
+		{
+			if (!CVersionManager::fs_IsValidApplicationName(_Launch.m_Name))
+				co_return DMibErrorInstance("'{}' is not a valid application name"_f << _Launch.m_Name);
+
+			co_await pThis->mp_pEnvironmentAgent->f_EnsureApplicationAccounts();
+
+			// A change of the files can outlast the wait of the host. Keep the turn until the application is recorded, since a removal checks for it.
+			FilesTurn = co_await pThis->mp_pEnvironmentAgent->fp_SequenceFiles(_Launch.m_Name);
+
+			_Launch.m_Directory = co_await pThis->mp_pEnvironmentAgent->fp_InstalledApplicationDirectory(_Launch.m_Name);
+		}
+
 		while (true)
 		{
 			auto *pStopping = pThis->mp_Applications.f_FindEqual(_Launch.m_Name);
@@ -64,6 +80,7 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		auto pApplication = pThis->mp_Applications[_Launch.m_Name] = fg_Construct(_Launch.m_Name, pThis);
+		FilesTurn.f_Clear();
 
 		auto &Application = *pApplication;
 		Application.m_bEphemeral = true;
@@ -88,7 +105,7 @@ namespace NMib::NCloud::NAppManager
 		Settings.m_bBackupEnabled = false;
 		Settings.m_bAutoUpdate = false;
 
-		co_await pThis->mp_pEnvironmentAgent->fp_PrepareLaunch(pApplication, _Launch.m_LowPortExecutables);
+		co_await pThis->mp_pEnvironmentAgent->fp_PrepareLaunch(pApplication, _Launch.m_LowPortExecutables, bManagedStorage);
 
 		if (pApplication->m_bDeleted)
 			co_return DMibErrorInstance("Application was deleted while launching");
@@ -106,10 +123,28 @@ namespace NMib::NCloud::NAppManager
 		co_return fg_Move(_Launch.m_LaunchID);
 	}
 
-	// Supplies what the application needs to launch: its OS dependencies, its user and group, and the capabilities of its files. Fails
-	// when the entry is removed or replaced meanwhile. The launch itself is made outside this function, so that its failure can stop and remove
-	// the entry.
-	TCFuture<void> CAppManagerActor::CEnvironmentAgentRole::fp_PrepareLaunch(TCSharedPointer<CApplication> _pApplication, TCVector<CStr> _LowPortExecutables)
+	TCFuture<CStr> CAppManagerActor::CEnvironmentAgentRole::fp_InstalledApplicationDirectory(CStr _Name)
+	{
+		CStr Directory = fp_ApplicationDirectory(_Name);
+
+		auto BlockingActorCheckout = fg_BlockingActor();
+
+		bool bHasDirectory = co_await
+			(
+				g_Dispatch(BlockingActorCheckout) / [Directory]()
+				{
+					return CFile::fs_FileExists(Directory, EFileAttrib_Directory);
+				}
+			)
+		;
+
+		if (!bHasDirectory)
+			co_return DMibErrorInstance("Application '{}' has no files in the environment storage; update the application to install them"_f << _Name);
+
+		co_return Directory;
+	}
+
+	TCFuture<void> CAppManagerActor::CEnvironmentAgentRole::fp_PrepareLaunch(TCSharedPointer<CApplication> _pApplication, TCVector<CStr> _LowPortExecutables, bool _bManagedStorage)
 	{
 		CStr Directory = _pApplication->m_DirectoryOverride;
 
@@ -127,6 +162,17 @@ namespace NMib::NCloud::NAppManager
 
 		// Install dependencies first because they can supply the account and capability tools used next.
 		co_await (mp_pThis->fp_EnsureOSDependencies(_pApplication) % "Failed to install the OS dependencies of the application");
+		if (_bManagedStorage)
+			co_await f_EnsureApplicationAccounts();
+
+		// A removal can delete the application while its files change, and must not delete the files before that ended
+		CActorSubscription FilesTurn;
+		if (_bManagedStorage)
+			FilesTurn = co_await fp_SequenceFiles(_pApplication->m_Name);
+
+		// A new guest image can have different numeric account IDs from the image that owned the existing application files. Resolve
+		// ownership again using the guest's account database.
+		auto AccountsTurn = co_await mp_AccountsSequencer.f_Sequence();
 
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
@@ -134,19 +180,18 @@ namespace NMib::NCloud::NAppManager
 			co_await
 				(
 					(
-						g_Dispatch(BlockingActorCheckout) / [Settings = _pApplication->m_Settings, Directory, pUniqueUserGroup = mp_pThis->mp_pUniqueUserGroup]()
+						g_Dispatch(BlockingActorCheckout) / [Settings = _pApplication->m_Settings, Directory, pUniqueUserGroup = mp_pThis->mp_pUniqueUserGroup, _bManagedStorage]()
 						{
-							fsp_CreateApplicationUserGroup
-								(
-									Settings
-									, [](CStr const &_Info)
-									{
-										DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Environment agent launch: {}", _Info);
-									}
-									, Directory / ".home"
-									, pUniqueUserGroup
-								)
+							auto fLogInfo = [](CStr const &_Info)
+								{
+									DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Environment agent launch: {}", _Info);
+								}
 							;
+
+							if (_bManagedStorage)
+								fsp_CreateApplicationAccounts(Settings, fLogInfo, Directory, pUniqueUserGroup);
+							else
+								fsp_CreateApplicationUserGroup(Settings, fLogInfo, Directory / ".home", pUniqueUserGroup);
 						}
 					)
 					% "Failed to prepare the user and group for application in environment"
@@ -154,8 +199,29 @@ namespace NMib::NCloud::NAppManager
 			;
 		}
 
+		if (_bManagedStorage)
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			co_await
+				(
+					(
+						g_Dispatch(BlockingActorCheckout) / [Directory, Settings = _pApplication->m_Settings, pUniqueUserGroup = mp_pThis->mp_pUniqueUserGroup]()
+						{
+							CStr User = pUniqueUserGroup->f_GetUser(Settings.m_RunAsUser);
+							CStr Group = pUniqueUserGroup->f_GetGroup(Settings.m_RunAsGroup);
+							fsp_ReassignApplicationFileOwnership(Directory, User, Group);
+						}
+					)
+					% "Failed to change the owners of the application files in the environment storage"
+				)
+			;
+		}
+
+		AccountsTurn.f_Clear();
+
 #ifdef DPlatformFamily_Linux
-		// Application dependencies can supply setcap.
+		// Apply ownership before capability grants because changing owners can clear them. Application dependencies can supply setcap.
 		if (!_LowPortExecutables.f_IsEmpty())
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
@@ -244,10 +310,41 @@ namespace NMib::NCloud::NAppManager
 	{
 		auto pThis = m_pThis;
 
+		// The host waits for the script and everything before it together
+		NTime::CStopwatch Stopwatch{true};
+
+		if (_Script.m_Directory.f_IsEmpty() && !_Script.m_Application.f_IsEmpty())
+		{
+			if (!CVersionManager::fs_IsValidApplicationName(_Script.m_Application))
+				co_return DMibErrorInstance("'{}' is not a valid application name"_f << _Script.m_Application);
+
+			co_await pThis->mp_pEnvironmentAgent->f_EnsureApplicationAccounts();
+
+			// The host can give up waiting for files that are still being applied, and then runs the script for the failed update. Give the turn
+			// back before the script runs, since a script that launches its application again would otherwise wait for itself.
+			co_await pThis->mp_pEnvironmentAgent->fp_SequenceFiles(_Script.m_Application).f_Timeout
+				(
+					mcp_EnvironmentScriptTimeout
+					, "Timed out waiting for the files of the application to be applied"
+				)
+			;
+
+			_Script.m_Directory = pThis->mp_pEnvironmentAgent->fp_ApplicationDirectory(_Script.m_Application);
+
+			if (!_Script.m_Environment.f_FindEqual("HOME"))
+				_Script.m_Environment["HOME"] = _Script.m_Directory + "/.home";
+			if (!_Script.m_Environment.f_FindEqual("TMPDIR"))
+				_Script.m_Environment["TMPDIR"] = _Script.m_Directory + "/.tmp";
+		}
+
 		_Script.m_RunAsUser = pThis->mp_pUniqueUserGroup->f_GetUser(_Script.m_RunAsUser);
 		_Script.m_RunAsGroup = pThis->mp_pUniqueUserGroup->f_GetGroup(_Script.m_RunAsGroup);
 
+		fp64 Remaining = mcp_EnvironmentScriptTimeout - Stopwatch.f_GetTime();
+		if (Remaining < 0.001) // The shortest timeout a timer takes
+			co_return DMibErrorInstance("Timed out before the script could be started");
+
 		CStrSecure RunAsUserPassword = fg_Move(_Script.m_RunAsUserPassword);
-		co_return co_await pThis->fp_RunBashScript(fg_Move(_Script), fg_Move(RunAsUserPassword), mcp_EnvironmentScriptTimeout);
+		co_return co_await pThis->fp_RunBashScript(fg_Move(_Script), fg_Move(RunAsUserPassword), Remaining);
 	}
 }

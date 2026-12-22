@@ -45,8 +45,17 @@ namespace NMib::NCloud::NAppManager
 			// The status sensor still shows the status from before the restart
 			pEnvironment->f_SetStatus(fg_TempCopy(pEnvironment->m_Status), pEnvironment->m_StatusSeverity);
 
-			if (pEnvironment->m_Settings.m_bAutoStart && !pEnvironment->m_bStoppedManually && !pEnvironment->m_nAutoStartDelays)
+			if
+			(
+				pEnvironment->m_Settings.m_bAutoStart
+				&& !pEnvironment->m_bStoppedManually
+				&& !pEnvironment->m_nAutoStartDelays
+				&& !pEnvironment->m_bRemoving
+				&& !pEnvironment->m_bDataRemovalStarted
+			)
+			{
 				f_EnsureEnvironmentStarted(pEnvironment) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to auto-start environment");
+			}
 		}
 	}
 
@@ -61,8 +70,18 @@ namespace NMib::NCloud::NAppManager
 			if (!Environment.m_Settings.m_bAutoStart || Environment.m_bStoppedManually)
 				continue;
 
-			if (Environment.f_IsStarted() || Environment.m_bStarting || Environment.m_bStopping || Environment.m_nAutoStartDelays)
+			if
+			(
+				Environment.f_IsStarted()
+				|| Environment.m_bStarting
+				|| Environment.m_bStopping
+				|| Environment.m_bWindowOpen
+				|| Environment.m_nAutoStartDelays
+				|| f_EnvironmentWaitsForSettingsRestart(pEnvironment)
+			)
+			{
 				continue;
+			}
 
 			CStr Error;
 			CAppManagerInterface::EStatusSeverity Severity;
@@ -77,7 +96,7 @@ namespace NMib::NCloud::NAppManager
 		}
 	}
 
-	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_EnsureEnvironmentStarted(TCSharedPointer<CEnvironment> _pEnvironment)
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_EnsureEnvironmentStarted(TCSharedPointer<CEnvironment> _pEnvironment, EEnvironmentStart _Start)
 	{
 		auto CheckDestroy = co_await mp_pThis->f_CheckDestroyedOnResume();
 
@@ -94,10 +113,10 @@ namespace NMib::NCloud::NAppManager
 		if (_pEnvironment->f_IsStarted() && !_pEnvironment->m_bStopping && !_pEnvironment->m_nStopsWaitingForStart)
 			co_return {};
 
-		co_return co_await fp_StartEnvironmentInternal(_pEnvironment);
+		co_return co_await fp_StartEnvironmentInternal(_pEnvironment, _Start);
 	}
 
-	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_StartEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment)
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_StartEnvironmentInternal(TCSharedPointer<CEnvironment> _pEnvironment, EEnvironmentStart _Start)
 	{
 		auto CheckDestroy = co_await mp_pThis->f_CheckDestroyedOnResume();
 
@@ -108,6 +127,9 @@ namespace NMib::NCloud::NAppManager
 
 			if (_pEnvironment->m_bRemoving)
 				co_return DMibErrorInstance("Environment is being removed");
+
+			if (_pEnvironment->m_bDataRemovalStarted)
+				co_return DMibErrorInstance("A removal of the environment deleted part of its data. Remove it again with --delete-application-data.");
 
 			if (mp_pThis->mp_State.m_bStoppingApp)
 				co_return DMibErrorInstance("The AppManager is stopping");
@@ -129,14 +151,21 @@ namespace NMib::NCloud::NAppManager
 			if (!bStopping)
 				break;
 
-			// Let the previous stop release shared resources before launching another instance.
+			// Let the previous stop release shared resources such as the bundle lock before launching another instance.
 			auto StopResult = co_await _pEnvironment->m_OnStopFinished.f_Insert().f_Future().f_Wrap();
 			if (!StopResult)
 				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Environment '{}' stop before start failed: {}", _pEnvironment->m_Name, StopResult.f_GetExceptionStr());
 		}
 
-		if (_pEnvironment->m_bStoppedManually)
+		if (_Start == EEnvironmentStart::mc_UnlessStoppedManually && _pEnvironment->m_bStoppedManually)
 			co_return DMibErrorInstance("Environment '{}' was stopped. Start it with --environment-start."_f << _pEnvironment->m_Name);
+
+		// The removal of storage can have given up while the start waited for a stop
+		if (_Start == EEnvironmentStart::mc_EvenIfStoppedManually && _pEnvironment->m_bStoppedManually && !_pEnvironment->m_nStorageRemovals)
+			co_return DMibErrorInstance("Environment '{}' is not needed any more"_f << _pEnvironment->m_Name);
+
+		if (_pEnvironment->m_bWindowOpen)
+			co_return DMibErrorInstance("Environment '{}' is open in a window"_f << _pEnvironment->m_Name);
 
 		{
 			CStr Error;

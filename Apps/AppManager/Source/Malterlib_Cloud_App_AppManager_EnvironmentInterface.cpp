@@ -12,7 +12,12 @@ namespace NMib::NCloud::NAppManager
 		DPublishActorFunction(CAppManagerEnvironmentInterface::f_StopApplication);
 		DPublishActorFunction(CAppManagerEnvironmentInterface::f_TerminateApplication);
 		DPublishActorFunction(CAppManagerEnvironmentInterface::f_RunScript);
+		DPublishActorFunction(CAppManagerEnvironmentInterface::f_StageApplicationFiles);
+		DPublishActorFunction(CAppManagerEnvironmentInterface::f_ApplyApplicationFiles);
+		DPublishActorFunction(CAppManagerEnvironmentInterface::f_DiscardApplicationStage);
+		DPublishActorFunction(CAppManagerEnvironmentInterface::f_RemoveApplicationStorage);
 		DPublishActorFunction(CAppManagerEnvironmentInterface::f_ConfigureAgent);
+		DPublishActorFunction(CAppManagerEnvironmentInterface::f_ShutdownEnvironment);
 	}
 
 	CAppManagerEnvironmentInterface::~CAppManagerEnvironmentInterface()
@@ -63,6 +68,7 @@ namespace NMib::NCloud::NAppManager
 	{
 		_Stream % m_Description;
 		_Stream % m_Script;
+		_Stream % m_Application;
 		_Stream % m_Directory;
 		_Stream % m_Parameter;
 		_Stream % m_Environment;
@@ -72,6 +78,67 @@ namespace NMib::NCloud::NAppManager
 		_Stream % m_bRunAsUserHasShell;
 	}
 	DMibDistributedStreamImplement(CAppManagerEnvironmentInterface::CEnvironmentScript);
+
+	template <typename tf_CStream>
+	void CAppManagerEnvironmentInterface::CStageFileContents::f_Stream(tf_CStream &_Stream)
+	{
+		_Stream % fg_Move(m_DataGenerator);
+		_Stream % fg_Move(m_Subscription);
+		_Stream % m_StartPosition;
+	}
+
+	// Stream the symlink target for every environment transfer. VersionManager negotiates that field separately in its own file protocol.
+	template <typename tf_CStream>
+	void CAppManagerEnvironmentInterface::CStageFile::f_Stream(tf_CStream &_Stream)
+	{
+		_Stream % m_FilePath;
+		_Stream % m_FileAttributes;
+		_Stream % m_WriteTime;
+		_Stream % m_FileSize;
+		_Stream % m_SymlinkContents;
+		_Stream % fg_Move(m_fGetDataGenerator);
+	}
+	DMibDistributedStreamImplement(CAppManagerEnvironmentInterface::CStageFile);
+
+	template <typename tf_CStream>
+	void CAppManagerEnvironmentInterface::CApplicationStage::f_Stream(tf_CStream &_Stream)
+	{
+		_Stream % m_Name;
+		_Stream % m_QueueSize;
+
+		if constexpr (tf_CStream::mc_Direction == NStream::EStreamDirection_Consume)
+			m_FilesGenerator = fg_Construct();
+
+		_Stream % fg_Move(*m_FilesGenerator);
+		_Stream % m_RunAsUser;
+		_Stream % m_RunAsGroup;
+		_Stream % m_bRunAsUserHasShell;
+	}
+	DMibDistributedStreamImplement(CAppManagerEnvironmentInterface::CApplicationStage);
+
+	template <typename tf_CStream>
+	void CAppManagerEnvironmentInterface::CApplicationStageResult::f_Stream(tf_CStream &_Stream)
+	{
+		_Stream % m_StageID;
+		_Stream % m_Directory;
+		_Stream % m_StageDirectory;
+		_Stream % fg_Move(m_fFinish);
+	}
+	DMibDistributedStreamImplement(CAppManagerEnvironmentInterface::CApplicationStageResult);
+
+	template <typename tf_CStream>
+	void CAppManagerEnvironmentInterface::CApplicationApply::f_Stream(tf_CStream &_Stream)
+	{
+		_Stream % m_Name;
+		_Stream % m_StageID;
+		_Stream % m_Files;
+		_Stream % m_OldFiles;
+		_Stream % m_RunAsUser;
+		_Stream % m_RunAsGroup;
+		_Stream % m_bRunAsUserHasShell;
+		_Stream % m_bFailOnExisting;
+	}
+	DMibDistributedStreamImplement(CAppManagerEnvironmentInterface::CApplicationApply);
 
 	template <typename tf_CStream>
 	void CAppManagerEnvironmentInterface::CApplicationStateChange::f_Stream(tf_CStream &_Stream)

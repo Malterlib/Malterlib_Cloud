@@ -16,6 +16,16 @@ namespace NMib::NCloud::NAppManager
 	;
 #endif
 
+	bool CAppManagerActor::fp_RebootRefusesGuestWork() const
+	{
+		return mp_bRebooting || mp_nRebootsPastDeadline;
+	}
+
+	bool CAppManagerActor::fp_RebootRefusesUpdate(CApplication const &_Application) const
+	{
+		return mp_bRebooting || (mp_nRebootsPastDeadline && !_Application.m_Settings.m_LaunchEnvironment.f_IsEmpty());
+	}
+
 	auto CAppManagerActor::fp_Reboot(bool _bErrorOnPreventReboot) -> TCFuture<ERebootResult>
 	{
 #ifndef DPlatformFamily_Linux
@@ -23,21 +33,52 @@ namespace NMib::NCloud::NAppManager
 #else
 		CStopwatch Stopwatch{true};
 
+		// Each request ends only its own refusal, since a request that fails can overlap one that still waits
+		TCSharedPointer<bool> pPastDeadline = fg_Construct(false);
+		auto EndRefusal = g_OnScopeExitActor / [this, pPastDeadline]
+			{
+				if (*pPastDeadline)
+					--mp_nRebootsPastDeadline;
+
+				if (!fp_RebootRefusesGuestWork() && mp_bPendingAutoUpdate)
+					fp_AutoUpdate_Update(false);
+			}
+		;
+
+		fp64 HostPreventedSeconds = 0.0;
 		while (true)
 		{
 			if (mp_bRebooting)
 				co_return ERebootResult::mc_AlreadyScheduled;
 
-			if (Stopwatch.f_GetTime() > 10_minutes)
+			if (HostPreventedSeconds > 10_minutes)
 			{
 				DMibLogWithCategory(Malterlib/Cloud/AppManager, Critical, "Aborted reboot due to timeout. Reboot has to be scheduled manually.");
 				co_return ERebootResult::mc_AlreadyScheduled;
 			}
 
-			if (!co_await mp_pRebootPrevention->f_CheckAndLog({.m_bErrorOnPreventReboot = _bErrorOnPreventReboot, .m_bCriticalLog = Stopwatch.f_GetTime() > 5_minutes}))
+			bool bIgnoreGuestDeferrals = Stopwatch.f_GetTime() >= CAppManagerGuestDeferral::mc_LimitSeconds;
+			if (bIgnoreGuestDeferrals && !fg_Exchange(*pPastDeadline, true))
+				++mp_nRebootsPastDeadline;
+
+			CStopwatch IterationStopwatch{true};
+			auto Prevented = co_await mp_pRebootPrevention->f_CheckAndLog
+				(
+					{
+						.m_bErrorOnPreventReboot = _bErrorOnPreventReboot
+						, .m_bCriticalLog = Stopwatch.f_GetTime() > 5_minutes
+						, .m_bIgnoreGuestDeferrals = bIgnoreGuestDeferrals
+					}
+				)
+			;
+
+			if (Prevented == CRebootPreventionTracker::EPreventedReboot::mc_None)
 				break;
 
 			co_await fg_Timeout(10.0);
+
+			if (Prevented == CRebootPreventionTracker::EPreventedReboot::mc_Host)
+				HostPreventedSeconds += IterationStopwatch.f_GetTime();
 		}
 
 		if (mp_bRebooting)
@@ -129,6 +170,26 @@ namespace NMib::NCloud::NAppManager
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Reboot failed: {}", Result.f_GetExceptionStr());
 			co_return Result.f_GetException();
 		}
+
+		// The script stops AppManager after it returned, so a failure there is only noticed by still running
+		fg_OneshotTimer
+			(
+				10_minutes
+				, [this]() -> TCFuture<void>
+				{
+					if (mp_State.m_bStoppingApp)
+						co_return {};
+
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Critical, "The reboot script did not stop AppManager. Reboot has to be scheduled manually.");
+
+					mp_bRebooting = false;
+					if (!fp_RebootRefusesGuestWork() && mp_bPendingAutoUpdate)
+						fp_AutoUpdate_Update(false);
+
+					co_return {};
+				}
+			)
+		;
 
 		co_return ERebootResult::mc_Scheduled;
 #endif

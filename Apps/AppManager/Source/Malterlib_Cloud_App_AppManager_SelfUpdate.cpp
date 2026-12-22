@@ -50,6 +50,10 @@ namespace NMib::NCloud::NAppManager
 							, SourceDir / mcp_pArchiveUnpackDirectory
 							, SourceDir / ".tmp"
 							, SourceDir / ".home"
+							, SourceDir / mcp_pEnvironmentStorageDirectory
+							, SourceDir / mcp_pVMImagesDirectory
+							, SourceDir / "*" / mcp_pEnvironmentStorageDirectory
+							, SourceDir / "*" / mcp_pVMImagesDirectory
 						}
 					;
 

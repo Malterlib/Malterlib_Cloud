@@ -7,6 +7,62 @@
 
 namespace NMib::NCloud
 {
+	namespace
+	{
+		NStr::CStr fg_SanitizeHostNameLabel(NStr::CStr const &_Name)
+		{
+			NStr::CStr Sanitized;
+			for (ch8 const *pChar = _Name.f_GetStr(); *pChar; ++pChar)
+			{
+				ch8 Char = *pChar;
+				bool bValid = (Char >= 'a' && Char <= 'z') || (Char >= 'A' && Char <= 'Z') || (Char >= '0' && Char <= '9') || Char == '-';
+
+				ch8 Append[2] = {bValid ? Char : ch8('-'), 0};
+				Sanitized += Append;
+			}
+
+			while (Sanitized.f_StartsWith("-"))
+				Sanitized = Sanitized.f_Extract(1);
+			while (Sanitized.f_EndsWith("-"))
+				Sanitized = Sanitized.f_Left(Sanitized.f_GetLen() - 1);
+
+			return Sanitized;
+		}
+	}
+
+	// Form one DNS label of at most 63 bytes from the computer and environment names. Include a hash when shortening so labels with the
+	// same prefix can stay distinct.
+	NStr::CStr fg_AppManager_EnvironmentHostName(NStr::CStr const &_ComputerName, NStr::CStr const &_EnvironmentName)
+	{
+		using namespace NStr;
+
+		constexpr umint c_MaxLabelLength = 63;
+		constexpr umint c_MaxEnvironmentLength = c_MaxLabelLength - 17;
+
+		CStr FullComputer = fg_SanitizeHostNameLabel(_ComputerName);
+		CStr Environment = fg_SanitizeHostNameLabel(_EnvironmentName);
+		if
+		(
+			Environment != _EnvironmentName
+			|| Environment.f_GetLen() > c_MaxEnvironmentLength
+			|| (!FullComputer.f_IsEmpty() && FullComputer.f_GetLen() + 1 + Environment.f_GetLen() > c_MaxLabelLength)
+		)
+		{
+			CStr HashData = _ComputerName + "\n" + _EnvironmentName;
+			CStr Hash = NCryptography::CHash_SHA256::fs_DigestFromData(HashData.f_GetStr(), HashData.f_GetLen()).f_GetString().f_Left(12);
+			if (Environment.f_GetLen() + 1 + Hash.f_GetLen() > c_MaxEnvironmentLength)
+				Environment = fg_SanitizeHostNameLabel(Environment.f_Left(c_MaxEnvironmentLength - 1 - Hash.f_GetLen()));
+
+			Environment = Environment.f_IsEmpty() ? Hash : CStr("{}-{}"_f << Environment << Hash);
+		}
+
+		CStr Computer = fg_SanitizeHostNameLabel(FullComputer.f_Left(c_MaxLabelLength - Environment.f_GetLen() - 1));
+		if (Computer.f_IsEmpty())
+			return Environment;
+
+		return "{}-{}"_f << Computer << Environment;
+	}
+
 	NStr::CStr fg_AppManager_SanitizeGuestText(NStr::CStr const &_Text, umint _MaxLength)
 	{
 		umint Length = _Text.f_GetLen();
@@ -60,6 +116,23 @@ namespace NMib::NCloud
 
 namespace NMib::NCloud::NAppManager
 {
+	CStr CAppManagerActor::CEnvironmentManager::fp_GetEnvironmentHostName(CEnvironment const &_Environment, CStr &o_Error)
+	{
+		if (!_Environment.m_Settings.f_Traits().m_bRunsInGuest)
+			return {};
+
+		// A VM agent reads its name at daemon startup.
+		try
+		{
+			return fg_AppManager_EnvironmentHostName(NProcess::NPlatform::fg_Process_GetComputerName(), _Environment.m_Name);
+		}
+		catch (CException const &_Exception)
+		{
+			o_Error = "Failed to get the computer name for the host name of environment '{}': {}"_f << _Environment.m_Name << _Exception;
+			return {};
+		}
+	}
+
 	void CAppManagerActor::CEnvironmentManager::fp_SendEnvironmentAgentConfig(CEnvironment &_Environment)
 	{
 		if (!_Environment.m_AgentInterface)
@@ -105,6 +178,9 @@ namespace NMib::NCloud::NAppManager
 
 		TCSharedPointer<CEnvironment> pEnvironment = *pFindEnvironment;
 
+		pEnvironment->m_LastAgentConfigurationStart = CAppManagerGuestDeferral::fs_Now();
+		if (!pEnvironment->m_nPendingAgentConfigurations)
+			pEnvironment->m_AgentConfigurationDeferral.f_Update(true, pEnvironment->m_LastAgentConfigurationStart);
 		++pEnvironment->m_nPendingAgentConfigurations;
 		umint Sequence = ++pEnvironment->m_AgentConfigurationSequence;
 		pEnvironment->f_EndWithAgent<void>
@@ -129,6 +205,8 @@ namespace NMib::NCloud::NAppManager
 
 				if (--pEnvironment->m_nPendingAgentConfigurations)
 					return;
+
+				pEnvironment->m_AgentConfigurationDeferral.f_Update(false, CAppManagerGuestDeferral::fs_Now());
 
 				auto OnConfigured = fg_Move(pEnvironment->m_OnAgentConfigured);
 				for (auto &Promise : OnConfigured)
@@ -156,10 +234,29 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_WaitForPendingAgentConfigurations(TCSharedPointer<CEnvironment> _pEnvironment)
+	// For a guest, use the later of the current deferral deadline and one limit after the newest request. A shared deadline supplied by the
+	// caller can shorten that wait.
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_WaitForPendingAgentConfigurations(TCSharedPointer<CEnvironment> _pEnvironment, TCOptional<fp64> _GuestDeferralsEnd)
 	{
-		if (_pEnvironment->m_nPendingAgentConfigurations)
+		if (!_pEnvironment->m_nPendingAgentConfigurations)
+			co_return {};
+
+		if (!_pEnvironment->m_Settings.f_Traits().m_bRunsInGuest)
+		{
 			co_await _pEnvironment->m_OnAgentConfigured.f_Insert().f_Future();
+			co_return {};
+		}
+
+		CStr TimeoutError = "The agent of environment '{}' did not finish its configuration within the limit of guest deferrals"_f << _pEnvironment->m_Name;
+		fp64 End = fg_Max(_pEnvironment->m_AgentConfigurationDeferral.f_End(), _pEnvironment->m_LastAgentConfigurationStart + CAppManagerGuestDeferral::mc_LimitSeconds);
+		if (_GuestDeferralsEnd)
+			End = fg_Min(End, *_GuestDeferralsEnd);
+		fp64 Remaining = End - CAppManagerGuestDeferral::fs_Now();
+
+		if (Remaining < 0.001)
+			co_return DMibErrorInstance(TimeoutError);
+
+		co_await _pEnvironment->m_OnAgentConfigured.f_Insert().f_Future().f_Timeout(Remaining, TimeoutError);
 
 		co_return {};
 	}
@@ -180,12 +277,25 @@ namespace NMib::NCloud::NAppManager
 		fp_SendEnvironmentAgentConfig(*_pEnvironment);
 
 		_pEnvironment->m_bStarted = true;
+		if (_pEnvironment->m_Actor)
+			_pEnvironment->m_Actor(&CEnvironmentActor::f_SetAgentConnected, true) > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to report the connected agent to its environment");
 
+		_pEnvironment->m_bLastStartFailed = false;
 		_pEnvironment->f_SetStatus("Running", CAppManagerInterface::EStatusSeverity_None);
 
 		auto OnAgentConnected = fg_Move(_pEnvironment->m_OnAgentConnected);
 		for (auto &Promise : OnAgentConnected)
 			Promise.f_SetResult();
+
+		// A windowed VM can register outside the usual start coroutine. Recheck dependencies on registration so waiting applications can
+		// launch.
+		if (!mp_pThis->mp_Shutdown.f_IsShuttingDown())
+		{
+			if (_pEnvironment->m_bWindowOpen)
+				mp_pThis->fp_UpdateApplicationDependencies();
+			else if (mp_pThis->mp_bPendingAutoUpdate)
+				mp_pThis->fp_AutoUpdate_Update(false);
+		}
 
 		co_return {};
 	}
@@ -195,6 +305,12 @@ namespace NMib::NCloud::NAppManager
 		bool bWasStarted = _pEnvironment->m_bStarted;
 
 		_pEnvironment->m_bStarted = false;
+		if (bWasStarted && _pEnvironment->m_Actor)
+		{
+			_pEnvironment->m_Actor(&CEnvironmentActor::f_SetAgentConnected, false)
+				> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to report the disconnected agent to its environment")
+			;
+		}
 
 		if (_pEnvironment->m_AgentInterface)
 		{
@@ -209,7 +325,7 @@ namespace NMib::NCloud::NAppManager
 		_pEnvironment->m_AgentHostID = {};
 
 		// Clear the last update report when the agent disconnects. The agent reports any still-running install again after reconnecting.
-		_pEnvironment->m_AgentUpdateInProgress = {};
+		_pEnvironment->f_SetAgentUpdateInProgress({});
 
 		if (!_pEnvironment->m_bStopping && bWasStarted)
 			_pEnvironment->f_SetStatus("Agent disconnected", CAppManagerInterface::EStatusSeverity_Error);
@@ -222,8 +338,12 @@ namespace NMib::NCloud::NAppManager
 
 			pApplication->f_Clear();
 
-			// Discard the interface when the agent disconnects so a later stop cannot wait on the application's old pre-stop hook.
-			mp_pThis->fp_DiscardPreviousAppInterface(*pApplication);
+			// Applications in a virtual machine in a window run on and keep their own connection. The agent hands the process over again when it
+			// reconnects, but the application then doesn't register again.
+			if (!_pEnvironment->m_bWindowOpen || _pEnvironment->m_Actor)
+				mp_pThis->fp_DiscardPreviousAppInterface(*pApplication);
+			else
+				pApplication->m_bDistributedStartupFinished = true; // The end of a launch would clear the interface, also one that registers until then
 
 			mp_pThis->fp_AbortPendingDistributedAppWaits(*pApplication, "Environment '{}' agent disconnected"_f << _pEnvironment->m_Name);
 

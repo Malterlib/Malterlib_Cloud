@@ -17,6 +17,7 @@ namespace NMib::NCloud::NAppManager
 			TCSharedPointer<NAtomic::TCAtomic<bool>> m_pAbort;
 			bool m_bForceInstall = false;
 			bool m_bMoveSourceFiles = false; /// Move extracted files on the same filesystem to preserve hard links.
+			bool m_bEnvironmentManagedStorage = false;
 		};
 
 		CPackageInstaller(COptions &&_Options);
@@ -27,6 +28,7 @@ namespace NMib::NCloud::NAppManager
 		void fp_CheckAbort() const;
 		TCVector<CFile::CFoundFile> fp_SourceEntries() const;
 		CStr fp_DestinationPath(CFile::CFoundFile const &_Found) const;
+		static bool fsp_IsInEnvironmentStorage(CStr const &_RelativePath, bool _bDirectory);
 		bool fp_IsAllowedToExist(CStr const &_Path) const;
 		void fp_MoveFile(CStr const &_Source, CStr const &_Destination) const;
 #ifndef DPlatformFamily_Windows

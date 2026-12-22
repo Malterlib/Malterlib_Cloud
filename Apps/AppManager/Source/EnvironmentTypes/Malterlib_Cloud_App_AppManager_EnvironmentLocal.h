@@ -15,7 +15,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> f_Launch() override;
 
 	protected:
-		TCFuture<void> fp_StopInstance() override;
+		TCFuture<void> fp_StopInstance(bool _bGuestShutsDown) override;
 		TCFuture<void> fp_ForceStop() override;
 		TCFuture<void> fp_Destroy() override;
 

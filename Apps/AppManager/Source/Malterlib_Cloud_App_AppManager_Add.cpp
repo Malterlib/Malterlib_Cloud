@@ -70,6 +70,11 @@ namespace NMib::NCloud::NAppManager
 				co_return Auditor.f_Exception(Error);
 		}
 
+		State.m_pRemoteStorageEnvironment = mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(*pApplication);
+
+		if (CStr Error = mp_pEnvironmentManager->f_CheckApplicationEncryptionStorage(*pApplication); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
+
 		if (pApplication->f_IsChildApp())
 		{
 			auto *pParentApplication = mp_Applications.f_FindEqual(pApplication->m_Settings.m_ParentApplication);
@@ -91,14 +96,34 @@ namespace NMib::NCloud::NAppManager
 		if (fp_ApplicationExistsInState(pApplication->m_Name))
 			co_return Auditor.f_Exception(fg_Format("Application with name '{}' already exists", pApplication->m_Name));
 
-		// Reserve the application name before any add can write to its shared staging or install directories.
-		if (mp_AddingApplications.f_FindEqual(pApplication->m_Name))
-			co_return Auditor.f_Exception(fg_Format("Application with name '{}' is already being added", pApplication->m_Name));
+		// Reserve the application name before any add can write to its shared staging or install directories. The file systems of macOS and Windows usually
+		// ignore case, and where the other application ends up can still change with the settings of its version.
+		for (auto &pOther : mp_AddingApplications)
+		{
+			if (fg_AppManager_FoldFileName(pOther->m_Name) == fg_AppManager_FoldFileName(pApplication->m_Name))
+				co_return Auditor.f_Exception(fg_Format("Application with name '{}' is already being added", pOther->m_Name));
+		}
+
+		// The settings of a local package, which can move the application to an environment, aren't known yet
+		if (State.m_Params.m_FromLocalFile.f_IsEmpty())
+		{
+			if (CStr Sharing = fp_FindApplicationSharingDirectory(*pApplication); !Sharing.f_IsEmpty())
+				co_return Auditor.f_Exception(fg_Format("Application '{}' would share the directory of application '{}'", pApplication->m_Name, Sharing));
+		}
 
 		mp_AddingApplications[pApplication->m_Name] = pApplication;
 		auto fReleaseName = [this, Name = pApplication->m_Name, pApplication]
 			{
 				mp_AddingApplications.f_Remove(Name);
+				mp_AddingApplicationsInStorage.f_Remove(Name);
+
+				// Environments that mount the directory, and updates in them, wait while encrypted storage is set up there
+				if (!pApplication->m_Settings.m_EncryptionStorage.f_IsEmpty())
+				{
+					mp_bPendingAutoUpdate = true;
+					if (!mp_Shutdown.f_IsShuttingDown())
+						fp_UpdateApplicationDependencies();
+				}
 			}
 		;
 		auto AddingScope = g_OnScopeExit / [&]
@@ -135,10 +160,19 @@ namespace NMib::NCloud::NAppManager
 #endif
 		State.m_Params.m_fOnInfo("Unpacking application");
 
-		TCVector<CStr> Files = co_await fp_AddApplication_InstallOnHost(pState);
+		// An executable in environment-managed storage needs a package to create its guest application directory.
+		TCVector<CStr> Files;
+		if (!State.m_pRemoteStorageEnvironment)
+			Files = co_await fp_AddApplication_InstallOnHost(pState);
+		else if (!State.m_bNullApplication)
+			Files = co_await fp_AddApplication_InstallInEnvironment(pState);
 
 		if (fp_ApplicationExistsInState(pApplication->m_Name))
 			co_return Auditor.f_Exception(fg_Format("Application with name '{}' already exists", pApplication->m_Name));
+
+		// An installed application can have the same name in a different case, which guest storage can treat as the same.
+		if (CStr Sharing = mp_pEnvironmentManager->f_FindApplicationSharingEnvironmentStorage(pApplication->m_Name, pApplication->m_Settings); !Sharing.f_IsEmpty())
+			co_return Auditor.f_Exception(fg_Format("Application '{}' would share the environment storage of application '{}'", pApplication->m_Name, Sharing));
 
 		if (CleanupDownload)
 		{
@@ -240,6 +274,8 @@ namespace NMib::NCloud::NAppManager
 		CStr VersionManagerApplication = State.m_Params.m_Settings.m_VersionManagerApplication;
 
 		CStr Platform = DMalterlibCloudPlatform;
+		if (auto *pEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(State.m_Params.m_Settings.m_LaunchEnvironment))
+			Platform = (*pEnvironment)->m_Settings.f_Traits().m_GuestPlatform;
 		if (State.m_Params.m_Version && !State.m_Params.m_Version->m_Platform.f_IsEmpty())
 			Platform = State.m_Params.m_Version->m_Platform;
 		if (!CVersionManager::fs_IsValidPlatform(Platform))
@@ -395,10 +431,17 @@ namespace NMib::NCloud::NAppManager
 		auto &Auditor = State.m_Auditor;
 		auto pApplication = State.m_pApplication;
 
+		// Check environment access before downloading into its staged storage. The download pins the environment while it writes.
+		if (State.m_pRemoteStorageEnvironment)
+			co_await mp_pEnvironmentManager->f_CheckEnvironmentAccess(State.m_pRemoteStorageEnvironment->m_Name, State.m_Params.m_CallingHostInfo);
+
 		// Refuse an add that would download, start an environment or mount encrypted storage after shutdown begins. The stop pass may
 		// already have collected the applications it closes.
 		if (mp_State.m_bStoppingApp && (!State.m_bNullApplication || !pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty() || !pApplication->m_Settings.m_EncryptionStorage.f_IsEmpty()))
 			co_return Auditor.f_Exception("The AppManager is shutting down");
+
+		if (CStr Error = mp_pEnvironmentManager->f_CheckEnvironmentApplicationAccount(pApplication->m_Name, pApplication->m_Settings); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
 
 		co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, State.m_Params.m_bForceOverwriteEncryption) % Auditor);
 
@@ -412,11 +455,45 @@ namespace NMib::NCloud::NAppManager
 		auto pApplication = State.m_pApplication;
 		CStr VersionManagerApplication = State.m_Params.m_Settings.m_VersionManagerApplication;
 
-		CStr DownloadDirectoryRoot = pApplication->f_GetDirectory() / "TempVersionDownload";
+		// Reserve the application name in the environment before starting the download. Case-insensitive storage can map another spelling
+		// to the same directory.
+		if (CStr Sharing = mp_pEnvironmentManager->f_FindApplicationSharingEnvironmentStorage(pApplication->m_Name, pApplication->m_Settings); !Sharing.f_IsEmpty())
+			co_return Auditor.f_Exception(fg_Format("Application '{}' would share the environment storage of application '{}'", pApplication->m_Name, Sharing));
+
+		if (State.m_pRemoteStorageEnvironment)
+		{
+			if (CStr Error = mp_pEnvironmentManager->f_CheckEnvironmentStagingStorage(*State.m_pRemoteStorageEnvironment); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
+
+			mp_AddingApplicationsInStorage[pApplication->m_Name] = pApplication;
+		}
+
+		CStr DownloadDirectoryRoot;
+		if (State.m_pRemoteStorageEnvironment)
+			DownloadDirectoryRoot = mp_pEnvironmentManager->f_GetEnvironmentStorageDirectory(*State.m_pRemoteStorageEnvironment) / ".AppStage" / pApplication->m_Name / "Download";
+		else
+			DownloadDirectoryRoot = pApplication->f_GetDirectory() / "TempVersionDownload";
 		CStr DownloadDirectory = DownloadDirectoryRoot / fg_FastRandomID();
 
 		// Record the download path before starting the transfer so failure or rejection can still trigger cleanup.
 		*State.m_pDownloadDirectory = DownloadDirectory;
+
+		// Hold the staging lease until download writes end. Closing encryption must wait because the receiver accesses storage by path.
+		CEnvironmentLease DownloadStaging;
+
+		if (State.m_pRemoteStorageEnvironment)
+		{
+			// Keep the environment registered while the download holds its staging lease so encryption close can find the
+			// write.
+			auto *pCurrentEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(State.m_pRemoteStorageEnvironment->m_Name);
+			if (!pCurrentEnvironment || *pCurrentEnvironment != State.m_pRemoteStorageEnvironment)
+				co_return Auditor.f_Exception(fg_Format("Launch environment '{}' is being removed", State.m_pRemoteStorageEnvironment->m_Name));
+
+			if (CStr Error = mp_pEnvironmentManager->f_CheckEnvironmentAcceptsApplications(State.m_pRemoteStorageEnvironment->m_Name); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
+
+			DownloadStaging = State.m_pRemoteStorageEnvironment->f_HoldForHostStaging();
+		}
 
 		State.m_Params.m_fOnInfo(fg_Format("Downloading version '{}' from version managers", State.m_VersionID));
 		auto VersionInfo = co_await
@@ -486,6 +563,67 @@ namespace NMib::NCloud::NAppManager
 			co_await mp_pEnvironmentManager->f_CheckEnvironmentAccess(pApplication->m_Settings.m_LaunchEnvironment, State.m_Params.m_CallingHostInfo);
 		}
 
+		// Recheck the launch environment after applying package metadata. It can differ from the environment used to select the download
+		// platform.
+		if (auto *pEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(pApplication->m_Settings.m_LaunchEnvironment))
+		{
+			bool bAutomaticPlatform
+				= State.m_Params.m_FromLocalFile.f_IsEmpty() && !State.m_bNullApplication && !(State.m_Params.m_Version && !State.m_Params.m_Version->m_Platform.f_IsEmpty())
+			;
+			CStr const &VersionPlatform = pApplication->m_LastInstalledVersion.m_Platform;
+			CStr GuestPlatform = (*pEnvironment)->m_Settings.f_Traits().m_GuestPlatform;
+			if (bAutomaticPlatform && VersionPlatform != GuestPlatform)
+			{
+				co_return Auditor.f_Exception
+					(
+						"Version for platform '{}' cannot launch in environment '{}', which runs '{}'. Specify the launch environment when adding the application."_f
+						<< VersionPlatform
+						<< pApplication->m_Settings.m_LaunchEnvironment
+						<< GuestPlatform
+					)
+				;
+			}
+		}
+
+		State.m_pRemoteStorageEnvironment = mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(*pApplication);
+
+		if (CStr Error = mp_pEnvironmentManager->f_CheckApplicationEncryptionStorage(*pApplication); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
+
+		if (CStr Error = mp_pEnvironmentManager->f_CheckParentApplicationStorage(pApplication->m_Settings); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
+
+		if (State.m_pRemoteStorageEnvironment)
+		{
+			// The agent refuses other names. Packages are checked by the VersionManager, but an application without a package can have any name.
+			if (!CVersionManager::fs_IsValidApplicationName(pApplication->m_Name))
+				co_return Auditor.f_Exception(fg_Format("'{}' is not a valid name for an application in an environment", pApplication->m_Name));
+
+			// Children keep the name of a removed parent, and their files are on the host
+			for (auto *pApplications : {&mp_Applications, &mp_AddingApplications})
+			{
+				for (auto &pChild : *pApplications)
+				{
+					if (pChild->m_Settings.m_ParentApplication == pApplication->m_Name)
+					{
+						co_return Auditor.f_Exception
+							(
+								"Application '{}' has '{}' as its parent application, which therefore cannot keep its files in environment-managed storage"_f
+								<< pChild->m_Name
+								<< pApplication->m_Name
+							)
+						;
+					}
+				}
+			}
+		}
+
+		if (CStr Sharing = mp_pEnvironmentManager->f_FindApplicationSharingEnvironmentStorage(pApplication->m_Name, pApplication->m_Settings); !Sharing.f_IsEmpty())
+			co_return Auditor.f_Exception(fg_Format("Application '{}' would share the environment storage of application '{}'", pApplication->m_Name, Sharing));
+
+		if (CStr Sharing = fp_FindApplicationSharingDirectory(*pApplication); !Sharing.f_IsEmpty())
+			co_return Auditor.f_Exception(fg_Format("Application '{}' would share the directory of application '{}'", pApplication->m_Name, Sharing));
+
 		CEnvironmentLease PendingInstall;
 		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
 		{
@@ -500,6 +638,32 @@ namespace NMib::NCloud::NAppManager
 			PendingInstall = State.m_pPendingInstallEnvironment->f_HoldForInstall();
 		}
 
+		// An environment can already name an agent application that is added later. Check before the setup of the encryption, which can format the storage.
+		if (CStr Error = mp_pEnvironmentManager->f_CheckEnvironmentApplicationAccount(pApplication->m_Name, pApplication->m_Settings); !Error.f_IsEmpty())
+		{
+			// A download needs the storage before the settings of the version are known. Nothing else would close it for an application that isn't added.
+			// Delete the download first, which is in that storage.
+			{
+				auto BlockingActorCheckout = fg_BlockingActor();
+				co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [Directory = fg_Move(*State.m_pDownloadDirectory)]
+						{
+							fsp_CleanUpStagingDirectory(Directory, false);
+						}
+					)
+				;
+			}
+
+			auto CloseResult = co_await pApplication->f_CloseEncryption(0).f_Wrap();
+			if (!CloseResult)
+				Auditor.f_Error(fg_Format("Failed to close the encrypted storage of application '{}': {}", pApplication->m_Name, CloseResult.f_GetExceptionStr()));
+
+			co_return Auditor.f_Exception(Error);
+		}
+
+		mp_AddingApplicationsInStorage[pApplication->m_Name] = pApplication;
+
 		if (!State.m_Params.m_FromLocalFile.f_IsEmpty())
 		{
 			if (mp_State.m_bStoppingApp && (!State.m_bNullApplication || !pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty()))
@@ -509,6 +673,34 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		co_return fg_Move(PendingInstall);
+	}
+
+	// The file systems of macOS and Windows usually ignore case, so applications whose names differ only in case would share a directory there and change
+	// the owner of each other's files.
+	CStr CAppManagerActor::fp_FindApplicationSharingDirectory(CApplication const &_Application)
+	{
+#ifndef DPlatformFamily_Linux
+		if (mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(_Application))
+			return {};
+
+		CStr Directory = fg_AppManager_FoldFileName(_Application.f_GetDirectory());
+		for (auto &pOther : mp_Applications)
+		{
+			if (mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(*pOther))
+				continue;
+
+			CStr OtherDirectory = pOther->f_GetDirectory();
+			if (pOther->m_Name != _Application.m_Name && fg_AppManager_FoldFileName(OtherDirectory) == Directory)
+				return pOther->m_Name;
+
+			// The directory of a removed parent remains for its children
+			auto &OtherParent = pOther->m_Settings.m_ParentApplication;
+			if (!OtherParent.f_IsEmpty() && OtherParent != _Application.m_Name && fg_AppManager_FoldFileName(CFile::fs_GetPath(OtherDirectory)) == Directory)
+				return OtherParent;
+		}
+#endif
+
+		return {};
 	}
 
 	bool CAppManagerActor::fp_ApplicationExistsInState(CStr const &_Name) const

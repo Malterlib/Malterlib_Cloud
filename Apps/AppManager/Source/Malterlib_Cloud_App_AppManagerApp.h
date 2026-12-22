@@ -29,8 +29,40 @@ namespace NMib::NCloud
 		-> COnScopeExitShared
 	;
 
+	bool fg_AppManager_IsValidVMProvisionUsername(NStr::CStr const &_Username);
+
+	/// Track a monotonic guest deferral window. Keep its original start time if activity resumes before the cooldown expires.
+	struct CAppManagerGuestDeferral
+	{
+		void f_Update(bool _bActive, fp64 _Now);
+		bool f_Defers(fp64 _Now) const;
+		fp64 f_End() const;
+
+		static fp64 fs_Now();
+
+		static constexpr fp64 mc_LimitSeconds = 60.0 * 60.0;
+
+		fp64 m_Start = 0.0;
+		fp64 m_Finished = 0.0;
+		bool m_bActive = false;
+		bool m_bFinished = false;
+	};
+
 	NStr::CStr fg_AppManager_SanitizeGuestText(NStr::CStr const &_Text, umint _MaxLength);
 	NStr::CStr fg_AppManager_SanitizeGuestError(NStr::CStr const &_Error, umint _MaxLength);
+
+	struct CAppManagerEnvironmentSocketDirectory
+	{
+		NStr::CStr m_SharedDirectory; /// Directory containing the per-environment directories. Empty for the temporary directory fallback.
+		NStr::CStr m_EnvironmentDirectory;
+		NStr::CStr m_SocketPath;
+	};
+
+	auto fg_AppManager_EnvironmentSocketDirectory(NStr::CStr const &_RootDirectory, NStr::CStr const &_EnvironmentName, bool _bRunningAsRoot) -> CAppManagerEnvironmentSocketDirectory;
+	void fg_AppManager_PrepareEnvironmentSocketDirectory(CAppManagerEnvironmentSocketDirectory const &_Directory);
+
+	bool fg_AppManager_HostsFileHasHostName(NStr::CStr const &_Hosts, NStr::CStr const &_HostName);
+	NStr::CStr fg_AppManager_EnvironmentHostName(NStr::CStr const &_ComputerName, NStr::CStr const &_EnvironmentName);
 
 	struct CAppManagerOSIdentity
 	{
@@ -59,6 +91,7 @@ namespace NMib::NCloud
 	;
 
 	bool fg_AppManager_HasLinkedParent(NStr::CStr const &_Directory, NStr::CStr const &_File);
+	NStr::CStr fg_AppManager_FoldFileName(NStr::CStr const &_File);
 	bool fg_AppManager_IsInPrivateDirectory(NStr::CStr const &_File);
 	void fg_AppManager_DeleteApplicationFile(NStr::CStr const &_Directory, NStr::CStr const &_File);
 	void fg_AppManager_CreateApplicationDirectory(NStr::CStr const &_Directory, NStr::CStr const &_RelativeDirectory);

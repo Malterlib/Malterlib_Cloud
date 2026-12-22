@@ -22,6 +22,16 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = fp_CheckNotStoppedManually(_pApplication, *_pEnvironment))
 			co_return pException;
 
+		bool bGuestWait = _pEnvironment->m_Settings.f_Traits().m_bRunsInGuest;
+		if (bGuestWait)
+			++_pApplication->m_nGuestWaits;
+		auto EndGuestWait = g_OnScopeExit / [_pApplication, bGuestWait]
+			{
+				if (bGuestWait)
+					--_pApplication->m_nGuestWaits;
+			}
+		;
+
 		CEnvironmentLaunchPreparation Preparation;
 
 		// Let the launch reply complete outside the abort check so a removal that occurs during launch can still clean up the resulting
@@ -231,6 +241,17 @@ namespace NMib::NCloud::NAppManager
 		CEnvironmentLaunchPreparation Preparation;
 		Preparation.m_LowPortExecutables = co_await fp_FindLowPortExecutablesToLaunch(_pApplication, _pEnvironment);
 
+		auto InterfaceAddress = co_await f_EnsureEnvironmentListen(_pEnvironment).f_Wrap();
+
+		if (!InterfaceAddress)
+		{
+			mp_pThis->fp_OnLaunchFailed(_pApplication, "Failed to ensure listen for environment '{}': {}"_f << _pEnvironment->m_Name << InterfaceAddress.f_GetExceptionStr());
+
+			co_return InterfaceAddress.f_GetException();
+		}
+
+		Preparation.m_InterfaceAddress = fg_Move(*InterfaceAddress);
+
 		co_return fg_Move(Preparation);
 	}
 
@@ -240,27 +261,30 @@ namespace NMib::NCloud::NAppManager
 	{
 		TCVector<CStr> LowPortExecutables;
 
-#ifdef DPlatformFamily_Linux
-		if (!_pApplication->m_LowPortExecutablesToGrant.f_IsEmpty())
+		if (!_pEnvironment->m_Settings.f_Traits().m_bRunsInGuest)
 		{
-			auto BlockingActorCheckout = fg_BlockingActor();
+#ifdef DPlatformFamily_Linux
+			if (!_pApplication->m_LowPortExecutablesToGrant.f_IsEmpty())
+			{
+				auto BlockingActorCheckout = fg_BlockingActor();
 
-			auto InstalledResult = co_await
-				(
-					g_Dispatch(BlockingActorCheckout) / [Directory = _pApplication->f_GetDirectory(), ToGrant = _pApplication->m_LowPortExecutablesToGrant]()
-					{
-						return fsp_FindInstalledLowPortExecutables(Directory, ToGrant);
-					}
-				)
-				.f_Wrap()
-			;
+				auto InstalledResult = co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [Directory = _pApplication->f_GetDirectory(), ToGrant = _pApplication->m_LowPortExecutablesToGrant]()
+						{
+							return fsp_FindInstalledLowPortExecutables(Directory, ToGrant);
+						}
+					)
+					.f_Wrap()
+				;
 
-			if (InstalledResult)
-				LowPortExecutables = fg_Move(*InstalledResult);
-			else
-				fg_Move(InstalledResult) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to read the low port executables");
-		}
+				if (InstalledResult)
+					LowPortExecutables = fg_Move(*InstalledResult);
+				else
+					fg_Move(InstalledResult) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to read the low-port executables");
+			}
 #endif
+		}
 
 		co_return fg_Move(LowPortExecutables);
 	}
@@ -293,7 +317,9 @@ namespace NMib::NCloud::NAppManager
 	{
 		CAppManagerEnvironmentInterface::CEnvironmentLaunch Launch;
 		Launch.m_Name = _Application.m_Name;
-		Launch.m_Directory = _Application.f_GetDirectory();
+
+		if (!fp_EnvironmentUsesRemoteStorage(_Environment))
+			Launch.m_Directory = _Application.f_GetDirectory();
 		Launch.m_Executable = _Application.m_Settings.m_Executable;
 		Launch.m_Parameters = _Application.m_Settings.m_ExecutableParameters;
 		Launch.m_RunAsUser = _Application.m_Settings.m_RunAsUser;
@@ -303,8 +329,10 @@ namespace NMib::NCloud::NAppManager
 		Launch.m_RunAsUserPassword = _Application.m_Settings.m_RunAsUserPassword;
 #endif
 		Launch.m_bDistributedApp = _Application.m_Settings.m_bDistributedApp;
-		Launch.m_InterfaceAddress = mp_pThis->mp_State.m_LocalAddress.f_Encode();
+		Launch.m_InterfaceAddress = _Preparation.m_InterfaceAddress.f_Encode();
 		Launch.m_LaunchID = _Application.m_LaunchID;
+		// Staging can create application accounts before installing that application's OS dependencies. Account tools must already be
+		// present in the environment.
 		Launch.m_OSDependencies = _Application.m_Settings.m_OSDependencies;
 		Launch.m_LowPortExecutables = fg_Move(_Preparation.m_LowPortExecutables);
 

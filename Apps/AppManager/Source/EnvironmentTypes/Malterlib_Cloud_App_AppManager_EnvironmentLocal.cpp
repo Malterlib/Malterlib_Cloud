@@ -36,7 +36,7 @@ namespace NMib::NCloud::NAppManager
 
 		mp_LaunchID = fg_RandomID();
 
-		co_return CPreparedEnvironment{.m_LaunchID = mp_LaunchID};
+		co_return CPreparedEnvironment{.m_State = mp_State, .m_LaunchID = mp_LaunchID};
 	}
 
 	TCFuture<void> CLocalEnvironmentActor::f_Launch()
@@ -55,7 +55,7 @@ namespace NMib::NCloud::NAppManager
 		co_return co_await mp_AgentProcess.f_Launch(fg_Move(Launch), mp_Agent.m_Address);
 	}
 
-	TCFuture<void> CLocalEnvironmentActor::fp_StopInstance()
+	TCFuture<void> CLocalEnvironmentActor::fp_StopInstance(bool _bGuestShutsDown)
 	{
 		co_return co_await mp_AgentProcess.f_Stop();
 	}

@@ -19,6 +19,7 @@ namespace NMib::NCloud::NAppManager
 		void f_BeginShutdown(fp64 _Budget);
 		void f_BeginDestroy(fp64 _Budget);
 		void f_EndLaunches();
+		void f_EndShortCommands();
 		void f_AbortWork();
 		void f_EndWaits();
 		NConcurrency::TCFuture<void> f_DestroyLauncher();

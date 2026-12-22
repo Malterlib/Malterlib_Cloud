@@ -81,6 +81,12 @@ namespace NMib::NCloud::NAppManager
 
 	void CAppManagerActor::CEnvironmentManager::f_ReadEnvironmentsState()
 	{
+		if (auto pVMSettings = mp_pThis->mp_State.m_StateDatabase.m_Data.f_GetMember("VMSettings"))
+		{
+			if (auto pValue = pVMSettings->f_GetMember("Window", EJsonType_Boolean))
+				m_bVMWindow = pValue->f_Boolean();
+		}
+
 		auto pEnvironments = mp_pThis->mp_State.m_StateDatabase.m_Data.f_GetMember("Environments");
 		if (!pEnvironments)
 			return;
@@ -108,12 +114,39 @@ namespace NMib::NCloud::NAppManager
 				Settings.m_bAutoStart = pValue->f_Boolean();
 			if (auto pValue = EnvironmentJson.f_GetMember("StoppedManually", EJsonType_Boolean))
 				Environment.m_bStoppedManually = pValue->f_Boolean();
+			if (Environment.m_bStoppedManually)
+			{
+				Environment.m_Status = "Stopped";
+				Environment.m_StatusSeverity = CAppManagerInterface::EStatusSeverity_Warning;
+			}
+			if (auto pValue = EnvironmentJson.f_GetMember("DataRemovalStarted", EJsonType_Boolean))
+				Environment.m_bDataRemovalStarted = pValue->f_Boolean();
 
 			if (auto pValue = EnvironmentJson.f_GetMember("OSDependencies", EJsonType_Array))
 			{
 				for (auto &Package : pValue->f_Array())
 					Settings.m_OSDependencies.f_Insert(Package.f_String());
 			}
+
+			if (auto pValue = EnvironmentJson.f_GetMember("VMImage", EJsonType_String))
+				Settings.m_VMImage = pValue->f_String();
+			if (auto pValue = EnvironmentJson.f_GetMember("VMBackend", EJsonType_String))
+				Settings.m_VMBackend = pValue->f_String();
+			if (auto pValue = EnvironmentJson.f_GetMember("VMCPUCount", EJsonType_Integer))
+				Settings.m_VMCPUCount = (uint32)pValue->f_Integer();
+			if (auto pValue = EnvironmentJson.f_GetMember("VMMemoryMB", EJsonType_Integer))
+				Settings.m_VMMemoryMB = (uint64)pValue->f_Integer();
+			if (auto pValue = EnvironmentJson.f_GetMember("VMDataDiskGB", EJsonType_Integer))
+				Settings.m_VMDataDiskGB = (uint64)pValue->f_Integer();
+
+			if (auto pValue = EnvironmentJson.f_GetMember("VMMACAddress", EJsonType_String))
+				Environment.m_InstanceState.m_VMMACAddress = pValue->f_String();
+			if (auto pValue = EnvironmentJson.f_GetMember("VMAgentLaunchID", EJsonType_String))
+				Environment.m_InstanceState.m_VMAgentLaunchID = pValue->f_String();
+			if (auto pValue = EnvironmentJson.f_GetMember("VMAgentFingerprint", EJsonType_String))
+				Environment.m_InstanceState.m_VMAgentFingerprint = pValue->f_String();
+
+			Environment.m_LaunchID = Environment.m_InstanceState.m_VMAgentLaunchID;
 		}
 	}
 
@@ -142,6 +175,7 @@ namespace NMib::NCloud::NAppManager
 		EnvironmentJson["ParentApplication"] = Settings.m_ParentApplication;
 		EnvironmentJson["AutoStart"] = Settings.m_bAutoStart;
 		EnvironmentJson["StoppedManually"] = Environment.m_bStoppedManually;
+		EnvironmentJson["DataRemovalStarted"] = Environment.m_bDataRemovalStarted;
 
 		{
 			auto &DependenciesJson = EnvironmentJson["OSDependencies"].f_Array();
@@ -149,6 +183,16 @@ namespace NMib::NCloud::NAppManager
 			for (auto &Package : Settings.m_OSDependencies)
 				DependenciesJson.f_Insert(Package);
 		}
+
+		EnvironmentJson["VMImage"] = Settings.m_VMImage;
+		EnvironmentJson["VMBackend"] = Settings.m_VMBackend;
+		EnvironmentJson["VMCPUCount"] = Settings.m_VMCPUCount;
+		EnvironmentJson["VMMemoryMB"] = Settings.m_VMMemoryMB;
+		EnvironmentJson["VMDataDiskGB"] = Settings.m_VMDataDiskGB;
+
+		EnvironmentJson["VMMACAddress"] = Environment.m_InstanceState.m_VMMACAddress;
+		EnvironmentJson["VMAgentLaunchID"] = Environment.m_InstanceState.m_VMAgentLaunchID;
+		EnvironmentJson["VMAgentFingerprint"] = Environment.m_InstanceState.m_VMAgentFingerprint;
 	}
 
 	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_SetEnvironmentStoppedManually(TCSharedPointer<CEnvironment> _pEnvironment, bool _bStoppedManually)
@@ -195,6 +239,12 @@ namespace NMib::NCloud::NAppManager
 		OutEnvironment.m_ParentApplication = Settings.m_ParentApplication;
 		OutEnvironment.m_bAutoStart = Settings.m_bAutoStart;
 
+		OutEnvironment.m_VMImage = Settings.m_VMImage;
+		OutEnvironment.m_VMBackend = Settings.m_VMBackend;
+		OutEnvironment.m_VMCPUCount = Settings.m_VMCPUCount;
+		OutEnvironment.m_VMMemoryMB = Settings.m_VMMemoryMB;
+		OutEnvironment.m_VMDataDiskGB = Settings.m_VMDataDiskGB;
+
 		OutEnvironment.m_OSDependencies = Settings.m_OSDependencies;
 
 		for (auto &pApplication : mp_pThis->mp_Applications)
@@ -220,11 +270,25 @@ namespace NMib::NCloud::NAppManager
 
 	TCSharedPointer<CAppManagerActor::CApplication> CAppManagerActor::CEnvironmentManager::fp_FindEnvironmentAgentApplication(CEnvironment const &_Environment)
 	{
-		auto *pFindApplication = mp_pThis->mp_Applications.f_FindEqual(_Environment.m_Settings.m_AgentApplication);
-		if (!pFindApplication)
-			return {};
+		return fp_FindAgentApplication(_Environment.m_Settings.m_AgentApplication);
+	}
 
-		return *pFindApplication;
+	TCSharedPointer<CAppManagerActor::CApplication> CAppManagerActor::CEnvironmentManager::fp_FindAgentApplication(CStr const &_AgentApplication)
+	{
+		if (auto *pFindApplication = mp_pThis->mp_Applications.f_FindEqual(_AgentApplication))
+			return *pFindApplication;
+
+		// A host-platform agent alias can resolve to the self-update source with permission to access the alias.
+		if (_AgentApplication == CStr("SelfUpdate.{}"_f << DMalterlibCloudPlatform))
+		{
+			for (auto &pApplication : mp_pThis->mp_Applications)
+			{
+				if (pApplication->m_Settings.m_bSelfUpdateSource && !pApplication->m_bDeleted)
+					return pApplication;
+			}
+		}
+
+		return {};
 	}
 
 	TCSharedPointer<CAppManagerActor::CApplication> CAppManagerActor::CEnvironmentManager::f_GetEnvironmentParentApplication(CEnvironment const &_Environment)
@@ -276,6 +340,39 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+	// A settings change that restarts environments needs access to each affected environment.
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_CheckEnvironmentRestartAccess(TCVector<CStr> _Names, CStr _Description, CCallingHostInfo _CallingHostInfo)
+	{
+		if (_Names.f_IsEmpty())
+			co_return {};
+
+		auto Auditor = mp_pThis->f_Auditor({}, _CallingHostInfo);
+
+		NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> Permissions;
+		for (auto &Name : _Names)
+		{
+			Permissions[Name] =
+				{
+					CPermissionQuery{"AppManager/EnvironmentAll", fg_Format("AppManager/Environment/{}", Name)}.f_Description("Access environment {} in AppManager"_f << Name)
+				}
+			;
+		}
+
+		NContainer::TCMap<NStr::CStr, bool> HasPermissions = co_await
+			(
+				mp_pThis->mp_Permissions.f_HasPermissions(_Description, Permissions, _CallingHostInfo) % "Permission denied accessing environment" % Auditor
+			)
+		;
+
+		for (auto &Name : _Names)
+		{
+			if (!HasPermissions[Name])
+				co_return Auditor.f_AccessDenied("(Restart environment to apply settings, environment name)", Permissions[Name]);
+		}
+
+		co_return {};
+	}
+
 	CStr CAppManagerActor::CEnvironmentManager::f_CheckEnvironmentAcceptsApplications(CStr const &_Name)
 	{
 		auto *pFindEnvironment = m_Environments.f_FindEqual(_Name);
@@ -284,6 +381,10 @@ namespace NMib::NCloud::NAppManager
 
 		if ((*pFindEnvironment)->m_bRemoving)
 			return "Launch environment '{}' is being removed"_f << _Name;
+
+		// Refuse new applications and staging while a removal must finish deleting this environment's data.
+		if ((*pFindEnvironment)->m_bDataRemovalStarted)
+			return "A removal of launch environment '{}' deleted part of its data. Remove it again with --delete-application-data."_f << _Name;
 
 		return {};
 	}

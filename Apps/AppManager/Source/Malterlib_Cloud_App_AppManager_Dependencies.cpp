@@ -251,8 +251,10 @@ namespace NMib::NCloud::NAppManager
 			return !Application.m_bPendingStop || Application.f_IsParentRemoved();
 		}
 
-		// Wait for an environment retry when the application is eligible to launch. A manual stop or a failed update can block launch.
+		// Wait for an environment retry when the application is eligible to launch. A manual stop or a failed update can block launch, and
+		// a pending settings restart can supply a later dependency check.
 		bool bWaitsForEnvironmentRetry = false;
+		bool bWaitsForSettingsRestart = false;
 		if
 		(
 			!Application.m_Settings.m_LaunchEnvironment.f_IsEmpty()
@@ -265,6 +267,18 @@ namespace NMib::NCloud::NAppManager
 			auto *pEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(Application.m_Settings.m_LaunchEnvironment);
 			if (pEnvironment && (*pEnvironment)->m_nAutoStartDelays && !(*pEnvironment)->f_IsStarted() && !(*pEnvironment)->m_bStarting && !(*pEnvironment)->m_bStoppedManually)
 				bWaitsForEnvironmentRetry = true;
+
+			if
+			(
+				pEnvironment
+				&& mp_pEnvironmentManager->f_EnvironmentWaitsForSettingsRestart(*pEnvironment)
+				&& ((*pEnvironment)->m_bStopping || !(*pEnvironment)->f_IsStarted())
+				&& !(*pEnvironment)->m_bStarting
+				&& !(*pEnvironment)->m_bStoppedManually
+			)
+			{
+				bWaitsForSettingsRestart = true;
+			}
 		}
 
 		if (!bDependenciesSatisfied)
@@ -273,7 +287,7 @@ namespace NMib::NCloud::NAppManager
 			{
 				// Don't recursively call update application dependencies
 				fp_SetAppLaunchStatus(_pApplication, Status, Severity);
-				return !bWaitsForEnvironmentRetry;
+				return !bWaitsForEnvironmentRetry && !bWaitsForSettingsRestart;
 			}
 
 			if (Application.m_Settings.m_bStopOnDependencyFailure)
@@ -319,6 +333,21 @@ namespace NMib::NCloud::NAppManager
 		// A failure delays automatic retries to avoid a launch loop. Explicit starts can try again before the delay ends.
 		if (!Application.m_Settings.m_LaunchEnvironment.f_IsEmpty() && !Application.m_Settings.m_Executable.f_IsEmpty() && !Application.m_Settings.m_bSelfUpdateSource)
 		{
+			auto *pEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(Application.m_Settings.m_LaunchEnvironment);
+
+			// Let the settings batch restore this environment after it stopped the others.
+			if (pEnvironment && mp_pEnvironmentManager->f_EnvironmentWaitsForSettingsRestart(*pEnvironment) && !(*pEnvironment)->f_IsStarted() && !(*pEnvironment)->m_bStarting)
+			{
+				fp_SetAppLaunchStatus
+					(
+						_pApplication
+						, "Waiting for the settings restart of environment '{}'"_f << Application.m_Settings.m_LaunchEnvironment
+						, CAppManagerInterface::EStatusSeverity_Warning
+					)
+				;
+				return Application.m_bPreventLaunch_User || Application.m_bPreventLaunch_Update;
+			}
+
 			if (bWaitsForEnvironmentRetry)
 			{
 				fp_SetAppLaunchStatus
@@ -410,7 +439,7 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		if (mp_bPendingAutoUpdate)
-			fp_AutoUpdate_Update();
+			fp_AutoUpdate_Update(false);
 
 		mp_pEnvironmentManager->f_AutoStartEnvironments();
 	}

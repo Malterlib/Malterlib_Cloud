@@ -5,14 +5,33 @@
 
 #include "../Malterlib_Cloud_App_AppManager.h"
 #include "../EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentLocal.h"
+#include "../EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentVM.h"
+#include "../EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentVMConfig.h"
 
 namespace NMib::NCloud::NAppManager
 {
+	CStr CAppManagerActor::CEnvironmentManager::f_GetEnvironmentVMBundleDirectory(CEnvironment const &_Environment)
+	{
+		CStr BaseDirectory = mp_pThis->mp_State.m_RootDirectory;
+		if (auto pParentApplication = f_GetEnvironmentParentApplication(_Environment))
+			BaseDirectory = pParentApplication->f_GetDirectory();
+
+		return "{}/{}/{}"_f << BaseDirectory << mcp_pVMImagesDirectory << _Environment.m_Settings.m_VMImage;
+	}
+
 	CEnvironmentInstanceConfig CAppManagerActor::CEnvironmentManager::f_GetEnvironmentInstanceConfig(CEnvironment const &_Environment)
 	{
 		CEnvironmentInstanceConfig Config;
 		Config.m_Name = _Environment.m_Name;
+		Config.m_Settings = _Environment.m_Settings;
+		Config.m_State = _Environment.m_InstanceState;
 		Config.m_StorageDirectory = f_GetEnvironmentStorageDirectory(_Environment);
+
+		if (_Environment.m_Settings.f_Traits().m_bHasMachineBundle)
+		{
+			Config.m_AgentSocketPath = fp_GetEnvironmentAgentSocketPath(_Environment);
+			Config.m_VMBundleDirectory = f_GetEnvironmentVMBundleDirectory(_Environment);
+		}
 
 		return Config;
 	}
@@ -26,7 +45,7 @@ namespace NMib::NCloud::NAppManager
 		_pEnvironment->f_SetStatus("Starting", CAppManagerInterface::EStatusSeverity_Warning);
 
 		// Request a stop of the tracked instance before deploying new agent files.
-		co_await fp_StopEnvironmentInstance(_pEnvironment);
+		co_await fp_StopEnvironmentInstance(_pEnvironment, false);
 
 		auto PrepareResult = co_await fp_PrepareEnvironmentInstance(_pEnvironment).f_Wrap();
 		if (!PrepareResult)
@@ -41,6 +60,7 @@ namespace NMib::NCloud::NAppManager
 			if (!bAborted)
 			{
 				++_pEnvironment->m_nAutoStartDelays;
+				_pEnvironment->m_bLastStartFailed = true;
 				fp_EndAutoStartDelayLater(_pEnvironment);
 			}
 
@@ -71,6 +91,65 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
+	CExceptionPointer CAppManagerActor::CEnvironmentManager::fp_CheckVMImageCreated(CEnvironment const &_Environment)
+	{
+		if (!_Environment.m_Settings.f_Traits().m_bHasMachineBundle)
+			return {};
+
+		CStr BundleDirectory = f_GetEnvironmentVMBundleDirectory(_Environment);
+		if (!m_CreatingVMImageBundles.f_FindEqual(BundleDirectory.f_LowerCase()))
+			return {};
+
+		return DMibErrorInstance("Cannot start environment '{}': VM image bundle '{}' is being created"_f << _Environment.m_Name << BundleDirectory);
+	}
+
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_CreateEnvironmentDataDisks(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+#ifdef DPlatformFamily_macOS
+		if (!_pEnvironment->m_Settings.f_Traits().m_bHasMachineBundle)
+			co_return {};
+
+		// The size of the disk stays, so create it only when the VM can start
+		if (!NVirtualization::fg_IsVirtualizationBackendAvailable(NVirtualization::EVirtualizationBackend_Default))
+			co_return {};
+
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+			bool bBundleExists = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [BundleDirectory = f_GetEnvironmentVMBundleDirectory(*_pEnvironment)]()
+					{
+						return CFile::fs_FileExists(BundleDirectory, EFileAttrib_Directory);
+					}
+				)
+			;
+			if (!bBundleExists)
+				co_return {};
+		}
+
+		for (auto &DataDisk : fg_BuildEnvironmentVMConfig(f_GetEnvironmentInstanceConfig(*_pEnvironment)).m_DataDisks)
+			co_await fg_CreateEnvironmentVMDataDisk(mp_pThis->mp_Shutdown.f_Launcher(), DataDisk.m_ImagePath, DataDisk.m_SizeGB);
+#endif
+
+		co_return {};
+	}
+
+	TCFuture<CPreparedEnvironment> CAppManagerActor::CEnvironmentManager::fp_PrepareEnvironmentActor(TCSharedPointer<CEnvironment> _pEnvironment, CEnvironmentAgentParams _Agent)
+	{
+		auto PrepareResult = co_await _pEnvironment->m_Actor(&CEnvironmentActor::f_Prepare, fg_Move(_Agent)).f_Wrap();
+
+		// A bundle directory can appear before image creation finishes. Recheck the creation reservation after preparing the actor.
+		if (auto pException = fp_CheckVMImageCreated(*_pEnvironment))
+		{
+			if (!PrepareResult)
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Failed to prepare environment '{}': {}", _pEnvironment->m_Name, PrepareResult.f_GetExceptionStr());
+
+			co_return pException;
+		}
+
+		co_return fg_Move(PrepareResult);
+	}
+
 	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_PrepareEnvironmentInstance(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
 		auto CheckAborted = co_await fg_OnResume
@@ -85,12 +164,27 @@ namespace NMib::NCloud::NAppManager
 		CEnvironmentAgentParams Agent;
 		Agent.m_Executable = co_await fp_InstallEnvironmentAgent(_pEnvironment);
 
-		Agent.m_Address = mp_pThis->mp_State.m_LocalAddress;
+		if (_pEnvironment->m_Settings.f_Traits().m_bRunsInGuest)
+		{
+			Agent.m_Address = co_await (f_EnsureEnvironmentListen(_pEnvironment) % "Failed to add environment listen");
+
+			CStr Error;
+			Agent.m_HostName = fp_GetEnvironmentHostName(*_pEnvironment, Error);
+			if (!Error.f_IsEmpty())
+				co_return DMibErrorInstance(Error);
+		}
+		else
+			Agent.m_Address = mp_pThis->mp_State.m_LocalAddress;
+
+		if (auto pException = fp_CheckVMImageCreated(*_pEnvironment))
+			co_return pException;
 
 		// Snapshot the environment settings after the waits above. They can overlap a settings change.
 		fp_CreateEnvironmentActor(*_pEnvironment);
 
-		CPreparedEnvironment Prepared = co_await _pEnvironment->m_Actor(&CEnvironmentActor::f_Prepare, fg_Move(Agent));
+		CPreparedEnvironment Prepared = co_await fp_PrepareEnvironmentActor(_pEnvironment, fg_Move(Agent));
+
+		co_await fp_SaveEnvironmentInstanceState(_pEnvironment, fg_Move(Prepared.m_State));
 
 		// Recheck encrypted storage because its close can begin while the instance is prepared.
 		{
@@ -118,15 +212,48 @@ namespace NMib::NCloud::NAppManager
 		if (_pEnvironment->f_IsStarted())
 			co_return {};
 
-		co_return co_await fp_WaitForEnvironmentAgent(_pEnvironment);
+		TCPromiseFuturePair<CEnvironmentAgentSetup> SetupResult;
+		_pEnvironment->m_Actor(&CEnvironmentActor::f_SetupAgent) > fg_Move(SetupResult.m_Promise);
+		auto Setup = co_await mp_pThis->mp_Shutdown.f_EndAtShutdown(fg_Move(SetupResult.m_Future)).f_Wrap();
+
+		// A failed save or interrupted setup can still leave the agent running. A later start can repeat setup.
+		if (Setup)
+			co_await fp_SaveEnvironmentInstanceState(_pEnvironment, Setup->m_State).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to save the agent setup of an environment");
+
+		if (_pEnvironment->f_IsStarted())
+		{
+			if (!Setup)
+			{
+				DMibLogWithCategory
+					(
+						Malterlib/Cloud/AppManager
+						, Info
+						, "The agent of environment '{}' connected although its setup failed: {}"
+						, _pEnvironment->m_Name
+						, Setup.f_GetExceptionStr()
+					)
+				;
+			}
+
+			co_return {};
+		}
+
+		if (!Setup)
+			co_return Setup.f_GetException();
+
+		// Recheck abort before beginning the connection wait because an earlier cancellation only released waiters already registered.
+		if (auto pException = fp_CheckEnvironmentStartAborted(*_pEnvironment))
+			co_return pException;
+
+		co_return co_await fp_WaitForEnvironmentAgent(_pEnvironment, Setup->m_ConnectTimeout, Setup->m_ConnectTimeoutError);
 	}
 
-	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_WaitForEnvironmentAgent(TCSharedPointer<CEnvironment> _pEnvironment)
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_WaitForEnvironmentAgent(TCSharedPointer<CEnvironment> _pEnvironment, fp64 _Timeout, CStr _TimeoutError)
 	{
 		if (!_pEnvironment->m_InstanceExitError.f_IsEmpty())
 			co_return DMibErrorInstance("Agent failed to connect: {}"_f << _pEnvironment->m_InstanceExitError);
 
-		auto Result = co_await _pEnvironment->m_OnAgentConnected.f_Insert().f_Future().f_Timeout(120.0, "Timed out waiting for the environment agent to connect").f_Wrap();
+		auto Result = co_await _pEnvironment->m_OnAgentConnected.f_Insert().f_Future().f_Timeout(_Timeout, _TimeoutError).f_Wrap();
 
 		if (Result || _pEnvironment->f_IsStarted())
 			co_return {};
@@ -134,15 +261,30 @@ namespace NMib::NCloud::NAppManager
 		if (auto pException = fp_CheckEnvironmentStartAborted(*_pEnvironment))
 			co_return pException;
 
+		auto AgentLog = co_await _pEnvironment->m_Actor(&CEnvironmentActor::f_GetAgentLog).f_Wrap();
+
+		if (!AgentLog)
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to get the agent log of environment '{}': {}", _pEnvironment->m_Name, AgentLog.f_GetExceptionStr());
+		else if (!_pEnvironment->f_IsStarted() && !AgentLog->f_IsEmpty())
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "The agent for environment '{}' did not connect; guest agent log:\n{}", _pEnvironment->m_Name, *AgentLog);
+
+		// Recheck connection after fetching the log because an agent can register during that read.
+		if (_pEnvironment->f_IsStarted())
+		{
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "The agent of environment '{}' connected late: {}", _pEnvironment->m_Name, Result.f_GetExceptionStr());
+
+			co_return {};
+		}
+
 		co_return DMibErrorInstance("Agent failed to connect: {}"_f << Result.f_GetExceptionStr());
 	}
 
-	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_StopEnvironmentInstance(TCSharedPointer<CEnvironment> _pEnvironment)
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_StopEnvironmentInstance(TCSharedPointer<CEnvironment> _pEnvironment, bool _bGuestShutsDown)
 	{
 		if (!_pEnvironment->m_Actor)
 			co_return {};
 
-		co_await fg_TempCopy(_pEnvironment->m_Actor)(&CEnvironmentActor::f_StopInstance).f_Wrap()
+		co_await fg_TempCopy(_pEnvironment->m_Actor)(&CEnvironmentActor::f_StopInstance, _bGuestShutsDown).f_Wrap()
 			> fg_LogError("Malterlib/Cloud/AppManager", "Failed to stop the instance of an environment")
 		;
 
@@ -170,8 +312,12 @@ namespace NMib::NCloud::NAppManager
 		Options.m_RootDirectory = mp_pThis->mp_State.m_RootDirectory;
 		Options.m_TrustManager = mp_pThis->mp_State.m_TrustManager;
 		Options.m_bLogLaunchesToStdErr = mp_pThis->mp_bLogLaunchesToStdErr;
+		Options.m_bVMWindow = m_bVMWindow;
 
-		_Environment.m_Actor = fg_ConstructActor<CLocalEnvironmentActor>(fg_Move(Options));
+		if (_Environment.m_Settings.m_Type == CAppManagerInterface::EEnvironmentType_VM)
+			_Environment.m_Actor = fg_ConstructActor<CVMEnvironmentActor>(fg_Move(Options));
+		else
+			_Environment.m_Actor = fg_ConstructActor<CLocalEnvironmentActor>(fg_Move(Options));
 	}
 
 	// Match events by environment name and instance number so an earlier instance cannot change the current one.
@@ -235,5 +381,25 @@ namespace NMib::NCloud::NAppManager
 			Promise.f_SetException(DMibErrorInstance(_Error));
 
 		f_OnEnvironmentAgentDisconnected(_pEnvironment);
+	}
+
+	// If the save fails, restore the previous instance state on the environment object unless it has changed again. A later database
+	// save can still persist the values written to the database buffer.
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_SaveEnvironmentInstanceState(TCSharedPointer<CEnvironment> _pEnvironment, CEnvironmentInstanceState _State)
+	{
+		if (_pEnvironment->m_InstanceState == _State)
+			co_return {};
+
+		CEnvironmentInstanceState PreviousState = _pEnvironment->m_InstanceState;
+		_pEnvironment->m_InstanceState = _State;
+
+		auto Result = co_await fp_UpdateEnvironmentJson(_pEnvironment).f_Wrap();
+		if (Result)
+			co_return {};
+
+		if (_pEnvironment->m_InstanceState == _State)
+			_pEnvironment->m_InstanceState = fg_Move(PreviousState);
+
+		co_return DMibErrorInstance("Failed to save the state of environment '{}': {}"_f << _pEnvironment->m_Name << Result.f_GetExceptionStr());
 	}
 }

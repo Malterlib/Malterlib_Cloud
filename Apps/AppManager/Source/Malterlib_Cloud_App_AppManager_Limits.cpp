@@ -36,6 +36,9 @@ namespace NMib::NCloud::NAppManager
 		{
 			auto &Application = *pApplication;
 
+			if (!fp_ApplicationCountsTowardHostLimits(Application))
+				continue;
+
 			if (Application.m_RegisterInfo.m_Resources_Threads)
 				nThreads += *Application.m_RegisterInfo.m_Resources_Threads;
 
@@ -64,6 +67,17 @@ namespace NMib::NCloud::NAppManager
 
 		co_return {};
 #endif
+	}
+
+	bool CAppManagerActor::fp_ApplicationCountsTowardHostLimits(CApplication const &_Application)
+	{
+		if (auto *pEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(_Application.m_Settings.m_LaunchEnvironment))
+		{
+			if ((*pEnvironment)->m_Settings.f_Traits().m_bRunsInGuest)
+				return false;
+		}
+
+		return true;
 	}
 
 	// Coalesce requests that arrive while a limits update is running. Recompute the totals after the script exits so the follow-up uses current resources.

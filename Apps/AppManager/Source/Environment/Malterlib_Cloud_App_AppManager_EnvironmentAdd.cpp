@@ -27,7 +27,7 @@ namespace NMib::NCloud::NAppManager
 				CPermissionQuery{"AppManager/EnvironmentAll", fg_Format("AppManager/Environment/{}", _Name)}.f_Description("Access environment {} in AppManager"_f << _Name)
 			}
 		;
-		_Settings.f_AddPermissionQueries(Permissions, _ChangedSettings);
+		_Settings.f_AddPermissionQueries(Permissions, _ChangedSettings, _Settings.m_Type);
 
 		// Enabling automatic start can start the environment during dependency processing, so an add with that setting requires start
 		// permission.
@@ -85,6 +85,9 @@ namespace NMib::NCloud::NAppManager
 				co_return Auditor.f_Exception(fg_Format("Environment '{}' is still being removed", RemovingName));
 		}
 
+		if (NewSettings.m_AgentApplication.f_IsEmpty() && NewSettings.f_Traits().m_bRunsInGuest)
+			NewSettings.m_AgentApplication = "SelfUpdate.{}"_f << NewSettings.f_Traits().m_GuestPlatform;
+
 		{
 			CStr Error;
 			if (!NewSettings.f_Validate(Error))
@@ -96,6 +99,9 @@ namespace NMib::NCloud::NAppManager
 
 		if (CStr Error = fp_CheckEnvironmentAccounts(NewSettings); !Error.f_IsEmpty())
 			co_return Auditor.f_Exception(Error);
+
+		if (CStr Sharing = fp_FindEnvironmentSharingVMImage(_Name, NewSettings); !Sharing.f_IsEmpty())
+			co_return Auditor.f_Exception(fg_Format("VM image '{}' is used by environment '{}'", NewSettings.m_VMImage, Sharing));
 
 		auto pEnvironment = m_Environments[_Name] = fg_Construct(_Name, mp_pThis);
 		pEnvironment->m_Settings = NewSettings;

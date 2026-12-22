@@ -11,6 +11,14 @@ namespace NMib::NCloud::NAppManager
 		{
 			bool m_bErrorOnPreventReboot = false;
 			bool m_bCriticalLog = false;
+			bool m_bIgnoreGuestDeferrals = false;
+		};
+
+		enum class EPreventedReboot : uint32
+		{
+			mc_None
+			, mc_GuestDeferrals /// Only bounded deferrals from VM guests remain.
+			, mc_Host
 		};
 
 		CRebootPreventionTracker(CAppManagerActor *_pThis);
@@ -19,7 +27,8 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> f_WatchSensor(TCSharedPointer<CApplication> _pApplication, CDistributedAppSensorReporter::CSensorInfo _SensorInfo);
 		TCFuture<void> f_RemoveApplication(CStr _Application);
 		void f_UpdateApplicationFlags(CStr const &_Application);
-		TCFuture<bool> f_CheckAndLog(CCheckParams _Params);
+		bool f_ApplicationPreventsReboot(CApplication const &_Application, fp64 _Now);
+		TCFuture<EPreventedReboot> f_CheckAndLog(CCheckParams _Params);
 		TCFuture<void> f_Destroy();
 
 	private:
@@ -38,6 +47,8 @@ namespace NMib::NCloud::NAppManager
 			umint m_nPreventRebootOnError = 0;
 			umint m_nPreventRebootOnOutdated = 0;
 		};
+
+		static void fsp_SetApplicationFlags(CApplication &_Application, CDistributedAppSensorReporter::ESensorInfoFlag _Prevented);
 
 		TCFuture<void> fp_UpdateApplications();
 		void fp_UpdateWatchFlags(CDistributedAppSensorReporter::CSensorInfoKey const &_Key, CWatch &_Watch, NTime::CTime const &_Now);

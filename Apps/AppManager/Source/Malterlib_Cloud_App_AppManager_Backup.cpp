@@ -17,6 +17,21 @@ namespace NMib::NCloud::NAppManager
 		if (mp_State.m_bStoppingApp || mp_Shutdown.f_RefusesLaunches())
 			return;
 
+		// Exclude applications whose files are managed by the environment, including data on host-backed container mounts.
+		if (mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(Application))
+		{
+			DMibLogWithCategory
+				(
+					Malterlib/Cloud/AppManager
+					, Warning
+					, "Backups are not supported for application '{}': its storage is managed inside environment '{}'"
+					, Application.m_Name
+					, Application.m_Settings.m_LaunchEnvironment
+				)
+			;
+			return;
+		}
+
 		CBackupManagerClient::CConfig BackupConfig;
 
 		auto &ManifestConfig = BackupConfig.m_ManifestConfig;
@@ -25,10 +40,12 @@ namespace NMib::NCloud::NAppManager
 		ManifestConfig.m_IncludeWildcards = Application.m_Settings.m_Backup_IncludeWildcards;
 		ManifestConfig.m_ExcludeWildcards = Application.m_Settings.m_Backup_ExcludeWildcards;
 
-		// Exclude environment storage at any depth. Exclusions match backup paths, so an include rule that remaps those directories can still include
-		// them. The patterns match the contents, so a backup can keep the directories themselves, empty.
-		ManifestConfig.m_ExcludeWildcards[CStr("{}/*"_f << mcp_pEnvironmentStorageDirectory)];
-		ManifestConfig.m_ExcludeWildcards[CStr("*/{}/*"_f << mcp_pEnvironmentStorageDirectory)];
+		// Scan exclusions match mapped backup paths. Live notifications match source paths.
+		for (auto *pDirectory : {mcp_pEnvironmentStorageDirectory, mcp_pVMImagesDirectory})
+		{
+			ManifestConfig.m_ExcludeWildcards[CStr("{}/*"_f << pDirectory)];
+			ManifestConfig.m_ExcludeWildcards[CStr("*/{}/*"_f << pDirectory)];
+		}
 
 		ManifestConfig.m_ExcludeWildcards[mcp_pArchiveUnpackDirectory];
 		ManifestConfig.m_ExcludeWildcards[CStr("*/{}"_f << mcp_pArchiveUnpackDirectory)];

@@ -46,7 +46,11 @@ namespace NMib::NCloud::NAppManager
 		{
 			auto pUpdate = pUpdateWeak.f_Lock();
 			if (pUpdate)
+			{
 				pUpdate->m_bCancel = true;
+
+				pUpdate->f_AbortStageTransfer();
+			}
 		}
 
 		fp_OnAppUpdateInfoChange();
@@ -244,7 +248,8 @@ namespace NMib::NCloud::NAppManager
 		if (State.m_pApplication->f_IsRemoving() || State.f_IsParentReplaced())
 			co_return {};
 
-		if (!State.m_pApplication->m_bDeleted && !State.m_pApplication->m_bForceRemoving && State.m_bUnencrypted)
+		// Skip the error script for a deferred update because the script path can request an environment start.
+		if (!State.m_pApplication->m_bDeleted && !State.m_pApplication->m_bForceRemoving && State.m_bUnencrypted && !State.m_bRefusedBeforeStop)
 		{
 			auto ScriptResult = co_await fp_RunUpdateScript
 				(
@@ -256,6 +261,7 @@ namespace NMib::NCloud::NAppManager
 					, State.m_LastInstalledVersion
 					, State.m_LastInstalledVersionInfo
 					, State.m_pStopwatch->f_GetTime()
+					, true
 				)
 				.f_Wrap()
 			;
@@ -263,7 +269,18 @@ namespace NMib::NCloud::NAppManager
 				DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Error script failed: {}", ScriptResult.f_GetExceptionStr());
 		}
 		else
-			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Skipped error script: bDeleted {}   bUnencrypted {}", State.m_pApplication->m_bDeleted, State.m_bUnencrypted);
+		{
+			DMibLogWithCategory
+				(
+					Malterlib/Cloud/AppManager
+					, Info
+					, "Skipped error script: bDeleted {}   bUnencrypted {}   bDeferred {}"
+					, State.m_pApplication->m_bDeleted
+					, State.m_bUnencrypted
+					, State.m_bRefusedBeforeStop
+				)
+			;
+		}
 
 		co_return {};
 	}
@@ -278,6 +295,7 @@ namespace NMib::NCloud::NAppManager
 			, CCallingHostInfo _CallingHostInfo
 			, bool _bCheckPermissions
 			, CStrSecure _RunAsUserPassword
+			, bool _bAutomatic
 		)
 		-> TCFuture<void>
 	{
@@ -310,6 +328,10 @@ namespace NMib::NCloud::NAppManager
 
 		TCSharedPointerSupportWeak<CUpdateApplicationState> pState = fg_Construct();
 		pState->m_pApplication = pApplication;
+		pState->m_nLaunchDependencyRemovals = pApplication->m_nDependencyRemovals - pApplication->m_nForcedRemovals; // A running removal counts as a new one
+		if (pApplication->m_pParentApplication)
+			pState->m_pInitialParent = fg_Explicit(pApplication->m_pParentApplication);
+		pState->m_pRemoteStorageEnvironment = mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(*pApplication);
 		pState->m_fOnInfo = fg_Move(_fOnInfo);
 		pState->m_UniqueUpdateID = fg_RandomID();
 		// Use the last migrated version in scripts so a retry after file replacement still migrates from the last successful migration.
@@ -320,6 +342,7 @@ namespace NMib::NCloud::NAppManager
 		pState->m_VersionRetrySequence = Version.m_VersionInfo.m_RetrySequence;
 		pState->m_bDryRun = _FromFileName.f_IsEmpty() && _Update.m_bDryRun;
 		pState->m_bBypassCoordination = _Update.m_bBypassCoordination;
+		pState->m_bAutomatic = _bAutomatic;
 		pState->m_Auditor = Auditor;
 		pState->m_bUpdateSettings = _Update.m_bUpdateSettings;
 		pState->m_RunAsUserPassword = fg_Move(_RunAsUserPassword);
@@ -330,6 +353,7 @@ namespace NMib::NCloud::NAppManager
 		if (mp_State.m_bStoppingApp)
 			co_return Auditor.f_Exception("The AppManager is shutting down");
 
+		pApplication->m_FailedDownload.f_Clear();
 		mp_RunningUpdates[pState];
 
 		auto RunningUpdatesScope = g_ActorSubscription / [this, pStateWeak = pState.f_Weak(), pApplication]() mutable -> TCFuture<void>
@@ -347,7 +371,47 @@ namespace NMib::NCloud::NAppManager
 
 		pState->m_fOnInfo(fg_Format("Starting update with type '{}'", fsp_UpdateTypeToStr(pApplication->f_GetUpdateType(pState->m_bBypassCoordination))));
 
+		auto EndRebootHold = g_OnScopeExit / [pApplication]
+			{
+				pApplication->m_bUpdateHoldsReboot = false;
+			}
+		;
+
+		bool bPreventedLaunch = pApplication->m_bPreventLaunch_Update;
+
 		auto Result = co_await fp_UpdateApplicationRunProcess(pState).f_Wrap();
+
+		bool bParentRemoved = pApplication->f_IsParentRemoved();
+		bool bUnchangedWithoutParent = (bParentRemoved || pState->f_IsParentReplaced()) && !pState->m_bPreUpdateScriptStarted && !pState->m_bReplacingFiles;
+
+		// Try the version again after a shutdown, a reboot or the removal of the parent that ended the update before it changed anything. An unrelated failure at that
+		// moment is tried once more too.
+		if
+		(
+			!Result
+			&& !pState->m_bCancel
+			&&
+			(
+				bUnchangedWithoutParent
+				||
+				(
+					pApplication->m_UpdateStage <= EUpdateStage::EUpdateStage_StopOldApp
+					&& !pApplication->m_bUpdateHoldsReboot
+					&& (mp_State.m_bStoppingApp || pState->m_bCancelOnAppManagerStop || mp_bRebooting)
+				)
+			)
+		)
+		{
+			pState->m_bRefusedBeforeStop = true;
+
+			// The installed version can start again with its parent, also when the new version is no longer available then
+			if (bUnchangedWithoutParent)
+			{
+				pApplication->m_bPreventLaunch_Update = bPreventedLaunch;
+				pApplication->m_bAutoStart = true;
+				co_await fp_UpdateApplicationJson(pApplication).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to save that an application can be launched again");
+			}
+		}
 
 		// Await staging cleanup before releasing the application operation. A retry can reuse these roots as soon as the operation ends.
 		if (pState->m_TemporaryDirectoryCleanup)
@@ -387,7 +451,31 @@ namespace NMib::NCloud::NAppManager
 
 		fg_Move(EventResult) > fg_LogError("Malterlib/Cloud/AppManager", "Error sending failed event notification");
 
+		// The update is tried again when the parent is added again and must not count as failed for other local applications then
+		if (bUnchangedWithoutParent && pState->m_bRefusedBeforeStop)
+		{
+			pApplication->m_WantUpdateStage = EUpdateStage::EUpdateStage_None;
+			fp_OnAppUpdateInfoChange(pApplication);
+		}
+
 		fg_Move(ScriptResult) > fg_LogError("Malterlib/Cloud/AppManager", "Error running error script");
+
+		// Start the pause after the error script, which can take longer than the pause
+		if (pApplication->m_FailedDownload)
+		{
+			fg_OneshotTimer
+				(
+					10.0
+					, [pApplication, iFailedDownload = pApplication->m_iFailedDownload]() -> TCFuture<void>
+					{
+						if (pApplication->m_iFailedDownload == iFailedDownload)
+							pApplication->m_FailedDownload.f_Clear();
+
+						co_return {};
+					}
+				)
+			;
+		}
 
 		co_return Auditor.f_Exception(Error);
 	}
@@ -406,6 +494,8 @@ namespace NMib::NCloud::NAppManager
 			{
 				pUpdate->m_bCancelOnAppManagerStop = true;
 				bNeedCancel = true;
+
+				pUpdate->f_AbortStageTransfer();
 			}
 		}
 

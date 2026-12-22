@@ -70,6 +70,16 @@ namespace NMib::NCloud::NAppManager
 		return TCMap<CStr, CRemoteAppManager>::fs_GetKey(*this);
 	}
 
+	// Ends both sides of the transfer into an environment. The update can still wait for the reply of the agent to the start of the transfer.
+	void CAppManagerActor::CUpdateApplicationState::f_AbortStageTransfer()
+	{
+		if (!m_fStageFinish.f_IsEmpty())
+			fg_Move(m_fStageFinish).f_Destroy() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to destroy the application stage finish functor");
+
+		if (m_StageSend)
+			fg_Move(m_StageSend).f_Destroy() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to destroy the application stage send");
+	}
+
 	CExceptionPointer CAppManagerActor::CUpdateApplicationState::f_CheckAbort()
 	{
 		if (m_pApplication->m_bDeleted)
