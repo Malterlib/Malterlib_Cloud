@@ -198,6 +198,8 @@ namespace NMib::NCloud::NAppManager
 
 		fp_OnApplicationAdded(pApplication);
 
+		fp_SubscribeAddedAgentDistribution(*pApplication);
+
 		// For a self-update source, save the pending update before launch so the next start can still apply it if shutdown refuses launch.
 		pApplication->m_bJustUpdated = true;
 		co_await (fp_UpdateApplicationJson(pApplication) % "Failed to save state" % Auditor);
@@ -396,8 +398,9 @@ namespace NMib::NCloud::NAppManager
 			fp_AddApplication_ApplyVersion(State, PackageInfo.m_VersionID, PackageInfo.m_VersionInfo);
 		}
 
-		// Without package settings, leave the update source unset to prevent the version manager from replacing the local package.
-		bool bTakeUpdateSource = State.m_Params.m_bSettingsFromVersionInfo;
+		// An agent distribution adopts the version source in its package metadata even when the add ignores package settings. Other local
+		// adds adopt it only when they use package settings.
+		bool bTakeUpdateSource = State.m_Params.m_bSettingsFromVersionInfo || !pApplication->f_AgentDistributionPlatform().f_IsEmpty();
 
 		// Require access to the version manager application even when the package supplies its name.
 		if (bTakeUpdateSource && PackageInfo.m_Application != State.m_Params.m_Settings.m_VersionManagerApplication)
@@ -710,5 +713,22 @@ namespace NMib::NCloud::NAppManager
 		auto *pApplicationsState = mp_State.m_StateDatabase.m_Data.f_GetMember("Applications");
 
 		return pApplicationsState && pApplicationsState->f_GetMember(_Name);
+	}
+
+	// Recheck automatic updates after publishing the application. Its first matching version notification may have arrived before
+	// AppManager could include it in update selection.
+	void CAppManagerActor::fp_SubscribeAddedAgentDistribution(CApplication const &_Application)
+	{
+		if (_Application.f_AgentDistributionPlatform().f_IsEmpty())
+			return;
+
+		fp_VersionManagerSubscribePlatforms({_Application.m_LastInstalledVersion.m_Platform}) > [this](TCAsyncResult<void> &&_Result)
+			{
+				if (!_Result)
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to subscribe to versions for the new agent distribution. {}", _Result.f_GetExceptionStr());
+
+				fp_AutoUpdate_Update();
+			}
+		;
 	}
 }

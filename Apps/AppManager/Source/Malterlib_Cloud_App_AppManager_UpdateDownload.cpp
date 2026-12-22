@@ -55,6 +55,8 @@ namespace NMib::NCloud::NAppManager
 	{
 		auto &State = *_pState;
 
+		CStr AgentPlatform = State.m_pApplication->f_AgentDistributionPlatform();
+
 		// The operator must keep the package unchanged between reading its metadata and unpacking its files.
 		auto PackageInfo = co_await
 			(
@@ -91,6 +93,18 @@ namespace NMib::NCloud::NAppManager
 					<< PackageInfo.m_Application
 					<< State.m_pApplication->m_Name
 					<< VersionManagerApplication
+				)
+			;
+		}
+
+		if (!AgentPlatform.f_IsEmpty() && PackageInfo.m_VersionID.m_Platform != AgentPlatform)
+		{
+			co_return DMibErrorInstance
+				(
+					"The package is for platform '{}', but application '{}' provides the agent for platform '{}'"_f
+					<< PackageInfo.m_VersionID.m_Platform
+					<< State.m_pApplication->m_Name
+					<< AgentPlatform
 				)
 			;
 		}
@@ -277,7 +291,10 @@ namespace NMib::NCloud::NAppManager
 		if (State.m_bDryRun)
 			co_return {};
 
-		if (State.m_bUpdateSettings)
+		// A distribution's package settings describe the guest platform. Preserve the host application's settings.
+		bool bAgentDistribution = !Application.f_AgentDistributionPlatform().f_IsEmpty();
+
+		if (State.m_bUpdateSettings && !bAgentDistribution)
 			co_await fp_UpdateApplication_MakeNewSettings(_pState);
 
 		// Record the downloaded timestamp so completion compares the build actually applied. An explicit version request can fail before

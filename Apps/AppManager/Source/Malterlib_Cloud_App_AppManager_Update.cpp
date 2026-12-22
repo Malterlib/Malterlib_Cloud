@@ -170,6 +170,16 @@ namespace NMib::NCloud::NAppManager
 		if (!CVersionManager::fs_IsValidPlatform(Platform))
 			co_return _Auditor.f_Exception("Invalid version platform format");
 
+		// Reject platform changes because the application supplies executables for the platform named by its distribution.
+		if (CStr AgentPlatform = _pApplication->f_AgentDistributionPlatform(); !AgentPlatform.f_IsEmpty() && Platform != AgentPlatform)
+		{
+			co_return _Auditor.f_Exception
+				(
+					"Application '{}' provides the agent for platform '{}' and cannot update to platform '{}'"_f << _pApplication->m_Name << AgentPlatform << Platform
+				)
+			;
+		}
+
 		auto RequiredTags = _pApplication->m_Settings.m_UpdateTags;
 		auto AllowedBranches = _pApplication->m_Settings.m_UpdateBranches;
 

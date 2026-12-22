@@ -373,8 +373,17 @@ namespace NMib::NCloud::NAppManager
 
 	TCSharedPointer<CAppManagerActor::CApplication> CAppManagerActor::CEnvironmentManager::fp_FindAgentApplication(CStr const &_AgentApplication)
 	{
-		if (auto *pFindApplication = mp_pThis->mp_Applications.f_FindEqual(_AgentApplication))
+		// An exact SelfUpdate.<Platform> name can identify a matching distribution or a self-update source. The fallback below applies
+		// only to the host platform's alias.
+		auto *pFindApplication = mp_pThis->mp_Applications.f_FindEqual(_AgentApplication);
+		if
+		(
+			pFindApplication
+			&& (!_AgentApplication.f_StartsWith("SelfUpdate.") || (*pFindApplication)->m_Settings.m_bSelfUpdateSource || !(*pFindApplication)->f_AgentDistributionPlatform().f_IsEmpty())
+		)
+		{
 			return *pFindApplication;
+		}
 
 		// A host-platform agent alias can resolve to the self-update source with permission to access the alias.
 		if (_AgentApplication == CStr("SelfUpdate.{}"_f << DMalterlibCloudPlatform))

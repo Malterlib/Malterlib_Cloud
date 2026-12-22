@@ -515,7 +515,9 @@ namespace NMib::NCloud::NAppManager
 						{
 							"Names"_o= _o["--from-file"]
 							, "Default"_o= false
-							, "Description"_o= "Install the self update application from a local file or directory instead of downloading from version manager."
+							, "Description"_o= "Install the self-update application from a local package directory or archive.\n"
+							"AppManager reads the platform from the package metadata. A package for a different platform installs as "
+							"SelfUpdate.<Platform> without enabling self-update for this host."
 						}
 						, "EncryptionStorage?"_o=
 						{
@@ -574,6 +576,14 @@ namespace NMib::NCloud::NAppManager
 						, AddOption_UpdateScriptPostLaunch
 						, AddOption_UpdateScriptOnError
 						, SettingsOption_UpdateGroup
+						, "AgentPlatforms?"_o=
+						{
+							"Names"_o= _o["--agent-platforms"]
+							, "Type"_o= _o[""]
+							, "Description"_o= "Install agent distributions as SelfUpdate.<Platform>, for example Linux-arm64 for containers on a macOS arm64 host.\n"
+							"Explicit host-platform entries are skipped. Use <Platform>=<Path> for a local package directory or archive.\n"
+							"With --from-file, use <Platform>=<Path> for additional guest platforms. The main package supplies its declared platform."
+						}
 					}
 					, "Parameters"_o=
 					{
@@ -587,7 +597,7 @@ namespace NMib::NCloud::NAppManager
 				}
 				, [this](CEJsonSorted &&_Params, NStorage::TCSharedPointer<CCommandLineControl> &&_pCommandLine)
 				{
-					return fp_CommandLine_AddApplication(fg_Move(_Params), fg_Move(_pCommandLine));
+					return fp_CommandLine_EnableSelfUpdate(fg_Move(_Params), fg_Move(_pCommandLine));
 				}
 			)
 		;

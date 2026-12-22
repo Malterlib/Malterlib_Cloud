@@ -209,6 +209,7 @@ namespace NMib::NCloud::NAppManager
 			bool f_EncryptionOpened() const;
 			bool f_EncryptionClosing() const;
 			bool f_IsChildApp() const;
+			CStr f_AgentDistributionPlatform() const;
 			bool f_IsRemoving() const;
 			bool f_IsParentRemoved() const;
 			bool f_IsInProgress() const;
@@ -957,6 +958,7 @@ namespace NMib::NCloud::NAppManager
 
 		TCFuture<uint32> fp_CommandLine_EnumApplications(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_AddApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_EnableSelfUpdate(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_ChangeApplicationSettings(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_RemoveApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_UpdateApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
@@ -1020,6 +1022,7 @@ namespace NMib::NCloud::NAppManager
 		static void fsp_CleanUpArchiveUnpack(CStr const &_UnpackRoot, CStr const &_UnpackName, NAtomic::TCAtomic<bool> const *_pAbort);
 		bool fp_ApplicationExistsInState(CStr const &_Name) const;
 		CStr fp_FindApplicationSharingDirectory(CApplication const &_Application);
+		void fp_SubscribeAddedAgentDistribution(CApplication const &_Application);
 
 		auto fp_ChangeApplicationSettings(CChangeSettingsParams _Params) -> TCFuture<void>;
 		TCFuture<void> fp_ChangeSettings_CheckPermissions(TCSharedPointer<CChangeSettingsState> _pState);

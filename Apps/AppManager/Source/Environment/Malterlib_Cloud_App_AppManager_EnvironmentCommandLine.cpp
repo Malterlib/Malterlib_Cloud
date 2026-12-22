@@ -71,7 +71,8 @@ namespace NMib::NCloud::NAppManager
 				"When empty, container and VM environments default to the SelfUpdate.<Platform> application\n"
 				"matching the guest platform, and local environments run the AppManager executable itself.\n"
 				"The SelfUpdate.<Platform> name for the host platform resolves to the self update source\n"
-				"application."
+				"application when no separate matching distribution is installed.\n"
+				"Use --application-enable-self-update with --agent-platforms to install agent distributions for other platforms."
 			}
 		;
 		auto SettingsOption_AutoStart = "AutoStart?"_o=

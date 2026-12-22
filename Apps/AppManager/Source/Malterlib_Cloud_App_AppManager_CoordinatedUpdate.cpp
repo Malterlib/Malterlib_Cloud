@@ -502,6 +502,9 @@ namespace NMib::NCloud::NAppManager
 
 		CRemoteApplicationWithTypeKey RemoteKey(*_pState->m_pApplication, _pState->m_bBypassCoordination);
 
+		// Filter failure checks for agent distributions by platform. The known-host wait still uses the shared update group and version source.
+		CStr AgentPlatform = _pState->m_pApplication->f_AgentDistributionPlatform();
+
 		TCSharedPointerSupportWeak<COnAppUpdateInfoChange> pOnAppUpdateInfoChange = fg_Construct();
 		mp_OnAppUpdateInfoChange[pOnAppUpdateInfoChange];
 
@@ -554,6 +557,9 @@ namespace NMib::NCloud::NAppManager
 						if (RemoteKey != CRemoteApplicationWithTypeKey(AppInfo.m_AppInfo, false))
 							continue;
 
+						if (!AgentPlatform.f_IsEmpty() && AppInfo.m_AppInfo.m_VersionID.m_Platform != AgentPlatform)
+							continue;
+
 						if (fg_IsSameVersion(AppInfo.m_AppInfo.m_VersionID, AppInfo.m_AppInfo.m_VersionTime, _pState->m_VersionID, _pState->m_VersionTime))
 							continue; // Already installed this version
 
@@ -581,6 +587,16 @@ namespace NMib::NCloud::NAppManager
 				{
 					auto &Application = *pApplication;
 					if (RemoteKey != CRemoteApplicationWithTypeKey(Application, _pState->m_bBypassCoordination && pApplication == _pState->m_pApplication))
+						continue;
+
+					// The child of a removed parent updates when the parent is added again and must not hold up other applications until then
+					if (Application.f_IsRemoving() || fp_UpdateLostParent(Application))
+						continue;
+
+					if (!AgentPlatform.f_IsEmpty() && Application.m_LastInstalledVersionFinished.m_Platform != AgentPlatform)
+						continue;
+
+					if (_pState->m_pApplication->m_Settings.m_bSelfUpdateSource && !Application.f_AgentDistributionPlatform().f_IsEmpty())
 						continue;
 
 					if (fg_IsSameVersion(Application.m_LastInstalledVersionFinished, Application.m_LastInstalledVersionInfoFinished.m_Time, _pState->m_VersionID, _pState->m_VersionTime))

@@ -1069,6 +1069,142 @@ void CVersionManager_Refresh_Tests::f_DoTests()
 			DMibExpect(pSecond->m_Version, ==, fVersionID(OtherPlatform, c_nOtherVersions - 1));
 		}
 
+		{
+			DMibTestPath("AgentDistributionUpdatesAfterAdd");
+
+			TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+			auto ChangeSubscription = co_await CAppManagerTestHelper::fs_SignalApplicationChanges(AppManagerInterface, pChanges).f_Timeout
+				(
+					g_Timeout
+					, "Timed out subscribing to application changes"
+				)
+			;
+			auto DestroyChangeSubscription = co_await fg_AsyncDestroy
+				(
+					[&]() -> TCFuture<void>
+					{
+						auto ToDestroy = fg_Move(ChangeSubscription);
+						co_await ToDestroy->f_Destroy();
+						co_return {};
+					}
+				)
+			;
+
+			CAppManagerInterface::CApplicationAdd Add;
+			Add.m_Version = fVersionID(OtherPlatform, 0);
+
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_VersionManagerApplication = "PlatformsApp";
+			Settings.m_AutoUpdate = true;
+
+			CStr AgentName = "SelfUpdate.{}"_f << OtherPlatform;
+			co_await AppManagerInterface.f_CallActor(&CAppManagerInterface::f_Add)(AgentName, Add, Settings).f_Timeout(g_Timeout, "Timed out adding agent distribution");
+
+			NTime::CStopwatch Stopwatch{true};
+			bool bUpdated = false;
+			while (!bUpdated)
+			{
+				umint Generation = pChanges->m_Generation;
+				auto Installed = co_await AppManagerInterface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+				auto *pAgent = Installed.f_FindEqual(AgentName);
+				if (!pAgent)
+					co_return DMibErrorInstance("Application '{}' is not installed"_f << AgentName);
+
+				bUpdated = pAgent->m_Version == fVersionID(OtherPlatform, c_nOtherVersions - 1);
+				if (!bUpdated && !co_await pChanges->f_WaitForChange(Generation, g_Timeout - Stopwatch.f_GetTime()))
+					break;
+			}
+			DMibExpectTrue(bUpdated);
+		}
+
+		CStr AppManagerDirectory = State.m_AppManagerInfos.f_FindAny()->m_RootDirectory;
+
+		{
+			DMibTestPath("ListVersionsOfNewPlatform");
+
+			CStr ListedPlatform = "Linux-ppc64le";
+			CVersionManager::CVersionInformation VersionInfo;
+			VersionInfo.m_Time = NTime::CTime::fs_NowUTC() - NTime::CTimeSpanConvert::fs_CreateDaySpan(2);
+			VersionInfo.m_Configuration = "Release";
+			co_await fg_CallSafe(fCreateVersionOnDisk, "PlatformsApp", fVersionID(ListedPlatform, 0), VersionInfo);
+
+			auto RefreshResult = co_await fg_CallSafe(fRefreshVersions);
+			DMibExpect(RefreshResult.m_nAdded, ==, 1);
+
+			CStr Output = co_await AppManagerTestHelper.f_LaunchTool
+				(
+					AppManagerDirectory / "AppManager"
+					, {"--application-list-versions", "--application", "PlatformsApp", "--platforms", "[\"{}\"]"_f << ListedPlatform}
+					, AppManagerDirectory
+				)
+			;
+			DMibExpectTrue(Output.f_Find(ListedPlatform) >= 0);
+		}
+
+#ifndef DPlatformFamily_Windows
+		{
+			DMibTestPath("FailedDownloadKeepsFailureOfMigration");
+
+			CAppManagerInterface::CApplicationAdd Add;
+			Add.m_Version = fVersionID(OtherPlatform, 0);
+
+			CStr ScriptPath = AppManagerTestHelper.f_RootDirectory() / "FailingMigration.sh";
+			co_await
+				(
+					g_Dispatch / [ScriptPath]
+					{
+						CFile::fs_WriteStringToFile(ScriptPath, "#!/bin/bash\n[ \"$MalterlibCloud_VersionID\" == 'master/1.0.0' ]\n");
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out writing the script")
+			;
+
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_VersionManagerApplication = "PlatformsApp";
+			Settings.m_AutoUpdate = false;
+			Settings.m_UpdateScriptPostUpdate = ScriptPath;
+			co_await AppManagerInterface.f_CallActor(&CAppManagerInterface::f_Add)("PlatformsMigration", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application");
+
+			CStr UpdateError;
+			auto fUpdateError = [&]() -> TCUnsafeFuture<CStr>
+				{
+					CAppManagerInterface::CApplicationUpdate Update;
+					Update.m_Version = fVersionID(OtherPlatform, 1).m_VersionID;
+					Update.m_bBypassCoordination = true; // The failure would refuse the retry before the download
+					auto UpdateResult = co_await AppManagerInterface.f_CallActor(&CAppManagerInterface::f_Update)
+						("PlatformsMigration", Update)
+						.f_Timeout(g_Timeout, "Timed out updating application")
+						.f_Wrap()
+					;
+					if (UpdateResult)
+						co_return "The update succeeded";
+					UpdateError = UpdateResult.f_GetExceptionStr();
+
+					auto Installed = co_await AppManagerInterface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+					auto *pInstalled = Installed.f_FindEqual("PlatformsMigration");
+					co_return pInstalled ? pInstalled->m_FailedVersionError : CStr();
+				}
+			;
+
+			CStr MigrationError = co_await fUpdateError();
+			DMibExpectTrue(MigrationError.f_Find("Exit status") >= 0);
+
+			co_await
+				(
+					g_Dispatch / [VersionPath = VersionManagerDirectory / "Applications/PlatformsApp" / fVersionID(OtherPlatform, 1).f_EncodeFileName()]
+					{
+						CFile::fs_DeleteDirectoryRecursive(VersionPath);
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out deleting the version")
+			;
+
+			CStr RetryError = co_await fUpdateError();
+			DMibExpect(RetryError, ==, MigrationError);
+			DMibExpectTrue(UpdateError.f_Find("Failed to download version") >= 0);
+		}
+#endif
+
 		co_return {};
 	};
 }
