@@ -340,7 +340,27 @@ namespace NMib::NCloud::NAppManager
 
 		TCSharedPointer<CApplication> pApplication = *pOldApplication;
 
-		auto InProgressScope = co_await (pThis->fp_SetInProgressWithWait(pApplication, "Start") % Auditor);
+		// An automatic stop can run outside the application operation guard. The agent can return a launch result before the process has
+		// finished stopping.
+		CActorSubscription InProgressScope;
+		while (true)
+		{
+			while (pApplication->m_bPendingStop && !pApplication->m_bDeleted)
+			{
+				auto StopResult = co_await pApplication->m_OnStops.f_Insert().f_Future().f_Wrap();
+				if (!StopResult)
+					Auditor.f_Warning(fg_Format("The stop that the start of '{}' waited for failed: {}", _Name, StopResult.f_GetExceptionStr()));
+			}
+
+			if (pApplication->m_bDeleted)
+				co_return Auditor.f_Exception("Application has been deleted, aborting");
+
+			InProgressScope = co_await (pThis->fp_SetInProgressWithWait(pApplication, "Start") % Auditor);
+			if (!pApplication->m_bPendingStop)
+				break;
+
+			co_await fg_Exchange(InProgressScope, nullptr)->f_Destroy();
+		}
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
 		if (!pApplication->m_ProcessLaunch.f_IsOfType<void>() || pApplication->m_bLaunched)

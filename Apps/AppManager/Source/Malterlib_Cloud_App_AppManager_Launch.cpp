@@ -57,8 +57,9 @@ namespace NMib::NCloud::NAppManager
 		_pApplication->m_bLaunching = true;
 		_pApplication->m_bStopped = false;
 
-		// The process that an incomplete stop left can't be reached without a launcher, so this launch replaces it.
-		_pApplication->m_bStopIncomplete = false;
+		// Keep the incomplete-stop state while an environment is associated with the previous launch. The agent can return the launch ID of a matching process.
+		if (!_pApplication->m_pLaunchedEnvironment)
+			_pApplication->m_bStopIncomplete = false;
 
 		_pApplication->m_bDistributedStartupFinished = false;
 		TCSharedPointer<CLaunchState> pState = fg_Construct();
@@ -108,6 +109,16 @@ namespace NMib::NCloud::NAppManager
 			co_return CAppLaunchResult{};
 		}
 
+		// Check immediately before launching because an application that starts after shutdown collects its stop list could escape both
+		// stop passes.
+		if (mp_State.m_bStoppingApp || mp_Shutdown.f_RefusesLaunches())
+			co_return DMibErrorInstance("The AppManager is shutting down");
+
+		// Move the last reference to the launch state into the launch function. If cleanup runs after the function returns, it can clear an interface
+		// the application registered in the meantime. Shutdown needs that interface to call the application's pre-stop hook.
+		if (!Application.m_Settings.m_LaunchEnvironment.f_IsEmpty())
+			co_return co_await fp_LaunchApp_InEnvironment(_pApplication, fg_Move(pState));
+
 		if (Application.m_Settings.m_AppManagerVersion < mcp_CurrentAppMangerVersion)
 		{
 			fp_AppLaunchStateChanged(_pApplication, "Upgrading app manager version", CAppManagerInterface::EStatusSeverity_Warning);
@@ -124,8 +135,6 @@ namespace NMib::NCloud::NAppManager
 				co_return DMibErrorInstance("Application was stopped while its settings were upgraded");
 		}
 
-		// Check immediately before launching because an application that starts after shutdown collects its stop list could escape both
-		// stop passes.
 		if (mp_State.m_bStoppingApp || mp_Shutdown.f_RefusesLaunches())
 			co_return DMibErrorInstance("The AppManager is shutting down");
 
@@ -136,8 +145,6 @@ namespace NMib::NCloud::NAppManager
 
 		fp_DiscardPreviousAppInterface(Application);
 
-		// Move the last reference to the launch state into the launch function. If cleanup runs after the function returns, it can clear an interface
-		// the application registered in the meantime. Shutdown needs that interface to call the application's pre-stop hook.
 		if (Application.m_Settings.m_bLaunchInProcess)
 			co_return co_await fp_LaunchInProcess(_pApplication, fg_Move(pState));
 
@@ -146,10 +153,40 @@ namespace NMib::NCloud::NAppManager
 
 	void CAppManagerActor::fp_OnLaunchFailed(TCSharedPointer<CApplication> const &_pApplication, CStr const &_Error)
 	{
+		// Keep the status of a stop that began during the launch
+		if (_pApplication->m_bStopped)
+		{
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "The launch of application '{}' ended after its stop: {}", _pApplication->m_Name, _Error);
+
+			return;
+		}
+
 		fp_AppLaunchStateChanged(_pApplication, _Error, CAppManagerInterface::EStatusSeverity_Error);
 
-		if (!_pApplication->m_bStopped && !_pApplication->m_bDeleted)
+		if (!_pApplication->m_bDeleted)
 			fp_ScheduleRelaunchApp(_pApplication);
+	}
+
+	auto CAppManagerActor::fp_LaunchApp_InEnvironment(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CLaunchState> _pState) -> TCFuture<CAppLaunchResult>
+	{
+		auto &Application = *_pApplication;
+
+		auto *pFindEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(Application.m_Settings.m_LaunchEnvironment);
+		if (!pFindEnvironment)
+		{
+			CStr Error = "Cannot launch: no such environment '{}'. Add it with --environment-add."_f << Application.m_Settings.m_LaunchEnvironment;
+
+			fp_OnLaunchFailed(_pApplication, Error);
+
+			co_return DMibErrorInstance(Error);
+		}
+
+		fp_AppLaunchStateChanged(_pApplication, "Launching in environment '{}'"_f << Application.m_Settings.m_LaunchEnvironment, CAppManagerInterface::EStatusSeverity_Warning);
+
+		if (Application.m_Settings.m_bBackupEnabled && !Application.m_BackupClient)
+			fp_ApplicationStartBackup(_pApplication);
+
+		co_return co_await mp_pEnvironmentManager->f_LaunchAppInEnvironment(_pApplication, *pFindEnvironment, fg_Move(_pState));
 	}
 
 	auto CAppManagerActor::fp_LaunchApp(TCSharedPointer<CApplication> _pApplication, bool _bOpenEncryption) -> TCFuture<CAppLaunchResult>

@@ -189,6 +189,10 @@ namespace NMib::NCloud::NAppManager
 				AppManagerCoordinationInterfaceDestroyResult > LogError.f_Warning("Failed to destroy app manager coordination interface");
 		}
 
+		if (mp_pEnvironmentAgent)
+			co_await mp_pEnvironmentAgent->f_DestroyHostConnection();
+
+		co_await mp_EnvironmentHostInterface.f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy environment host interface");
 		co_await mp_RemoteAppManagers.f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy remote app managers interface subscription");
 		co_await mp_AppInterfaceServer.f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy app interface server");
 
@@ -220,6 +224,10 @@ namespace NMib::NCloud::NAppManager
 			> LogError.f_Warning("Failed to pause reporting at shutdown")
 		;
 
+		// Stop environments in parallel with application and update waits. Graceful guest stops need the agent connections while they are
+		// still open.
+		TCFuture<void> EnvironmentStops = mp_pEnvironmentManager->f_StopEnvironmentsAtShutdown();
+
 		TCVector<TCSharedPointer<CApplication>> UpdatingStops;
 		TCVector<TCSharedPointer<CApplication>> OtherStops;
 		{
@@ -246,6 +254,8 @@ namespace NMib::NCloud::NAppManager
 
 		co_await fp_StopApplicationsAtShutdown(fg_Move(UpdatingStops));
 		co_await fg_Move(OtherApplicationStops).f_Wrap() > LogError.f_Warning("Failed to stop applications at shutdown");
+
+		co_await fg_Move(EnvironmentStops).f_Wrap() > LogError.f_Warning("Failed to stop environments");
 
 		// An earlier stop can still hold the launcher. Destroy it explicitly using the deadline already set for in-process applications.
 		TCFutureVector<void> InProcessDestroys;
@@ -287,6 +297,9 @@ namespace NMib::NCloud::NAppManager
 	{
 		CLogError LogError("Malterlib/Cloud/AppManager");
 
+		TCFutureVector<void> ForceStops;
+		mp_pEnvironmentManager->f_ForceStopEnvironments(ForceStops);
+
 		// Break the reference cycle between host launchers and the applications retained by their callbacks.
 		TCFutureVector<void> HostLaunchDestroys;
 		for (auto &pApplication : mp_Applications)
@@ -323,6 +336,10 @@ namespace NMib::NCloud::NAppManager
 				fg_Move(pApplication->m_BackupClient).f_Destroy() > BackupDestroys;
 		}
 
+		co_await fg_AllDone(ForceStops).f_Timeout(mp_Shutdown.f_ForceStopTimeLeft(), "Timed out force-stopping environments").f_Wrap()
+			> LogError.f_Warning("Failed to force-stop environments")
+		;
+
 		co_await fg_AllDone(HostLaunchDestroys).f_Timeout(mp_Shutdown.f_ForceStopTimeLeft(), "Timed out destroying the launches of host applications").f_Wrap()
 			> LogError.f_Warning("Failed to destroy the launches of host applications")
 		;
@@ -334,6 +351,8 @@ namespace NMib::NCloud::NAppManager
 		co_await fg_AllDone(BackupDestroys).f_Timeout(mp_Shutdown.f_ForceStopTimeLeft(), "Timed out destroying application backup clients").f_Wrap()
 			> LogError.f_Warning("Failed to destroy application backup clients")
 		;
+
+		co_await mp_pEnvironmentManager->f_DestroyInstances();
 
 		co_await mp_Shutdown.f_DestroyLauncher().f_Timeout(mp_Shutdown.f_ForceStopTimeLeft(), "Timed out stopping commands still running during shutdown").f_Wrap()
 			> LogError.f_Warning("Failed to destroy the process launcher")
@@ -353,6 +372,9 @@ namespace NMib::NCloud::NAppManager
 
 		mp_Shutdown.f_AbortWork();
 		mp_Shutdown.f_EndLaunches();
+
+		// Abort starts before any direct-destroy wait. A start waiting before launch has no running instance for the force-stop pass to find.
+		mp_pEnvironmentManager->f_AbortStarts();
 
 		co_await mp_pHostMonitor->f_CancelScheduledReboot();
 

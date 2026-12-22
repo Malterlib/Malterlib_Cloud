@@ -62,8 +62,7 @@ namespace NMib::NCloud::NAppManager
 					{
 						"Names"_o= _o["--shutdown-timeout"]
 						, "Default"_o= fp64(mp_Settings.m_KillHostsTimeoutOnShutdown)
-						, "Description"_o= "Seconds the shutdown of the AppManager takes at most. Host connections end then, and applications that still run "
-						"a sixth of it before are force-stopped. At least 1."
+						, "Description"_o= "Shutdown budget in seconds. AppManager reserves part of the budget for forced stops and teardown. Minimum 1 second."
 					}
 				}
 			)
@@ -191,6 +190,14 @@ namespace NMib::NCloud::NAppManager
 				, "Description"_o= "Launch the application in the process of the AppManager.\n"
 				"This is only useful when you have populated the in app registry. See fg_AppManager_RegisterInProcessFactory."
 				" The default AppManager executable does not include any bundled applications inside the executable."
+			}
+		;
+		auto SettingsOption_LaunchEnvironment = "LaunchEnvironment?"_o=
+			{
+				"Names"_o= _o["--launch-environment"]
+				, "Type"_o= ""
+				, "Description"_o= "Launch the application inside the named environment managed by this AppManager.\n"
+				"Set to an empty string to launch directly on the host (the default). See --environment-add."
 			}
 		;
 		auto SettingsOption_DistributedApp = "DistributedApp?"_o=
@@ -351,6 +358,8 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
+		fp_BuildCommandLine_Environments(o_CommandLine);
+
 		ApplicationManagement.f_RegisterCommand
 			(
 				{
@@ -445,6 +454,7 @@ namespace NMib::NCloud::NAppManager
 						, SettingsOption_RunAsGroup
 						, SettingsOption_RunAsUserHasShell
 						, SettingsOption_LaunchInProcess
+						, SettingsOption_LaunchEnvironment
 						, SettingsOption_DistributedApp
 						, SettingsOption_BackupEnabled
 						, SettingsOption_BackupIncludeWildcards
@@ -609,6 +619,7 @@ namespace NMib::NCloud::NAppManager
 						, SettingsOption_RunAsGroup
 						, SettingsOption_RunAsUserHasShell
 						, SettingsOption_LaunchInProcess
+						, SettingsOption_LaunchEnvironment
 						, SettingsOption_DistributedApp
 						, SettingsOption_BackupEnabled
 						, SettingsOption_BackupIncludeWildcards

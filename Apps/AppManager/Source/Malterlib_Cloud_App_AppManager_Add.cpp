@@ -49,7 +49,7 @@ namespace NMib::NCloud::NAppManager
 
 		co_await fp_AddApplication_CheckPermissions(pState);
 
-		if (!State.m_Params.m_bSettingsFromVersionInfo)
+		if (!State.m_Params.m_bSettingsFromVersionInfo || State.m_bNullApplication)
 		{
 			CStr Error;
 			if (!State.m_Params.m_Settings.f_Validate(Error))
@@ -63,6 +63,12 @@ namespace NMib::NCloud::NAppManager
 		bool bDownload = State.m_Params.m_FromLocalFile.f_IsEmpty() && !State.m_bNullApplication;
 		if (bDownload)
 			co_await fp_AddApplication_SelectVersion(pState);
+
+		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
+		{
+			if (CStr Error = mp_pEnvironmentManager->f_CheckEnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
+		}
 
 		if (pApplication->f_IsChildApp())
 		{
@@ -104,8 +110,8 @@ namespace NMib::NCloud::NAppManager
 		// Read local package metadata before opening encrypted storage. Downloads may need that storage for staging before their metadata is available.
 		if (!State.m_Params.m_FromLocalFile.f_IsEmpty())
 			co_await fp_AddApplication_ReadLocalPackage(pState);
-
-		co_await fp_AddApplication_SetUpEncryption(pState);
+		else
+			co_await fp_AddApplication_SetUpEncryptionBeforeDownload(pState);
 
 		auto CleanupDownload = g_BlockingActorSubscription / [pDownloadDirectory = State.m_pDownloadDirectory, pSucceeded = State.m_pDownloadSucceeded]
 			{
@@ -115,6 +121,8 @@ namespace NMib::NCloud::NAppManager
 
 		if (bDownload)
 			co_await fp_AddApplication_Download(pState);
+
+		auto PendingInstall = co_await fp_AddApplication_ReserveInstall(pState);
 
 #ifdef DPlatformFamily_Windows
 		if (!pApplication->m_Settings.m_RunAsUser.f_IsEmpty() && pApplication->m_Settings.m_RunAsUserPassword.f_IsEmpty())
@@ -144,6 +152,8 @@ namespace NMib::NCloud::NAppManager
 		Cleanup->f_Clear();
 
 		auto InProgressScope = pApplication->f_SetInProgress("Add Application");
+
+		PendingInstall.f_Release();
 
 		auto DestroyInProgress = co_await fg_AsyncDestroy(fg_Move(InProgressScope));
 
@@ -377,17 +387,17 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	// A download goes into the encrypted storage, so an add that downloads sets it up before the download
-	TCFuture<void> CAppManagerActor::fp_AddApplication_SetUpEncryption(TCSharedPointer<CAddApplicationState> _pState)
+	// Set up encrypted storage before downloading into it. For a local package, check its final settings before preparing the storage used
+	// for installation.
+	TCFuture<void> CAppManagerActor::fp_AddApplication_SetUpEncryptionBeforeDownload(TCSharedPointer<CAddApplicationState> _pState)
 	{
 		auto &State = *_pState;
 		auto &Auditor = State.m_Auditor;
 		auto pApplication = State.m_pApplication;
 
-		// Shutdown refuses version downloads and aborts the extraction of a package, so an add that installs a package is refused during shutdown
-		// before it sets up encryption that the refusal would leave mounted. Shutdown also closes only the encrypted storage of the applications it
-		// collected when it began, so an add that sets up encrypted storage is refused too.
-		if (mp_State.m_bStoppingApp && (!State.m_bNullApplication || !pApplication->m_Settings.m_EncryptionStorage.f_IsEmpty()))
+		// Refuse an add that would download, start an environment or mount encrypted storage after shutdown begins. The stop pass may
+		// already have collected the applications it closes.
+		if (mp_State.m_bStoppingApp && (!State.m_bNullApplication || !pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty() || !pApplication->m_Settings.m_EncryptionStorage.f_IsEmpty()))
 			co_return Auditor.f_Exception("The AppManager is shutting down");
 
 		co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, State.m_Params.m_bForceOverwriteEncryption) % Auditor);
@@ -457,6 +467,48 @@ namespace NMib::NCloud::NAppManager
 			[[maybe_unused]] auto &Exception = _Exception;
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to clean up '{}': {}", _Directory, Exception);
 		}
+	}
+
+	// Validate the destination and reserve it for the install. This lease blocks removal and contributes to the environment's idle waits
+	// until it is released.
+	auto CAppManagerActor::fp_AddApplication_ReserveInstall(TCSharedPointer<CAddApplicationState> _pState) -> TCFuture<CEnvironmentLease>
+	{
+		auto &State = *_pState;
+		auto &Auditor = State.m_Auditor;
+		auto pApplication = State.m_pApplication;
+
+		// Check access against the final environment because package metadata can supply a different value.
+		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
+		{
+			if (CStr Error = mp_pEnvironmentManager->f_CheckEnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
+
+			co_await mp_pEnvironmentManager->f_CheckEnvironmentAccess(pApplication->m_Settings.m_LaunchEnvironment, State.m_Params.m_CallingHostInfo);
+		}
+
+		CEnvironmentLease PendingInstall;
+		if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
+		{
+			if (CStr Error = mp_pEnvironmentManager->f_CheckEnvironmentAcceptsApplications(pApplication->m_Settings.m_LaunchEnvironment); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
+
+			// Refuse installation once the distributed app is stopping because shutdown does not wait for all environment installs.
+			if (mp_State.m_bStoppingApp)
+				co_return Auditor.f_Exception("The AppManager is shutting down");
+
+			State.m_pPendingInstallEnvironment = *mp_pEnvironmentManager->m_Environments.f_FindEqual(pApplication->m_Settings.m_LaunchEnvironment);
+			PendingInstall = State.m_pPendingInstallEnvironment->f_HoldForInstall();
+		}
+
+		if (!State.m_Params.m_FromLocalFile.f_IsEmpty())
+		{
+			if (mp_State.m_bStoppingApp && (!State.m_bNullApplication || !pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty()))
+				co_return Auditor.f_Exception("The AppManager is shutting down");
+
+			co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Setup, State.m_Params.m_bForceOverwriteEncryption) % Auditor);
+		}
+
+		co_return fg_Move(PendingInstall);
 	}
 
 	bool CAppManagerActor::fp_ApplicationExistsInState(CStr const &_Name) const

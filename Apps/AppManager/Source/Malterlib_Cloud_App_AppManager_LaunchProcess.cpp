@@ -163,20 +163,43 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		Application.m_ProcessLaunch = fg_ConstructActor<CDistributedAppInterfaceLaunchActor>
-			(
-				mp_State.m_LocalAddress
-				, mp_State.m_TrustManager
-				, g_ActorFunctor / [_pApplication, this](CStr _HostID, CCallingHostInfo _HostInfo, CByteVector _Certificate) -> TCFuture<void>
-				{
-					co_return co_await fp_OnApplicationTicketGranted(_pApplication, _HostID);
-				}
-				, fg_Move(fOnLaunchError)
-				, Application.m_Name
-				, Application.m_LaunchID
-				, false
-			)
-		;
+		if (!Application.m_EnvironmentHostAddress.f_IsEmpty())
+		{
+			// The agent returns when the process starts. For distributed applications, the host waits separately for registration and startup.
+			NWeb::NHTTP::CUrl HostAddress;
+			if (!HostAddress.f_Decode(Application.m_EnvironmentHostAddress))
+				co_return DMibErrorInstance("Invalid environment host interface address '{}'"_f << Application.m_EnvironmentHostAddress);
+
+			Application.m_ProcessLaunch = fg_ConstructActor<CDistributedAppInterfaceLaunchActor>
+				(
+					HostAddress
+					, g_ActorFunctor / [this, LaunchID = Application.m_EnvironmentHostLaunchID]() -> TCFuture<CStr>
+					{
+						co_return co_await mp_pEnvironmentAgent->f_RequestApplicationConnectionTicket(LaunchID);
+					}
+					, fg_Move(fOnLaunchError)
+					, Application.m_Name
+					, Application.m_EnvironmentHostLaunchID
+				)
+			;
+		}
+		else
+		{
+			Application.m_ProcessLaunch = fg_ConstructActor<CDistributedAppInterfaceLaunchActor>
+				(
+					mp_State.m_LocalAddress
+					, mp_State.m_TrustManager
+					, g_ActorFunctor / [_pApplication, this](CStr _HostID, CCallingHostInfo _HostInfo, CByteVector _Certificate) -> TCFuture<void>
+					{
+						co_return co_await fp_OnApplicationTicketGranted(_pApplication, _HostID);
+					}
+					, fg_Move(fOnLaunchError)
+					, Application.m_Name
+					, Application.m_LaunchID
+					, false
+				)
+			;
+		}
 
 		auto LaunchSubscription = co_await Application.m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInterfaceLaunchActor>>()
 			(&CProcessLaunchActor::f_Launch, fg_Move(Launch), fg_ThisActor(this))
@@ -283,7 +306,8 @@ namespace NMib::NCloud::NAppManager
 
 	void CAppManagerActor::fp_OnProcessLaunched(TCSharedPointer<CApplication> const &_pApplication, TCSharedPointer<CProcessLaunchState> const &_pState)
 	{
-		if (_pApplication->m_Settings.m_bDistributedApp)
+		// Wait here only for distributed applications that register directly with this AppManager.
+		if (_pApplication->m_Settings.m_bDistributedApp && _pApplication->m_EnvironmentHostAddress.f_IsEmpty())
 		{
 			fp_AppLaunchStateChanged(_pApplication, "Launched (waiting for distributed app register)", CAppManagerInterface::EStatusSeverity_Warning);
 
@@ -393,6 +417,8 @@ namespace NMib::NCloud::NAppManager
 			_pApplication->m_AppInterface.f_Clear();
 		}
 
+		// Treat an unrequested process exit as a failure even if its exit status is zero. The host can then release registration and
+		// startup waiters.
 		if (_ExitStatus)
 		{
 			fp_AppLaunchStateChanged

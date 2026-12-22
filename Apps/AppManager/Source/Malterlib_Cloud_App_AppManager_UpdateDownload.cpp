@@ -158,6 +158,14 @@ namespace NMib::NCloud::NAppManager
 			NewSettings.f_FromVersionInfo(*State.m_pVersionInfo, NewChangedSettings);
 		}
 
+		// Keep the configured launch environment during updates. A package can choose an environment during add, when AppManager checks the
+		// caller's permission and storage.
+		if (NewSettings.m_LaunchEnvironment != Application.m_Settings.m_LaunchEnvironment)
+		{
+			State.m_fOnInfo("The application stays in its launch environment instead of '{}', which the new version names"_f << NewSettings.m_LaunchEnvironment);
+			NewSettings.m_LaunchEnvironment = Application.m_Settings.m_LaunchEnvironment;
+		}
+
 #ifdef DPlatformFamily_Windows
 		// An update does not reset an existing Windows account password. A generated password survives restart once saved in
 		// application settings.
@@ -208,6 +216,9 @@ namespace NMib::NCloud::NAppManager
 		CStr Error;
 		if (!NewSettings.f_Validate(Error))
 			co_return DMibErrorInstance(fg_Format("Updating settings resulted in invalid settings: {}", Error));
+
+		if (CStr AccountError = mp_pEnvironmentManager->f_CheckEnvironmentApplicationAccount(Application.m_Name, NewSettings); !AccountError.f_IsEmpty())
+			co_return DMibErrorInstance(fg_Format("Updating settings resulted in invalid settings: {}", AccountError));
 
 		State.m_pNewSettings = fg_Construct(NewSettings);
 

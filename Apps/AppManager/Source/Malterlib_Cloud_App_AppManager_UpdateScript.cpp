@@ -34,7 +34,15 @@ namespace NMib::NCloud::NAppManager
 		return "Unknown";
 	}
 
-	TCFuture<void> CAppManagerActor::fp_RunBashScript(CUpdateScriptLaunch _Script, NStr::CStrSecure _RunAsUserPassword, TCSharedPointer<CApplication> _pApplication, bool _bPostLaunch)
+	auto CAppManagerActor::fp_RunBashScript
+		(
+			CAppManagerEnvironmentInterface::CEnvironmentScript _Script
+			, NStr::CStrSecure _RunAsUserPassword
+			, fp64 _Timeout
+			, TCSharedPointer<CApplication> _pApplication
+			, bool _bPostLaunch
+		)
+		-> TCFuture<void>
 	{
 		struct CState
 		{
@@ -44,6 +52,7 @@ namespace NMib::NCloud::NAppManager
 				fg_Move(m_LaunchActor).f_Destroy().f_DiscardResult();
 				m_AbortRegistration.f_Clear();
 				m_RemovalRegistration.f_Clear();
+				m_TimeoutSubscription.f_Clear();
 			}
 
 			TCPromise<void> m_Promise;
@@ -51,6 +60,8 @@ namespace NMib::NCloud::NAppManager
 			CActorSubscription m_LaunchSubscription;
 			CActorSubscription m_AbortRegistration;
 			CActorSubscription m_RemovalRegistration;
+			CActorSubscription m_TimeoutSubscription;
+			CStr m_TimeoutError;
 			CStr m_ErrorOutput;
 			CStr m_StdOutput;
 			CStr m_AllOutput;
@@ -77,10 +88,38 @@ namespace NMib::NCloud::NAppManager
 			{
 				if (pState->m_bReplied)
 					return;
-				pState->m_Promise.f_SetException(DMibErrorInstance(_Error));
+				pState->m_Promise.f_SetException(DMibErrorInstance(pState->m_TimeoutError.f_IsEmpty() ? _Error : pState->m_TimeoutError));
 				pState->f_Replied();
 			}
 		;
+
+		if (_Timeout > 0.0)
+		{
+			fg_OneshotTimerAbortable
+				(
+					_Timeout
+					, [pState, _Timeout]() -> TCFuture<void>
+					{
+						if (pState->m_bReplied)
+							co_return {};
+
+						pState->m_TimeoutError = "The script timed out after {} minutes"_f << (_Timeout / 60.0).f_ToIntRound();
+						co_await fg_TempCopy(pState->m_LaunchActor)(&CProcessLaunchActor::f_TerminateProcessTree).f_Wrap()
+							> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end an update script that timed out")
+						;
+
+						co_return {};
+					}
+				)
+				> [pState](TCAsyncResult<CActorSubscription> &&_Subscription)
+				{
+					if (!_Subscription)
+						DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Failed to limit the time of an update script: {}", _Subscription.f_GetExceptionStr());
+					else if (!pState->m_bReplied)
+						pState->m_TimeoutSubscription = fg_Move(*_Subscription);
+				}
+			;
+		}
 
 		// End the script's process group. A child left running can keep the script's output open after bash exits.
 		auto fAbort = [pState, fReportError](CStr const &_Reason) -> TCFuture<void>
@@ -153,7 +192,8 @@ namespace NMib::NCloud::NAppManager
 					case NProcess::EProcessLaunchState_Exited:
 						{
 							auto ExitStatus = _State.f_Get<NProcess::EProcessLaunchState_Exited>();
-							if (ExitStatus != 0)
+							// A background command can keep the output open after bash exits. Preserve the timeout error if the process exited before the pipes closed.
+							if (ExitStatus != 0 || !pState->m_TimeoutError.f_IsEmpty())
 							{
 								auto ErrorOutput = fsp_LimitErrorLogSize(pState->m_AllOutput.f_Trim(), 128);
 								if (ErrorOutput.f_IsEmpty())
@@ -251,13 +291,16 @@ namespace NMib::NCloud::NAppManager
 		if (_pApplication->f_IsRemoving() || fp_UpdateLostParent(*_pApplication))
 			co_return DMibErrorInstance("Cannot run update script: application '{}' or its parent was removed"_f << _pApplication->m_Name);
 
-		CUpdateScriptLaunch ScriptLaunch;
-		ScriptLaunch.m_Description = fg_Format("{}/{}", _pApplication->m_Name, _pApplication->m_Settings.m_UpdateScripts.f_GetName(_Script));
-		ScriptLaunch.m_Script = Script;
-		ScriptLaunch.m_Directory = _pApplication->f_GetDirectory();
-		ScriptLaunch.m_Parameter = _Param;
+		umint nDependencyRemovals = _pApplication->m_nDependencyRemovals;
 
-		auto &Environment = ScriptLaunch.m_Environment;
+		CAppManagerEnvironmentInterface::CEnvironmentScript EnvironmentScript;
+		EnvironmentScript.m_Description = fg_Format("{}/{}", _pApplication->m_Name, _pApplication->m_Settings.m_UpdateScripts.f_GetName(_Script));
+		EnvironmentScript.m_Script = Script;
+		EnvironmentScript.m_Parameter = _Param;
+
+		auto &Environment = EnvironmentScript.m_Environment;
+
+		EnvironmentScript.m_Directory = _pApplication->f_GetDirectory();
 
 		Environment["HOME"] = _pApplication->f_GetDirectory() + "/.home";
 		Environment["TMPDIR"] = _pApplication->f_GetDirectory() + "/.tmp";
@@ -321,7 +364,7 @@ namespace NMib::NCloud::NAppManager
 				{
 					if (!Member.f_Value().f_IsString())
 					{
-						DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "[{}] Invalid type in UpdateScriptEnvironment.{}", ScriptLaunch.m_Description, Member.f_Name());
+						DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "[{}] Invalid type in UpdateScriptEnvironment.{}", EnvironmentScript.m_Description, Member.f_Name());
 						continue;
 					}
 
@@ -330,13 +373,73 @@ namespace NMib::NCloud::NAppManager
 			}
 		}
 
-		ScriptLaunch.m_RunAsUser = fp_GetRunAsUser(_pApplication->m_Settings);
-		ScriptLaunch.m_RunAsGroup = fp_GetRunAsGroup(_pApplication->m_Settings);
+		if (!_pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
+		{
+			auto *pFindEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(_pApplication->m_Settings.m_LaunchEnvironment);
+			if (!pFindEnvironment)
+				co_return DMibErrorInstance("Cannot run update script: no such environment '{}'"_f << _pApplication->m_Settings.m_LaunchEnvironment);
+
+			auto pEnvironment = *pFindEnvironment;
+
+			if (pEnvironment->m_bStoppedManually)
+				co_return DMibErrorInstance("Cannot run update script: environment '{}' was stopped. Start it with --environment-start."_f << pEnvironment->m_Name);
+
+			co_await mp_pEnvironmentManager->f_EnsureEnvironmentStarted(pEnvironment);
+
+			if (_pApplication->m_bDeleted)
+				co_return DMibErrorInstance("Cannot run update script: application '{}' was removed"_f << _pApplication->m_Name);
+
+			// The script can wait for the application, which only starts again after its update has ended
+			if (_Script == EUpdateScript_PostLaunch && _pApplication->m_nDependencyRemovals != nDependencyRemovals)
+				co_return DMibErrorInstance("Cannot run update script: an application that '{}' depends on was removed"_f << _pApplication->m_Name);
+
+			EnvironmentScript.m_RunAsUser = _pApplication->m_Settings.m_RunAsUser;
+			EnvironmentScript.m_RunAsGroup = _pApplication->m_Settings.m_RunAsGroup;
+#ifdef DPlatformFamily_Windows
+			EnvironmentScript.m_RunAsUserPassword = _pApplication->m_Settings.m_RunAsUserPassword;
+#endif
+			EnvironmentScript.m_bRunAsUserHasShell = _pApplication->m_Settings.m_bRunAsUserHasShell;
+
+			if (!pEnvironment->m_AgentInterface)
+				co_return DMibErrorInstance("Cannot run update script: the agent of environment '{}' disconnected"_f << pEnvironment->m_Name);
+
+			// A stop that began while this call waited would interrupt the script, and the agent stays connected while applications stop. A post-update
+			// script that a stop or restart refuses here fails like one that fails by itself and leaves launch allowed, as one that shutdown refuses:
+			// the application keeps its last migrated version, which the next update passes to the script as the previous version.
+			if (pEnvironment->m_bStopping || pEnvironment->m_bStartAbortRequested)
+				co_return DMibErrorInstance("Cannot run update script: environment '{}' is stopping"_f << pEnvironment->m_Name);
+
+			if (mp_State.m_bStoppingApp || mp_Shutdown.f_RefusesLaunches())
+				co_return DMibErrorInstance("Cannot run update script: the AppManager is shutting down");
+
+			auto RunningScript = pEnvironment->f_HoldForScript();
+
+			auto ScriptResult = co_await pEnvironment->f_EndWithAgent<void>
+				(
+					[&]
+					{
+						return pEnvironment->m_AgentInterface.f_CallActor(&CAppManagerEnvironmentInterface::f_RunScript)
+							(fg_Move(EnvironmentScript))
+							.f_Timeout(mcp_EnvironmentScriptTimeout + 60.0, "Timed out waiting for the environment to end an update script (1 hour)")
+						;
+					}
+				)
+				.f_Wrap()
+			;
+
+			if (!ScriptResult)
+				co_return DMibErrorInstance(fg_AppManager_SanitizeGuestText(ScriptResult.f_GetExceptionStr(), 512 * 1024));
+
+			co_return {};
+		}
+
+		EnvironmentScript.m_RunAsUser = fp_GetRunAsUser(_pApplication->m_Settings);
+		EnvironmentScript.m_RunAsGroup = fp_GetRunAsGroup(_pApplication->m_Settings);
 
 #ifdef DPlatformFamily_Windows
-		co_return co_await fp_RunBashScript(fg_Move(ScriptLaunch), _pApplication->m_Settings.m_RunAsUserPassword, _pApplication, _Script == EUpdateScript_PostLaunch);
+		co_return co_await fp_RunBashScript(fg_Move(EnvironmentScript), _pApplication->m_Settings.m_RunAsUserPassword, 0.0, _pApplication, _Script == EUpdateScript_PostLaunch);
 #else
-		co_return co_await fp_RunBashScript(fg_Move(ScriptLaunch), {}, _pApplication, _Script == EUpdateScript_PostLaunch);
+		co_return co_await fp_RunBashScript(fg_Move(EnvironmentScript), {}, 0.0, _pApplication, _Script == EUpdateScript_PostLaunch);
 #endif
 	}
 }

@@ -36,6 +36,9 @@ namespace NMib::NCloud::NAppManager
 		if (!pApplication)
 			co_return Auditor.f_Exception(fg_Format("No such application '{}'", _Name));
 
+		if (CStr Environment = pThis->mp_pEnvironmentManager->f_FindEnvironmentStoringDataInApplication(_Name); !Environment.f_IsEmpty())
+			co_return Auditor.f_Exception(fg_Format("Cannot remove application '{}' because environment '{}' stores its data inside it", _Name, Environment));
+
 		auto pApplicationPtr = *pApplication;
 
 		CActorSubscription InProgressScope;
@@ -98,6 +101,19 @@ namespace NMib::NCloud::NAppManager
 		if (CStr StopError = pThis->fp_GetApplicationStopErrors(StopResult, _Name); !StopError.f_IsEmpty())
 			Auditor.f_Warning(StopError);
 
+		// Terminate the process while its launcher is still available. A stop that resumes after removal cannot take responsibility for
+		// backup or encryption cleanup.
+		auto pStopEnvironment = pApplicationPtr->m_pLaunchedEnvironment ? pApplicationPtr->m_pLaunchedEnvironment : pApplicationPtr->m_pStoppingEnvironment;
+		bool bLaunchedByHost = pApplicationPtr->m_ProcessLaunch.f_IsOfType<TCActor<CDistributedAppInterfaceLaunchActor>>();
+		if (!pStopEnvironment && !bLaunchedByHost)
+		{
+			// After a restart of the AppManager, the agent can still run an application that the host has not taken over yet
+			if (auto *pEnvironment = pThis->mp_pEnvironmentManager->m_Environments.f_FindEqual(pApplicationPtr->m_Settings.m_LaunchEnvironment))
+				pStopEnvironment = *pEnvironment;
+		}
+
+		bool bLaunchedByAgent = !bLaunchedByHost && pStopEnvironment && pStopEnvironment->m_AgentInterface;
+		TCAsyncResult<uint32> AgentStopResult;
 		if (_bForce && !StopResult && pApplicationPtr->m_ProcessLaunch.f_IsOfType<TCActor<CDistributedAppInProcessActor>>())
 		{
 			auto InProcessLaunch = pApplicationPtr->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInProcessActor>>();
@@ -111,16 +127,34 @@ namespace NMib::NCloud::NAppManager
 			;
 		}
 
-		// Terminate the process while its launcher is still available. A stop that resumes after removal cannot take responsibility for
-		// backup or encryption cleanup.
-		if (_bForce && !StopResult && pApplicationPtr->m_ProcessLaunch.f_IsOfType<TCActor<CDistributedAppInterfaceLaunchActor>>())
+		if (_bForce && !StopResult && (bLaunchedByHost || bLaunchedByAgent))
 		{
-			co_await fg_TempCopy(pApplicationPtr->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInterfaceLaunchActor>>())
-				(&CProcessLaunchActor::f_TerminateProcessTree)
-				.f_Timeout(10.0, "Timed out terminating the application")
-				.f_Wrap()
-				> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to terminate an application that is removed")
-			;
+			if (bLaunchedByHost)
+			{
+				co_await fg_TempCopy(pApplicationPtr->m_ProcessLaunch.f_GetAsType<TCActor<CDistributedAppInterfaceLaunchActor>>())
+					(&CProcessLaunchActor::f_TerminateProcessTree)
+					.f_Timeout(10.0, "Timed out terminating the application")
+					.f_Wrap()
+					> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to terminate an application that is removed")
+				;
+			}
+			else
+			{
+				AgentStopResult = co_await pStopEnvironment->f_EndWithAgent<uint32>
+					(
+						[&]
+						{
+							return pStopEnvironment->m_AgentInterface.f_CallActor(&CAppManagerEnvironmentInterface::f_TerminateApplication)
+								(_Name)
+								.f_Timeout(20.0, "Timed out terminating the application in its environment")
+							;
+						}
+					)
+					.f_Wrap()
+				;
+				if (!AgentStopResult)
+					DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to terminate an application that is removed: {}", AgentStopResult.f_GetExceptionStr());
+			}
 
 			NTime::CStopwatch Waited{true};
 			constexpr fp64 c_MaxWait = 10.0;
@@ -154,9 +188,20 @@ namespace NMib::NCloud::NAppManager
 				Auditor.f_Warning(fg_Format("Encrypted storage for application '{}' may still be open. {}", _Name, CloseResult.f_GetExceptionStr()));
 		}
 
+		if (AgentStopResult)
+			StopResult = fg_Move(AgentStopResult);
+
 		pApplication = pThis->mp_Applications.f_FindEqual(_Name);
 		if (!pApplication || *pApplication != pApplicationPtr)
 			co_return Auditor.f_Exception(fg_Format("Application '{}' was removed while it stopped", _Name));
+
+		// Recheck that the application does not hold environment storage because a new environment can select it during the stop.
+		if (CStr Environment = pThis->mp_pEnvironmentManager->f_FindEnvironmentStoringDataInApplication(_Name); !Environment.f_IsEmpty())
+			co_return Auditor.f_Exception(fg_Format("Cannot remove application '{}' because environment '{}' stores its data inside it", _Name, Environment));
+
+		// Tell the agent to stop a surviving process before a later add can reuse the name. A suspended stop can otherwise return after the
+		// old entry is gone.
+		auto pLaunchedEnvironment = pApplicationPtr->m_pLaunchedEnvironment ? pApplicationPtr->m_pLaunchedEnvironment : pApplicationPtr->m_pStoppingEnvironment;
 
 		// A launch that is stuck would keep the initial startup from finishing, which automatic updates wait for after a self-update
 		pThis->mp_PendingAutoLaunches -= fg_Exchange(pApplicationPtr->m_nPendingAutoLaunches, umint(0));
@@ -169,6 +214,15 @@ namespace NMib::NCloud::NAppManager
 		// End backup here if the stop is still waiting so it cannot continue against a new application with the same name.
 		if (pApplicationPtr->m_BackupClient)
 			fg_Move(pApplicationPtr->m_BackupClient).f_Destroy() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to stop the backup of a removed application");
+
+		if (pLaunchedEnvironment && pLaunchedEnvironment->m_AgentInterface)
+		{
+			pThis->mp_pEnvironmentManager->f_StopLateEnvironmentLaunch(_Name, pLaunchedEnvironment, "Failed to stop an application after its forced removal")
+				> fg_LogError("Malterlib/Cloud/AppManager", "Failed to stop an application after its forced removal")
+			;
+		}
+
+		pThis->fp_OnAppUpdateInfoChange();
 
 		// Recheck dependencies explicitly because forced removal skips the application operation that normally triggers the check.
 		if (_bForce)

@@ -729,6 +729,12 @@ namespace NMib::NCloud::NAppManager
 
 		co_await fp_OnUpdateEvent(_pState, EUpdateStage::EUpdateStage_Finished, {}).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed waiting for finished event");
 
+		// Without its parent, the agent can be on storage that is closed, and a restart would leave the environments stopped
+		if (State.m_pApplication->f_IsParentRemoved())
+			State.m_pApplication->m_bAgentRestartPending = true;
+		else if (!State.m_pApplication->f_IsRemoving())
+			mp_pEnvironmentManager->f_RestartEnvironmentsForAgentApplication(_pState->m_pApplication->m_Name);
+
 		co_return {};
 	}
 }

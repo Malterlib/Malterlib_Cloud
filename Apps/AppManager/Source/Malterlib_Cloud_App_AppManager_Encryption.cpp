@@ -39,6 +39,41 @@ namespace NMib::NCloud::NAppManager
 	}
 
 #ifdef DPlatformFamily_Linux
+	TCFuture<void> CAppManagerActor::fp_CloseEncryption_ReleaseStorage(TCSharedPointer<CApplication> _pApplication)
+	{
+		// A forced stop detaches the agent before it attempts termination. Do not treat detachment as proof that the storage is unused.
+		{
+			TCVector<TCSharedPointer<CEnvironment>> ForceStoppingEnvironments;
+			for (auto &pEnvironment : mp_pEnvironmentManager->m_Environments)
+			{
+				if (pEnvironment->m_bForceStopping)
+					ForceStoppingEnvironments.f_Insert(fg_TempCopy(pEnvironment));
+			}
+
+			for (auto &pEnvironment : ForceStoppingEnvironments)
+			{
+				if (pEnvironment->m_bForceStopping)
+					co_await pEnvironment->m_OnForceStopFinished.f_Insert().f_Future();
+			}
+		}
+
+		TCVector<TCSharedPointer<CEnvironment>> ConfinedEnvironments;
+		for (auto &pEnvironment : mp_pEnvironmentManager->m_Environments)
+		{
+			auto *pParent = mp_Applications.f_FindEqual(pEnvironment->m_Settings.m_ParentApplication);
+			if (pEnvironment->m_Settings.m_ParentApplication == _pApplication->m_Name || (pParent && (*pParent)->m_Settings.m_ParentApplication == _pApplication->m_Name))
+				ConfinedEnvironments.f_Insert(fg_TempCopy(pEnvironment));
+		}
+
+		for (auto &pEnvironment : ConfinedEnvironments)
+		{
+			if (pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_bStopping)
+				co_await (mp_pEnvironmentManager->f_StopEnvironmentNow(pEnvironment) % "Failed to stop environment before closing encryption");
+		}
+
+		co_return {};
+	}
+
 	auto CAppManagerActor::fp_GetEncryptionScriptEnvironment(CApplication const &_Application, EEncryptOperation _Operation, bool _bForceOverwrite) -> TCMap<CStr, CStr>
 	{
 		CStr UniqueName = CHash_SHA256::fs_DigestFromData(mp_State.m_RootDirectory.f_GetStr(), mp_State.m_RootDirectory.f_GetLen()).f_GetString().f_Left(8);
@@ -118,8 +153,26 @@ namespace NMib::NCloud::NAppManager
 
 		CSymmetricKey Key;
 
+		auto ClosingEncryption = g_OnScopeExit / [pEncryptionApplication]
+			{
+				pEncryptionApplication->m_bClosingEncryption = false;
+			}
+		;
+
 		if (_Operation == EEncryptOperation_Close)
 		{
+			ClosingEncryption.f_Clear();
+			pEncryptionApplication->m_bClosingEncryption = true;
+
+			// Stops that wait for this one check whether they can go on
+			{
+				auto OnStops = fg_Move(pEncryptionApplication->m_OnStops);
+				for (auto &OnStop : OnStops)
+					OnStop.f_SetResult();
+			}
+
+			co_await fp_CloseEncryption_ReleaseStorage(pEncryptionApplication);
+
 			if (pEncryptionApplication->m_DirectoryMonitorSubscription)
 				co_await fg_Exchange(pEncryptionApplication->m_DirectoryMonitorSubscription, nullptr)->f_Destroy();
 		}
@@ -191,7 +244,9 @@ namespace NMib::NCloud::NAppManager
 
 		if (_Operation == EEncryptOperation_Open || _Operation == EEncryptOperation_Setup)
 		{
-			// Before the wait for the monitor, so that a removal in the meantime closes the storage
+			// A removal can close the storage while this waits for the monitor, and the flag then belongs to the close
+			ClosingEncryption.f_Clear();
+			pEncryptionApplication->m_bClosingEncryption = false;
 			fp_AppEncryptionStateChanged(pEncryptionApplication, true);
 
 			CHostMonitor::CMonitorPathOptions PathOptions;

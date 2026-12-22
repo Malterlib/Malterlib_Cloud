@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include <Mib/Concurrency/LogError>
+
 #include "Malterlib_Cloud_App_AppManager.h"
 
 namespace NMib::NCloud::NAppManager
@@ -15,6 +16,9 @@ namespace NMib::NCloud::NAppManager
 		auto OnStarted = fg_Move(_Application.m_OnStartedDistributedApp);
 		for (auto &Promise : OnStarted)
 			Promise.f_SetException(DMibErrorInstance(_Error));
+
+		if (_Application.m_pEnvironmentStartupEnd && !_Application.m_pEnvironmentStartupEnd->f_IsSet())
+			_Application.m_pEnvironmentStartupEnd->f_SetException(DMibErrorInstance(_Error));
 	}
 
 	TCFuture<uint32> CAppManagerActor::CApplication::f_Stop(EStopFlag _Flags)
@@ -44,13 +48,30 @@ namespace NMib::NCloud::NAppManager
 		_pApplication->m_bStopped = true;
 		_pApplication->m_bStopIncomplete = true;
 
-		// An automatic stop that ends early, as when a dependent fails to stop, keeps the launch for when the process has
-		// ended.
+		// Skip the recursive wait when the pending stop is closing encryption and therefore also stopping the caller's environment. A shutdown or removal asks
+		// for the close itself and waits for it.
+		if (_pApplication->m_bPendingStop && _pApplication->m_bClosingEncryption && !(_Flags & EStopFlag_CloseEncryption))
+		{
+			co_await (fg_Move(SaveStateFuture) % "Failed to save the state of the application");
+
+			co_return 0;
+		}
+
 		if (_Flags & EStopFlag_AutoStart)
 			_pApplication->m_bAutoStart = true;
 
 		while (_pApplication->m_bPendingStop && !_pApplication->m_bDeleted)
+		{
 			co_await _pApplication->m_OnStops.f_Insert().f_Future();
+
+			// The close can wait for the environment whose stop is waiting here
+			if (_pApplication->m_bPendingStop && _pApplication->m_bClosingEncryption && !(_Flags & EStopFlag_CloseEncryption))
+			{
+				co_await (fg_Move(SaveStateFuture) % "Failed to save the state of the application");
+
+				co_return 0;
+			}
+		}
 
 		// A stop resumed after forced removal can refer to an application whose dependents now belong to a replacement. Leave them alone.
 		if (_pApplication->m_bDeleted)
@@ -71,8 +92,19 @@ namespace NMib::NCloud::NAppManager
 
 		co_await fp_StopApplication_StopDependents(_pApplication, fg_Move(SaveStateFuture));
 
+		// A guest can survive a host restart with an application the new host has yet to launch. Ask its connected agent to stop that
+		// process too, unless it already confirmed a stop.
+		if (!_pApplication->m_pLaunchedEnvironment && !_pApplication->m_bDeleted && !_pApplication->m_bStopConfirmed)
+		{
+			auto *pEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(_pApplication->m_Settings.m_LaunchEnvironment);
+			if (pEnvironment && (*pEnvironment)->m_AgentInterface)
+				_pApplication->m_pLaunchedEnvironment = *pEnvironment;
+		}
+
 		TCAsyncResult<uint32> StopResult;
-		if (_pApplication->m_ProcessLaunch.f_IsOfType<void>() || bWasStopped || _pApplication->m_bDeleted)
+		if (_pApplication->m_pLaunchedEnvironment)
+			StopResult = co_await fp_StopApplication_InEnvironment(_pApplication).f_Wrap();
+		else if (_pApplication->m_ProcessLaunch.f_IsOfType<void>() || bWasStopped || _pApplication->m_bDeleted)
 			StopResult.f_SetResult(0);
 		else
 			StopResult = co_await fp_StopApplication_Process(_pApplication).f_Wrap();
@@ -122,6 +154,7 @@ namespace NMib::NCloud::NAppManager
 	void CAppManagerActor::fp_StopApplication_Finish(TCSharedPointer<CApplication> const &_pApplication, bool _bSuccessful)
 	{
 		_pApplication->m_bPendingStop = false;
+		_pApplication->f_ResolveLaunchStopWaits();
 		auto OnStops = fg_Move(_pApplication->m_OnStops);
 		for (auto &OnStop : OnStops)
 		{
@@ -131,13 +164,9 @@ namespace NMib::NCloud::NAppManager
 				OnStop.f_SetException(DMibErrorInstance("Pending stop failed"));
 		}
 
-		// A dependency pass during the stop skips an application that is stopped without automatic start, which the end of an
-		// automatic stop changes, so a pass that the dependency it waits for made can have skipped it. A stop that failed can
-		// leave the process running, so the launch keeps waiting for a stop that completes, unless no launcher can reach the
-		// process any more, as when the stop of an in-process application failed: no stop would complete then, and
-		// fp_AutoStartApp launches the application. That includes a stop that failed before it reached the process, as when a
-		// dependent failed to stop, of an application without a process to stop.
-		bool bProcessReachable = !_pApplication->m_ProcessLaunch.f_IsOfType<void>();
+		// Recheck dependencies after a stop so launches deferred during the stop can proceed. Keep waiting if the stop failed and a
+		// launcher or environment can still reach the process.
+		bool bProcessReachable = _pApplication->m_pLaunchedEnvironment || !_pApplication->m_ProcessLaunch.f_IsOfType<void>();
 		if ((!_bSuccessful || _pApplication->m_bStopIncomplete) && bProcessReachable)
 		{
 			if (!mp_InitialStartupResult.f_IsSet() && !mp_Shutdown.f_IsShuttingDown())
@@ -155,23 +184,57 @@ namespace NMib::NCloud::NAppManager
 	TCFuture<void> CAppManagerActor::fp_StopApplication_StopDependents(TCSharedPointer<CApplication> _pApplication, TCFuture<void> _SaveState)
 	{
 		TCFutureVector<uint32> ChildrenCloses;
+		TCVector<CStr> ChildrenEnvironments;
 
 		// Stop all children and dependents first
 		for (auto &pDependent : _pApplication->f_GetDependents())
+		{
 			pDependent->f_Stop(EStopFlag_AutoStart) > ChildrenCloses;
+			ChildrenEnvironments.f_Insert(pDependent->m_Settings.m_LaunchEnvironment);
+		}
 
 		for (auto &ChildApp : _pApplication->m_Children)
+		{
 			ChildApp.f_Stop(EStopFlag_AutoStart) > ChildrenCloses;
+			ChildrenEnvironments.f_Insert(ChildApp.m_Settings.m_LaunchEnvironment);
+		}
 
 		fp_AppLaunchStateChanged(_pApplication, "Stopping", CAppManagerInterface::EStatusSeverity_Warning);
 
 		auto [ChildrenCloseResults, SaveStateResult] = co_await ((fg_AllDoneWrapped(ChildrenCloses) + fg_Move(_SaveState)) % "Failed to stop child application");
 
+		// A force-stop marks the environment before terminating the agent. Log dependent and child stop errors from marked environments and continue
+		// stopping this application.
+		auto fForceStopped = [&](CStr const &_Environment)
+			{
+				auto *pEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(_Environment);
+				return pEnvironment && (*pEnvironment)->m_bForceStopped;
+			}
+		;
+
 		CStr ChildCloseErrors;
-		for (auto &ChildCloseResult : ChildrenCloseResults)
+		for (umint iChild = 0; iChild < ChildrenCloseResults.f_GetLen(); ++iChild)
 		{
-			if (!ChildCloseResult)
-				fg_AddStrSep(ChildCloseErrors, ChildCloseResult.f_GetExceptionStr(), "\n");
+			auto &CloseResult = ChildrenCloseResults[iChild];
+			if (CloseResult)
+				continue;
+
+			if (fForceStopped(ChildrenEnvironments[iChild]))
+			{
+				DMibLogWithCategory
+					(
+						Malterlib/Cloud/AppManager
+						, Warning
+						, "Stopping application '{}' after an application in the force-stopped environment '{}' failed to stop: {}"
+						, _pApplication->m_Name
+						, ChildrenEnvironments[iChild]
+						, CloseResult.f_GetExceptionStr()
+					)
+				;
+				continue;
+			}
+
+			fg_AddStrSep(ChildCloseErrors, CloseResult.f_GetExceptionStr(), "\n");
 		}
 
 		if (!ChildCloseErrors.f_IsEmpty())
@@ -188,10 +251,17 @@ namespace NMib::NCloud::NAppManager
 
 		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Pre-stopping application '{}'", _pApplication->m_Name);
 
-		auto PreStopResult = co_await _pApplication->m_AppInterface.f_CallActor(&CDistributedAppInterfaceClient::f_PreStop)()
-			.f_Timeout(60.0 * 60.0, "Timed out waiting for application pre stop (1 hour)")
-			.f_Wrap()
+		auto fPreStop = [&]
+			{
+				return _pApplication->m_AppInterface.f_CallActor(&CDistributedAppInterfaceClient::f_PreStop)().f_Timeout(60.0 * 60.0, "Timed out waiting for application pre stop (1 hour)");
+			}
 		;
+
+		TCAsyncResult<void> PreStopResult;
+		if (_pApplication->m_pStoppingEnvironment)
+			PreStopResult = co_await _pApplication->m_pStoppingEnvironment->f_EndWithAgent<void>(fPreStop).f_Wrap();
+		else
+			PreStopResult = co_await fPreStop().f_Wrap();
 
 		if (!PreStopResult)
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Error pre-stopping application: {}", PreStopResult.f_GetExceptionStr());
@@ -203,6 +273,75 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		co_return {};
+	}
+
+	TCFuture<uint32> CAppManagerActor::fp_StopApplication_InEnvironment(TCSharedPointer<CApplication> _pApplication)
+	{
+		auto pEnvironment = _pApplication->m_pLaunchedEnvironment;
+		_pApplication->f_ClearEnvironmentLaunch();
+
+		// Clear the launch flag again because an agent reply may have set it while the stop was waiting.
+		_pApplication->m_bLaunched = false;
+
+		_pApplication->m_pStoppingEnvironment = pEnvironment;
+		auto FinishEnvironmentStop = g_OnScopeExit / [_pApplication]
+			{
+				_pApplication->m_pStoppingEnvironment = nullptr;
+				auto OnFinished = fg_Move(_pApplication->m_OnEnvironmentStopFinished);
+				for (auto &Promise : OnFinished)
+					Promise.f_SetResult();
+			}
+		;
+
+		// Fail the local promises. An outstanding startup-result RPC has a separate wait.
+		fp_AbortPendingDistributedAppWaits(*_pApplication, "Application was stopped");
+
+		if (!pEnvironment->m_AgentInterface || _pApplication->m_bDeleted)
+			co_return 0;
+
+		co_await fp_PreStopApplication(_pApplication);
+
+		// Recheck the application after the pre-stop hook so a stop for a removed application cannot reach a replacement under the same
+		// name.
+		auto *pCurrentApplication = mp_Applications.f_FindEqual(_pApplication->m_Name);
+		bool bReplaced = pCurrentApplication && *pCurrentApplication != _pApplication && (*pCurrentApplication)->m_pLaunchedEnvironment == pEnvironment;
+
+		if (bReplaced)
+			co_return 0;
+
+		if (!pEnvironment->m_AgentInterface)
+			co_return DMibErrorInstance("The agent of environment '{}' disconnected during the stop"_f << pEnvironment->m_Name);
+
+		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Stopping application '{}' in environment '{}'", _pApplication->m_Name, pEnvironment->m_Name);
+		auto StopResult = co_await pEnvironment->f_EndWithAgent<uint32>
+			(
+				[&]
+				{
+					return pEnvironment->m_AgentInterface.f_CallActor(&CAppManagerEnvironmentInterface::f_StopApplication)
+						(_pApplication->m_Name)
+						.f_Timeout(60.0 * 60.0, "Timed out stopping application in environment (1 hour)")
+					;
+				}
+			)
+			.f_Wrap()
+		;
+
+		// Retain the environment association when the stop fails so a retry can reach the process through its agent.
+		if (!StopResult && pEnvironment->m_AgentInterface && !_pApplication->m_pLaunchedEnvironment && !_pApplication->m_bDeleted)
+			_pApplication->m_pLaunchedEnvironment = pEnvironment;
+
+		if (!StopResult)
+		{
+			CStr Error = fg_AppManager_SanitizeGuestError(StopResult.f_GetExceptionStr(), 16 * 1024);
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Error stopping application '{}' in environment '{}': {}", _pApplication->m_Name, pEnvironment->m_Name, Error);
+
+			co_return DMibErrorInstance(Error);
+		}
+
+		_pApplication->m_bStopConfirmed = true;
+		fp_DiscardPreviousAppInterface(*_pApplication);
+
+		co_return fg_Move(StopResult);
 	}
 
 	TCFuture<uint32> CAppManagerActor::fp_StopApplication_Process(TCSharedPointer<CApplication> _pApplication)

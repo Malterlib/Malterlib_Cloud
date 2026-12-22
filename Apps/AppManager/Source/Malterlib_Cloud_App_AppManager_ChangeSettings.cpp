@@ -4,6 +4,7 @@
 #include "Malterlib_Cloud_App_AppManager.h"
 
 #include <Mib/Concurrency/AsyncDestroy>
+#include <Mib/Concurrency/LogError>
 
 namespace NMib::NCloud::NAppManager
 {
@@ -188,6 +189,20 @@ namespace NMib::NCloud::NAppManager
 		if (Application.m_bDeleted)
 			co_return Auditor.f_Exception("Application has been deleted, aborting");
 
+		if ((State.m_ChangedSettings & EApplicationSetting_LaunchEnvironment) && !State.m_NewSettings.m_LaunchEnvironment.f_IsEmpty())
+		{
+			if (CStr Error = mp_pEnvironmentManager->f_CheckEnvironmentAcceptsApplications(State.m_NewSettings.m_LaunchEnvironment); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
+
+			co_await mp_pEnvironmentManager->f_CheckEnvironmentAccess(State.m_NewSettings.m_LaunchEnvironment, State.m_Params.m_CallingHostInfo);
+		}
+
+		if (State.m_ChangedSettings & (EApplicationSetting_RunAsUser | EApplicationSetting_ParentApplication | EApplicationSetting_SelfUpdateSource))
+		{
+			if (CStr Error = mp_pEnvironmentManager->f_CheckEnvironmentApplicationAccount(Application.m_Name, State.m_NewSettings); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
+		}
+
 #ifdef DPlatformFamily_Windows
 		if (!State.m_NewSettings.m_RunAsUser.f_IsEmpty() && ((State.m_ChangedSettings & EApplicationSetting_RunAsUser) || State.m_NewSettings.m_RunAsUserPassword.f_IsEmpty()))
 		{
@@ -361,7 +376,11 @@ namespace NMib::NCloud::NAppManager
 		if (State.m_ChangedSettings & EApplicationSetting_BackupEnabled)
 		{
 			if (Application.m_Settings.m_bBackupEnabled)
-				fp_ApplicationStartBackup(pApplication);
+			{
+				// Without its parent, the application is stopped, and the next launch starts the backup
+				if (!Application.f_IsRemoving())
+					fp_ApplicationStartBackup(pApplication);
+			}
 			else if (Application.m_BackupClient)
 				co_await (fg_Move(Application.m_BackupClient).f_Destroy() % "Failed to stop backup client" % Auditor);
 		}
@@ -378,12 +397,21 @@ namespace NMib::NCloud::NAppManager
 		auto &Auditor = State.m_Auditor;
 		auto pApplication = State.m_pApplication;
 
+		// A new application with the name of the removed parent has other storage
+		TCSharedPointer<CApplication> pInitialParent;
+		if (pApplication->m_pParentApplication)
+			pInitialParent = fg_Explicit(pApplication->m_pParentApplication);
+
 		auto OnResume = co_await fg_OnResume
 			(
 				[&]() -> CExceptionPointer
 				{
 					if (pApplication->f_IsRemoving())
 						return Auditor.f_Exception("Application has been deleted, aborting");
+
+					auto *pParent = pApplication->m_pParentApplication;
+					if (pInitialParent && pParent && pParent != pInitialParent.f_Get() && pParent->m_Name == pInitialParent->m_Name)
+						return Auditor.f_Exception("The parent application was replaced, aborting");
 
 					return {};
 				}
@@ -393,6 +421,16 @@ namespace NMib::NCloud::NAppManager
 		co_await (fp_ChangeEncryption(pApplication, EEncryptOperation_Open, false) % "Failed to open encryption" % Auditor);
 
 		State.m_Params.m_fOnInfo("Stopping old application");
+
+		bool bWasActive = !pApplication->m_bStopped || pApplication->m_bAutoStart;
+
+		// A change that is refused leaves the application as it was, also when the parent is removed during the stop
+		auto LaunchAgain = g_OnScopeExit / [&]
+			{
+				if (bWasActive)
+					fp_LaunchWhenDependenciesSatisfied(pApplication);
+			}
+		;
 
 		TCAsyncResult<uint32> ExitStatus = co_await pApplication->f_Stop(EStopFlag_None).f_Wrap();
 
@@ -406,6 +444,21 @@ namespace NMib::NCloud::NAppManager
 
 		if (!ExitStatus)
 			co_return Auditor.f_Exception("Failed to exit old application, aborting update");
+
+		// Recheck the destination after stopping the application because it can be removed before the new settings hold a reference to it.
+		if (!State.m_NewSettings.m_LaunchEnvironment.f_IsEmpty())
+		{
+			if (CStr EnvironmentError = mp_pEnvironmentManager->f_CheckEnvironmentAcceptsApplications(State.m_NewSettings.m_LaunchEnvironment); !EnvironmentError.f_IsEmpty())
+				co_return Auditor.f_Exception(EnvironmentError);
+		}
+
+		// Recheck the account restrictions of environments because an environment can adopt the application as its storage or agent source
+		// while the stop waits.
+		if (State.m_ChangedSettings & (EApplicationSetting_RunAsUser | EApplicationSetting_ParentApplication | EApplicationSetting_SelfUpdateSource))
+		{
+			if (CStr AccountError = mp_pEnvironmentManager->f_CheckEnvironmentApplicationAccount(pApplication->m_Name, State.m_NewSettings); !AccountError.f_IsEmpty())
+				co_return Auditor.f_Exception(AccountError);
+		}
 
 		pApplication->m_Settings = State.m_NewSettings;
 		if (State.m_ChangedSettings & (EApplicationSetting_VersionManagerApplication | EApplicationSetting_UpdateGroup | EApplicationSetting_AutoUpdate))

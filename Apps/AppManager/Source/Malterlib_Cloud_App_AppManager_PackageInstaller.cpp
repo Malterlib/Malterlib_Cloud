@@ -124,7 +124,7 @@ namespace NMib::NCloud::NAppManager
 		return mp_Options.m_Destination / _Found.m_Path.f_Extract(mp_Options.m_Source.f_GetLen() + 1);
 	}
 
-	// Match whole path components so a name such as .home.toml remains a package file.
+	// Match whole path components so a name such as .Environment.toml remains a package file.
 	bool CAppManagerActor::CPackageInstaller::fp_IsAllowedToExist(CStr const &_Path) const
 	{
 		for (auto &Allow : mp_Options.m_AllowExist)

@@ -10,11 +10,28 @@ namespace NMib::NCloud::NAppManager
 	{
 		m_ProcessLaunch.f_Set<0>();
 		m_ProcessLaunchSubscription.f_Clear();
+		f_ClearEnvironmentLaunch();
 		m_bLaunched = false;
+	}
+
+	void CAppManagerActor::CApplication::f_ClearEnvironmentLaunch()
+	{
+		m_pLaunchedEnvironment = nullptr;
+		m_EnvironmentTicketID.f_Clear();
+		m_EnvironmentTicketSubscription = {};
+	}
+
+	void CAppManagerActor::CApplication::f_ResolveLaunchStopWaits()
+	{
+		auto OnLaunchStopWaitEnd = fg_Move(m_OnLaunchStopWaitEnd);
+		for (auto &Promise : OnLaunchStopWaitEnd)
+			Promise.f_SetResult();
 	}
 
 	void CAppManagerActor::CApplication::f_AbortPendingLaunches()
 	{
+		f_ResolveLaunchStopWaits();
+
 		for (auto &fOnFinished : m_OnLaunchFinished)
 			fOnFinished(true);
 		m_OnLaunchFinished.f_Clear();
@@ -22,6 +39,9 @@ namespace NMib::NCloud::NAppManager
 			Promise.f_SetException(DMibErrorInstance("Aborted launch"));
 		for (auto &Promise : m_OnStartedDistributedApp)
 			Promise.f_SetException(DMibErrorInstance("Aborted launch"));
+
+		if (m_pEnvironmentStartupEnd && !m_pEnvironmentStartupEnd->f_IsSet())
+			m_pEnvironmentStartupEnd->f_SetException(DMibErrorInstance("Aborted launch"));
 
 		m_OnRegisterDistributedApp.f_Clear();
 		m_OnStartedDistributedApp.f_Clear();
@@ -51,6 +71,12 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		{
+			auto OnEnvironmentStopFinished = fg_Move(m_OnEnvironmentStopFinished);
+			for (auto &OnFinished : OnEnvironmentStopFinished)
+				OnFinished.f_SetResult();
+		}
+
+		{
 			auto OnOperationInProgressFinished = fg_Move(m_OnOperationInProgressFinished);
 			for (auto &OnFinished : OnOperationInProgressFinished)
 				OnFinished.f_SetResult();
@@ -75,6 +101,14 @@ namespace NMib::NCloud::NAppManager
 			return true;
 
 		return m_bEncryptionOpened;
+	}
+
+	bool CAppManagerActor::CApplication::f_EncryptionClosing() const
+	{
+		if (m_pParentApplication && m_pParentApplication->f_EncryptionClosing())
+			return true;
+
+		return m_bClosingEncryption;
 	}
 
 	bool CAppManagerActor::CApplication::f_IsRemoving() const
@@ -236,6 +270,9 @@ namespace NMib::NCloud::NAppManager
 
 	CStr CAppManagerActor::CApplication::f_GetDirectory() const
 	{
+		if (!m_DirectoryOverride.f_IsEmpty())
+			return m_DirectoryOverride;
+
 		if (f_IsChildApp())
 			return fg_Format("{}/App/{}/{}", m_pThis->mp_State.m_RootDirectory, m_Settings.m_ParentApplication, m_Name);
 		else
@@ -255,11 +292,15 @@ namespace NMib::NCloud::NAppManager
 
 						auto CloseResult = co_await m_pThis->fp_ChangeEncryption(pApplication, EEncryptOperation_Close, false).f_Wrap();
 
-						// After a failed unmount or device close, check whether the filesystem is still mounted before treating it as open.
+						// Skip automatic updates while environment storage is closing. After a failed unmount or device close, check
+						// whether the filesystem is still mounted before treating it as open.
 						if (!CloseResult)
 						{
 							if (!m_bEncryptionOpened)
+							{
+								m_bClosingEncryption = false;
 								co_return CloseResult.f_GetException();
+							}
 
 							auto BlockingActorCheckout = fg_BlockingActor();
 							auto MountedResult = co_await
@@ -291,11 +332,16 @@ namespace NMib::NCloud::NAppManager
 								;
 							}
 
+							m_bClosingEncryption = false;
 							if (m_bEncryptionOpened)
 								m_pThis->fp_AppEncryptionStateChanged(pApplication, MountedResult && *MountedResult);
+							else
+								m_pThis->fp_UpdateApplicationDependencies();
 
 							co_return CloseResult.f_GetException();
 						}
+
+						m_bClosingEncryption = false;
 
 						co_return _Status;
 					}

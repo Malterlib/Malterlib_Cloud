@@ -1,0 +1,282 @@
+// Copyright © Unbroken AB
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#include "../Malterlib_Cloud_App_AppManager.h"
+
+namespace NMib::NCloud::NAppManager
+{
+	auto CAppManagerActor::CEnvironmentManager::f_SetEnvironmentSensorStatus(TCSharedPointer<CEnvironment> _pEnvironment, CStr _Status, CAppManagerInterface::EStatusSeverity _Severity)
+		-> TCFuture<void>
+	{
+		if (!mp_pThis->mp_bEnableApplicationStatusSensors)
+			co_return {};
+
+		auto OnResume = co_await fg_OnResume
+			(
+				[_pEnvironment]() -> CExceptionPointer
+				{
+					if (_pEnvironment->m_bDeleted)
+						return DMibErrorInstance("Environment was deleted");
+
+					return nullptr;
+				}
+			)
+		;
+
+		if (!_pEnvironment->m_StatusSensorReporter.m_fReportReadings)
+		{
+			auto SequenceSubscription = co_await _pEnvironment->m_StatusSensorReporterSequencer.f_Sequence();
+			if (!_pEnvironment->m_StatusSensorReporter.m_fReportReadings)
+			{
+				CDistributedAppSensorReporter::CSensorInfo SensorInfo;
+				SensorInfo.m_Identifier = "org.malterlib.appmanager.environment.status";
+				SensorInfo.m_Name = "Environment Status";
+				SensorInfo.m_IdentifierScope = _pEnvironment->m_Name;
+				SensorInfo.m_Type = NConcurrency::CDistributedAppSensorReporter::ESensorDataType_Status;
+
+				_pEnvironment->m_StatusSensorReporter = co_await mp_pThis->fp_OpenSensorReporter(fg_Move(SensorInfo));
+			}
+		}
+
+		if (!_pEnvironment->m_StatusSensorReporter.m_fReportReadings)
+			co_return {};
+
+		auto NewStatus = CDistributedAppSensorReporter::CStatus
+			{
+				.m_Severity = [&]
+				{
+					switch (_Severity)
+					{
+					case CAppManagerInterface::EStatusSeverity_None: return CDistributedAppSensorReporter::EStatusSeverity_Ok;
+					case CAppManagerInterface::EStatusSeverity_Warning:
+						{
+							// Retries of a failing start must not end the problem
+							if (_pEnvironment->m_LastReporterSensorStatus && !_pEnvironment->m_bStoppedManually)
+								return fg_Max(_pEnvironment->m_LastReporterSensorStatus->m_Severity, CDistributedAppSensorReporter::EStatusSeverity_Info);
+
+							return CDistributedAppSensorReporter::EStatusSeverity_Info;
+						}
+					case CAppManagerInterface::EStatusSeverity_Error: return CDistributedAppSensorReporter::EStatusSeverity_Error;
+					}
+
+					return CDistributedAppSensorReporter::EStatusSeverity_Info;
+				}
+				()
+				, .m_Description = _Status
+			}
+		;
+
+		if (_pEnvironment->m_LastReporterSensorStatus && NewStatus == *_pEnvironment->m_LastReporterSensorStatus)
+			co_return {};
+
+		_pEnvironment->m_LastReporterSensorStatus = NewStatus;
+
+		TCVector<CDistributedAppSensorReporter::CSensorReading> Readings;
+		Readings.f_Insert().m_Data = fg_Move(NewStatus);
+
+		co_await _pEnvironment->m_StatusSensorReporter.m_fReportReadings(fg_Move(Readings));
+
+		co_return {};
+	}
+
+	void CAppManagerActor::CEnvironmentManager::f_ReadEnvironmentsState()
+	{
+		auto pEnvironments = mp_pThis->mp_State.m_StateDatabase.m_Data.f_GetMember("Environments");
+		if (!pEnvironments)
+			return;
+
+		for (auto &EnvironmentEntry : pEnvironments->f_Object())
+		{
+			CStr const &Name = EnvironmentEntry.f_Name();
+			auto &EnvironmentJson = EnvironmentEntry.f_Value();
+
+			auto &Environment = *(m_Environments[Name] = fg_Construct(Name, mp_pThis));
+
+			auto &Settings = Environment.m_Settings;
+
+			if (auto pValue = EnvironmentJson.f_GetMember("Type", EJsonType_String))
+			{
+				if (auto Type = CAppManagerInterface::fs_EnvironmentTypeFromStr(pValue->f_String()))
+					Settings.m_Type = *Type;
+			}
+
+			if (auto pValue = EnvironmentJson.f_GetMember("AgentApplication", EJsonType_String))
+				Settings.m_AgentApplication = pValue->f_String();
+			if (auto pValue = EnvironmentJson.f_GetMember("ParentApplication", EJsonType_String))
+				Settings.m_ParentApplication = pValue->f_String();
+			if (auto pValue = EnvironmentJson.f_GetMember("AutoStart", EJsonType_Boolean))
+				Settings.m_bAutoStart = pValue->f_Boolean();
+			if (auto pValue = EnvironmentJson.f_GetMember("StoppedManually", EJsonType_Boolean))
+				Environment.m_bStoppedManually = pValue->f_Boolean();
+		}
+	}
+
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_UpdateEnvironmentJson(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		if (_pEnvironment->m_bDeleted)
+			co_return DMibErrorInstance("Environment has been deleted");
+
+		if (_pEnvironment->m_bRemovedFromState)
+			co_return DMibErrorInstance("Environment is being removed");
+
+		fp_WriteEnvironmentJson(*_pEnvironment);
+
+		co_return co_await mp_pThis->mp_State.m_StateDatabase.f_Save();
+	}
+
+	// After a failed save, call this with the restored state, since a later save would otherwise store the change that failed
+	void CAppManagerActor::CEnvironmentManager::fp_WriteEnvironmentJson(CEnvironment const &_Environment)
+	{
+		auto &Environment = _Environment;
+		auto &Settings = Environment.m_Settings;
+
+		auto &EnvironmentJson = mp_pThis->mp_State.m_StateDatabase.m_Data["Environments"][Environment.m_Name];
+		EnvironmentJson["Type"] = CAppManagerInterface::fs_EnvironmentTypeToStr(Settings.m_Type);
+		EnvironmentJson["AgentApplication"] = Settings.m_AgentApplication;
+		EnvironmentJson["ParentApplication"] = Settings.m_ParentApplication;
+		EnvironmentJson["AutoStart"] = Settings.m_bAutoStart;
+		EnvironmentJson["StoppedManually"] = Environment.m_bStoppedManually;
+	}
+
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_SetEnvironmentStoppedManually(TCSharedPointer<CEnvironment> _pEnvironment, bool _bStoppedManually)
+	{
+		// A failed removal saves the environment again, also with a flag that was changed meanwhile
+		if (_pEnvironment->m_bRemovedFromState)
+			co_return DMibErrorInstance("Environment is being removed");
+
+		// Automatic updates for applications with guest-managed storage skip manually stopped environments. Clearing that state prompts
+		// another automatic-update check.
+		if (!_bStoppedManually && _pEnvironment->m_bStoppedManually)
+			mp_pThis->mp_bPendingAutoUpdate = true;
+
+		_pEnvironment->m_bStoppedManually = _bStoppedManually;
+
+		// Save also when the flag did not change, since an earlier save can have failed or still be running
+		co_return co_await fp_UpdateEnvironmentJson(_pEnvironment);
+	}
+
+	CAppManagerInterface::CEnvironmentInfo CAppManagerActor::CEnvironmentManager::f_GetEnvironmentInfo(CEnvironment const &_Environment)
+	{
+		auto &Settings = _Environment.m_Settings;
+
+		CAppManagerInterface::CEnvironmentInfo OutEnvironment;
+
+		OutEnvironment.m_Status = _Environment.m_Status;
+		OutEnvironment.m_StatusSeverity = _Environment.m_StatusSeverity;
+		OutEnvironment.m_HostID = _Environment.m_AgentHostID;
+
+		OutEnvironment.m_Type = Settings.m_Type;
+		OutEnvironment.m_AgentApplication = Settings.m_AgentApplication;
+		OutEnvironment.m_ParentApplication = Settings.m_ParentApplication;
+		OutEnvironment.m_bAutoStart = Settings.m_bAutoStart;
+
+		for (auto &pApplication : mp_pThis->mp_Applications)
+		{
+			if (pApplication->m_Settings.m_LaunchEnvironment == _Environment.m_Name)
+				OutEnvironment.m_Applications[pApplication->m_Name];
+		}
+
+		return OutEnvironment;
+	}
+
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_RegisterEnvironmentPermissions(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		auto Permissions = fg_CreateSet<CStr>(fg_Format("AppManager/Environment/{}", _pEnvironment->m_Name));
+		co_return co_await mp_pThis->mp_State.m_TrustManager(&CDistributedActorTrustManager::f_RegisterPermissions, fg_Move(Permissions));
+	}
+
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_UnregisterEnvironmentPermissions(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		auto Permissions = fg_CreateSet<CStr>(fg_Format("AppManager/Environment/{}", _pEnvironment->m_Name));
+		co_return co_await mp_pThis->mp_State.m_TrustManager(&CDistributedActorTrustManager::f_UnregisterPermissions, fg_Move(Permissions));
+	}
+
+	TCSharedPointer<CAppManagerActor::CApplication> CAppManagerActor::CEnvironmentManager::fp_FindEnvironmentAgentApplication(CEnvironment const &_Environment)
+	{
+		auto *pFindApplication = mp_pThis->mp_Applications.f_FindEqual(_Environment.m_Settings.m_AgentApplication);
+		if (!pFindApplication)
+			return {};
+
+		return *pFindApplication;
+	}
+
+	TCSharedPointer<CAppManagerActor::CApplication> CAppManagerActor::CEnvironmentManager::f_GetEnvironmentParentApplication(CEnvironment const &_Environment)
+	{
+		if (_Environment.m_Settings.m_ParentApplication.f_IsEmpty())
+			return {};
+
+		auto *pFindApplication = mp_pThis->mp_Applications.f_FindEqual(_Environment.m_Settings.m_ParentApplication);
+		if (!pFindApplication)
+			return {};
+
+		return *pFindApplication;
+	}
+
+	CStr CAppManagerActor::CEnvironmentManager::f_GetEnvironmentStorageDirectory(CEnvironment const &_Environment)
+	{
+		if (auto pParentApplication = f_GetEnvironmentParentApplication(_Environment))
+			return fg_Format("{}/{}/{}", pParentApplication->f_GetDirectory(), mcp_pEnvironmentStorageDirectory, _Environment.m_Name);
+
+		return fg_Format("{}/{}/{}", mp_pThis->mp_State.m_RootDirectory, mcp_pEnvironmentStorageDirectory, _Environment.m_Name);
+	}
+
+	// Keep the agent files host-written.
+	CStr CAppManagerActor::CEnvironmentManager::fp_GetEnvironmentAgentDirectory(CEnvironment const &_Environment)
+	{
+		return f_GetEnvironmentStorageDirectory(_Environment) / "Agent";
+	}
+
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_CheckEnvironmentAccess(CStr _Name, CCallingHostInfo _CallingHostInfo)
+	{
+		auto Auditor = mp_pThis->f_Auditor({}, _CallingHostInfo);
+
+		NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> Permissions;
+		Permissions["Environment"] =
+			{
+				CPermissionQuery{"AppManager/EnvironmentAll", fg_Format("AppManager/Environment/{}", _Name)}.f_Description("Access environment {} in AppManager"_f << _Name)
+			}
+		;
+
+		NContainer::TCMap<NStr::CStr, bool> HasPermissions = co_await
+			(
+				mp_pThis->mp_Permissions.f_HasPermissions("Access environment in AppManager", Permissions, _CallingHostInfo) % "Permission denied accessing environment" % Auditor
+			)
+		;
+
+		if (!HasPermissions["Environment"])
+			co_return Auditor.f_AccessDenied("(Environment access, environment name)", Permissions["Environment"]);
+
+		co_return {};
+	}
+
+	CStr CAppManagerActor::CEnvironmentManager::f_CheckEnvironmentAcceptsApplications(CStr const &_Name)
+	{
+		auto *pFindEnvironment = m_Environments.f_FindEqual(_Name);
+		if (!pFindEnvironment)
+			return "Launch environment '{}' does not exist. Add it with --environment-add."_f << _Name;
+
+		if ((*pFindEnvironment)->m_bRemoving)
+			return "Launch environment '{}' is being removed"_f << _Name;
+
+		return {};
+	}
+
+	CAppManagerActor::CEnvironmentManager::CEnvironmentManager(CAppManagerActor *_pThis)
+		: mp_pThis(_pThis)
+	{
+	}
+
+	auto CAppManagerActor::CEnvironmentManager::f_EnvironmentFromHostID(CStr const &_HostID) -> TCSharedPointer<CEnvironment>
+	{
+		if (_HostID.f_IsEmpty())
+			return nullptr;
+
+		for (auto &pEnvironment : m_Environments)
+		{
+			if (pEnvironment->m_AgentHostID == _HostID)
+				return pEnvironment;
+		}
+
+		return nullptr;
+	}
+}

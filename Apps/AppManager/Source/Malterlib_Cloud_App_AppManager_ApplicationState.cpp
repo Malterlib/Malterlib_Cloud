@@ -84,6 +84,8 @@ namespace NMib::NCloud::NAppManager
 		if (fp_ReadKnownRemoteApplications())
 			bChangedDatabase = true;
 
+		mp_pEnvironmentManager->f_ReadEnvironmentsState();
+
 		if (!PendingSelfUpdate.m_Name.f_IsEmpty())
 			fp_StartPendingSelfUpdateReporting(PendingSelfUpdate);
 
@@ -173,6 +175,9 @@ namespace NMib::NCloud::NAppManager
 
 		if (auto pValue = o_Json.f_GetMember("LaunchInProcess", EJsonType_Boolean))
 			o_Settings.m_bLaunchInProcess = pValue->f_Boolean();
+
+		if (auto pValue = o_Json.f_GetMember("LaunchEnvironment", EJsonType_String))
+			o_Settings.m_LaunchEnvironment = pValue->f_String();
 	}
 
 	void CAppManagerActor::fsp_ReadBackupSettings(CEJsonSortedYaml &o_Json, CApplicationSettings &o_Settings)
@@ -451,6 +456,9 @@ namespace NMib::NCloud::NAppManager
 		if (Application.m_bDeleted)
 			co_return DMibErrorInstance("Application has been deleted");
 
+		if (Application.m_bEphemeral)
+			co_return {};
+
 		auto &Settings = Application.m_Settings;
 
 		auto &ApplicationJson = mp_State.m_StateDatabase.m_Data["Applications"][Application.m_Name];
@@ -536,6 +544,7 @@ namespace NMib::NCloud::NAppManager
 		ApplicationJson["SelfUpdatePending"] = Settings.m_bSelfUpdateSource && Application.m_bJustUpdated;
 		ApplicationJson["AppManagerVersion"] = Settings.m_AppManagerVersion;
 		ApplicationJson["LaunchInProcess"] = Settings.m_bLaunchInProcess;
+		ApplicationJson["LaunchEnvironment"] = Settings.m_LaunchEnvironment;
 
 		co_return co_await mp_State.m_StateDatabase.f_Save();
 	}

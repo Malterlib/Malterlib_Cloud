@@ -21,6 +21,17 @@ namespace NMib::NCloud::NAppManager
 		return Return;
 	}
 
+	bool CAppManagerActor::CApplication::f_LaunchOpensEncryption() const
+	{
+		return !f_IsChildApp()
+			&& !m_Settings.m_EncryptionStorage.f_IsEmpty()
+			&& !m_bClosingEncryption
+			&& !m_bPreventLaunch_User
+			&& !m_bPreventLaunch_Update
+			&& !m_bPreventLaunch_DelayAfterFailure
+		;
+	}
+
 	// The removal stops everything that depends on the application, also through other applications. Count that, since a launch that ends because of it
 	// can return after the application was added again. Returns the application and what it stops.
 	auto CAppManagerActor::CApplication::f_CountRemovalInDependents() -> TCVector<TCSharedPointer<CApplication>>
@@ -104,6 +115,55 @@ namespace NMib::NCloud::NAppManager
 			return false;
 		}
 
+		if (!m_Settings.m_LaunchEnvironment.f_IsEmpty())
+		{
+			auto *pEnvironment = m_pThis->mp_pEnvironmentManager->m_Environments.f_FindEqual(m_Settings.m_LaunchEnvironment);
+			if (pEnvironment && (*pEnvironment)->m_bStoppedManually)
+			{
+				o_State = fg_Format("Environment '{}' was stopped. Start it with --environment-start.", m_Settings.m_LaunchEnvironment);
+				o_Severity = CAppManagerInterface::EStatusSeverity_Warning;
+				return false;
+			}
+
+			// An application without an executable does not need to start its environment. Its other dependencies still apply.
+			bool bLaunchStartsEnvironment = !m_Settings.m_Executable.f_IsEmpty() && !m_Settings.m_bSelfUpdateSource;
+
+			CStr StorageError;
+			CAppManagerInterface::EStatusSeverity StorageSeverity;
+
+			// The launch of a root application opens its encryption before it starts the environment, and nothing else opens it after a restart,
+			// so the launch must not wait for storage under that encryption. A closing encryption must finish closing first. Storage
+			// under the encryption of another root application waits for that application's launch, so two root applications that each launch
+			// in an environment stored under the other's encryption never launch; administrators don't configure such a cycle.
+			bool bLaunchOpensStorage = false;
+			if (pEnvironment && f_LaunchOpensEncryption())
+			{
+				auto pEnvironmentParent = m_pThis->mp_pEnvironmentManager->f_GetEnvironmentParentApplication(**pEnvironment);
+				CApplication const *pStorageApplication = pEnvironmentParent.f_Get();
+				if (pStorageApplication && pStorageApplication->f_IsChildApp())
+					pStorageApplication = pStorageApplication->m_pParentApplication;
+
+				bLaunchOpensStorage = pStorageApplication == this;
+			}
+
+			if
+			(
+				bLaunchStartsEnvironment && pEnvironment && !bLaunchOpensStorage && !m_pThis->mp_pEnvironmentManager->f_EnvironmentStorageReady(**pEnvironment, StorageError, StorageSeverity)
+			)
+			{
+				o_State = fg_Format("Waiting for the storage of environment '{}': {}", m_Settings.m_LaunchEnvironment, StorageError);
+				o_Severity = StorageSeverity;
+				return false;
+			}
+
+			if (pEnvironment && ((*pEnvironment)->m_bStopping || (*pEnvironment)->m_bRemoving))
+			{
+				o_State = fg_Format("Waiting for an operation on environment '{}'", m_Settings.m_LaunchEnvironment);
+				o_Severity = CAppManagerInterface::EStatusSeverity_Warning;
+				return false;
+			}
+		}
+
 		if (f_IsChildApp())
 		{
 			if (!m_pParentApplication)
@@ -182,16 +242,29 @@ namespace NMib::NCloud::NAppManager
 		if (Application.f_IsInProgress())
 			return Application.f_IsParentRemoved();
 
-		// A launch while the application stops can reach its process before the stop does, and the stop then ends the launched process. A stop that
-		// failed while its launcher can still reach the process leaves the launch to the next stop that completes, which updates the dependencies,
-		// so a process that survived the stop isn't taken as launched. A process that can't be reached any more ended with its launcher, so the
-		// launch doesn't wait for a stop that nothing would run. The initial startup waits only for a stop in progress: the status of a stop that
-		// failed is the result of the application, as an administrator's stop completes it.
-		bool bStopIncomplete = Application.m_bStopIncomplete && !Application.m_ProcessLaunch.f_IsOfType<void>();
+		// Wait for a pending stop before launching so it cannot kill the new process. After a failed stop, wait for a successful stop while
+		// a launcher or environment can still reach the process. Initial startup treats a completed failed stop as settled.
+		bool bStopIncomplete = Application.m_bStopIncomplete && (Application.m_pLaunchedEnvironment || !Application.m_ProcessLaunch.f_IsOfType<void>());
 		if (Application.m_bPendingStop || bStopIncomplete)
 		{
 			Application.m_bAutoLaunchWaitsForStop = true;
 			return !Application.m_bPendingStop || Application.f_IsParentRemoved();
+		}
+
+		// Wait for an environment retry when the application is eligible to launch. A manual stop or a failed update can block launch.
+		bool bWaitsForEnvironmentRetry = false;
+		if
+		(
+			!Application.m_Settings.m_LaunchEnvironment.f_IsEmpty()
+			&& !Application.m_Settings.m_Executable.f_IsEmpty()
+			&& !Application.m_Settings.m_bSelfUpdateSource
+			&& !Application.m_bPreventLaunch_User
+			&& !Application.m_bPreventLaunch_Update
+		)
+		{
+			auto *pEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(Application.m_Settings.m_LaunchEnvironment);
+			if (pEnvironment && (*pEnvironment)->m_nAutoStartDelays && !(*pEnvironment)->f_IsStarted() && !(*pEnvironment)->m_bStarting && !(*pEnvironment)->m_bStoppedManually)
+				bWaitsForEnvironmentRetry = true;
 		}
 
 		if (!bDependenciesSatisfied)
@@ -200,7 +273,7 @@ namespace NMib::NCloud::NAppManager
 			{
 				// Don't recursively call update application dependencies
 				fp_SetAppLaunchStatus(_pApplication, Status, Severity);
-				return true;
+				return !bWaitsForEnvironmentRetry;
 			}
 
 			if (Application.m_Settings.m_bStopOnDependencyFailure)
@@ -241,6 +314,22 @@ namespace NMib::NCloud::NAppManager
 		{
 			fp_SetAppLaunchStatus(_pApplication, "Waiting for a dependency to finish stopping", CAppManagerInterface::EStatusSeverity_Warning);
 			return true;
+		}
+
+		// A failure delays automatic retries to avoid a launch loop. Explicit starts can try again before the delay ends.
+		if (!Application.m_Settings.m_LaunchEnvironment.f_IsEmpty() && !Application.m_Settings.m_Executable.f_IsEmpty() && !Application.m_Settings.m_bSelfUpdateSource)
+		{
+			if (bWaitsForEnvironmentRetry)
+			{
+				fp_SetAppLaunchStatus
+					(
+						_pApplication
+						, "Waiting to retry starting environment '{}'"_f << Application.m_Settings.m_LaunchEnvironment
+						, CAppManagerInterface::EStatusSeverity_Error
+					)
+				;
+				return false;
+			}
 		}
 
 		++mp_PendingAutoLaunches;
@@ -298,6 +387,13 @@ namespace NMib::NCloud::NAppManager
 		for (auto &pApplication : mp_Applications)
 		{
 			auto &Application = *pApplication;
+
+			if (Application.m_bAgentRestartPending && !Application.f_IsRemoving() && !(Application.m_pParentApplication && Application.m_pParentApplication->f_IsInProgress()))
+			{
+				Application.m_bAgentRestartPending = false;
+				mp_pEnvironmentManager->f_RestartEnvironmentsForAgentApplication(Application.m_Name);
+			}
+
 			if (Application.m_bStopped && !Application.m_bAutoStart)
 				continue;
 
@@ -315,6 +411,8 @@ namespace NMib::NCloud::NAppManager
 
 		if (mp_bPendingAutoUpdate)
 			fp_AutoUpdate_Update();
+
+		mp_pEnvironmentManager->f_AutoStartEnvironments();
 	}
 
 	TCFuture<void> CAppManagerActor::fp_UpdateEncryptionSensorStatus(bool _bNeedEncryption)

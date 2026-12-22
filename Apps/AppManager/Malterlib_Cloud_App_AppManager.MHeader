@@ -16,6 +16,18 @@
 	%Group "Source"
 	{
 		%File "Source/Malterlib_Cloud_App_*"
+		%Group "Environment"
+		{
+			%File "Source/Environment/*"
+		}
+		%Group "EnvironmentAgent"
+		{
+			%File "Source/EnvironmentAgent/*"
+		}
+		%Group "EnvironmentTypes"
+		{
+			%File "Source/EnvironmentTypes/*"
+		}
 	}
 
 	%Dependency "Lib_Malterlib_Cloud"

@@ -4,8 +4,11 @@
 #include <Mib/Test/Exception>
 
 #include "Test_Malterlib_Cloud_AppManager.h"
+#include "../Apps/AppManager/Source/Environment/Malterlib_Cloud_App_AppManager_EnvironmentSettings.h"
 
-#ifndef DPlatformFamily_Windows
+#ifdef DPlatformFamily_Windows
+#	include <Windows.h>
+#else
 #	include <Mib/Core/PlatformSpecific/PosixUser>
 #	include <unistd.h>
 #endif
@@ -43,6 +46,124 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 		auto &AppManagerInfo = *AppManagerTestHelper.m_pState->m_AppManagerInfos.f_FindAny();
 		auto &Interface = AppManagerInfo.m_Interface;
+
+		auto fGetEnvironments = [&]() -> TCUnsafeFuture<TCMap<CStr, CAppManagerInterface::CEnvironmentInfo>>
+			{
+				co_return co_await Interface.f_CallActor(&CAppManagerInterface::f_GetEnvironments)().f_Timeout(g_Timeout, "Timed out enumerating environments");
+			}
+		;
+
+		{
+			DMibTestPath("Initial");
+
+			auto Environments = co_await fGetEnvironments();
+			DMibExpect(Environments.f_GetLen(), ==, 0u);
+		}
+
+		{
+			DMibTestPath("Add Local");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Local;
+			Settings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("TestEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+		}
+
+		{
+			DMibTestPath("List Added");
+
+			auto Environments = co_await fGetEnvironments();
+			DMibExpect(Environments.f_GetLen(), ==, 1u);
+
+			auto pEnvironment = Environments.f_FindEqual("TestEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_Type, ==, CAppManagerInterface::EEnvironmentType_Local);
+			DMibExpect(pEnvironment->m_bAutoStart, ==, false);
+			DMibExpectTrue(pEnvironment->m_Applications.f_IsEmpty());
+		}
+
+		{
+			DMibTestPath("Duplicate Add");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Local;
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("TestEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment").f_Wrap();
+			DMibExpectFalse(Result);
+		}
+
+		{
+			DMibTestPath("Name Differing In Case");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Local;
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("testenv", Settings).f_Timeout(g_Timeout, "Timed out adding environment").f_Wrap();
+			DMibExpectFalse(Result);
+			if (!Result)
+				DMibExpectTrue(Result.f_GetExceptionStr().f_Find("only in case") >= 0);
+		}
+
+		{
+			DMibTestPath("Parent Application Missing");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Local;
+			Settings.m_ParentApplication = CStr("NoSuchApp");
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("ConfinedEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment").f_Wrap();
+			DMibExpectFalse(Result);
+		}
+
+		{
+			DMibTestPath("Referencing Application");
+
+			CAppManagerInterface::CApplicationAdd Add;
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_LaunchEnvironment = CStr("TestEnv");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Add)("EnvApp", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application");
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("TestEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_Applications.f_GetLen(), ==, 1u);
+			DMibExpectTrue(pEnvironment->m_Applications.f_FindEqual("EnvApp") != nullptr);
+		}
+
+		{
+			DMibTestPath("Remove Referenced");
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("TestEnv").f_Timeout(g_Timeout, "Timed out removing environment").f_Wrap();
+			DMibExpectFalse(Result);
+		}
+
+		{
+			DMibTestPath("Start Without AppManager Agent");
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStart)("TestEnv").f_Timeout(g_Timeout, "Timed out starting environment").f_Wrap();
+			DMibExpectFalse(Result);
+		}
+
+		{
+			DMibTestPath("Remove After Last Application");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)("EnvApp").f_Timeout(g_Timeout, "Timed out removing application");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("TestEnv").f_Timeout(g_Timeout, "Timed out removing environment");
+
+			auto Environments = co_await fGetEnvironments();
+			DMibExpect(Environments.f_GetLen(), ==, 0u);
+			DMibExpectTrue(Environments.f_FindEqual("TestEnv") == nullptr);
+		}
+
+		{
+			DMibTestPath("Remove Missing");
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("TestEnv").f_Timeout(g_Timeout, "Timed out removing environment").f_Wrap();
+			DMibExpectFalse(Result);
+		}
 
 		{
 			DMibTestPath("Add Without Settings From Version Info");
@@ -90,6 +211,66 @@ void CAppManager_Environment_Tests::f_DoTests()
 				(
 					AppManagerInfo.m_RootDirectory / "AppManager"
 					, {"--application-remove", "NoSettings"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out removing application")
+			;
+			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
+		}
+
+		{
+			DMibTestPath("Update Keeps The Launch Environment Of The Administrator");
+
+			CStr PackagesDirectory = AppManagerTestHelper.f_RootDirectory() / "ChosenEnvironmentPackages";
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [PackagesDirectory]
+					{
+						for (auto &Version : {CStr("1.0.0"), CStr("1.0.1")})
+						{
+							CEJsonSorted VersionInfo;
+							VersionInfo["Application"] = "ChosenEnvironment";
+							VersionInfo["Version"] = "master/{}"_f << Version;
+							VersionInfo["Platform"] = "TestPlatform";
+							VersionInfo["ExtraInfo"]["LaunchEnvironment"] = "PackageEnvironment";
+
+							CFile::fs_CreateDirectory(PackagesDirectory / Version);
+							CFile::fs_WriteStringToFile(PackagesDirectory / Version / "ChosenEnvironmentVersionInfo.json", VersionInfo.f_ToString());
+						}
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating packages")
+			;
+
+			TCVector<TCVector<CStr>> Commands =
+				{
+					{"--application-add", "--from-file", PackagesDirectory / "1.0.0", "--name", "ChosenEnvironment", "--launch-environment", ""}
+					, {"--application-update-from-file", "--name", "ChosenEnvironment", PackagesDirectory / "1.0.1"}
+				}
+			;
+			for (auto &Command : Commands)
+			{
+				DMibTestPath(Command[0]);
+
+				auto Result = co_await AppManagerTestHelper.f_LaunchSimple(AppManagerInfo.m_RootDirectory / "AppManager", Command, AppManagerInfo.m_RootDirectory)
+					.f_Timeout(g_Timeout, "Timed out running AppManager command")
+				;
+				DMibAssert(Result.m_ExitCode, ==, 0u);
+			}
+
+			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			auto pApplication = Installed.f_FindEqual("ChosenEnvironment");
+			DMibAssertTrue(pApplication != nullptr);
+			CStr Version = "{}"_f << pApplication->m_Version.m_VersionID;
+			DMibExpect(Version, ==, "master/1.0.1");
+			DMibExpect(pApplication->m_LaunchEnvironment, ==, "");
+
+			auto RemoveResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-remove", "ChosenEnvironment"}
 					, AppManagerInfo.m_RootDirectory
 				)
 				.f_Timeout(g_Timeout, "Timed out removing application")
@@ -275,7 +456,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 #endif
 
 		{
-			DMibTestPath("Update Deletes Files Of Previous Update");
+			DMibTestPath("Host Update Deletes Files Of Previous Update");
 
 			CStr PackagesDirectory = AppManagerTestHelper.f_RootDirectory() / "UpdatedFilesPackages";
 			CStr ApplicationDirectory = AppManagerInfo.m_RootDirectory / "App/UpdatedFiles";
@@ -353,6 +534,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 				auto InstalledBefore = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
 				auto pBefore = InstalledBefore.f_FindEqual("UpdatedFiles");
 				DMibAssertTrue(pBefore != nullptr);
+
 				DMibExpectTrue(pBefore->m_Backup_IncludeWildcards.f_FindEqual("Data/^*") == nullptr);
 				NTime::CTime InstalledTime = pBefore->m_VersionInfo.m_Time;
 				DMibAssertTrue(InstalledTime.f_IsValid());
@@ -399,19 +581,19 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpect(RemoveResult.m_ExitCode, ==, 0u);
 
 			{
-				DMibTestPath("Forced Install Keeps The Home Directory From Updates");
+				DMibTestPath("Forced Install Keeps Environment Storage From Updates");
 
-				// The removal kept the files of the application, also those in its home directory
-				CStr KeptData = ApplicationDirectory / ".home/Data.txt";
+				// Keep environment storage left by a removed parent, including during later forced installation and updates.
+				CStr KeptDisk = ApplicationDirectory / ".Environment/KeptEnvironment/DataDisk.img";
 
-				// A package file whose name starts like the home directory is a package file of its own
-				CStr PackageFile = ".home.toml";
+				// A shared prefix does not reserve a path. .Environment.toml is a package file.
+				CStr PackageFile = ".Environment.toml";
 				co_await
 					(
-						g_Dispatch / [KeptData, PackageFilePath = PackagesDirectory / "1.0.1" / PackageFile, ApplicationDirectory]
+						g_Dispatch / [KeptDisk, PackageFilePath = PackagesDirectory / "1.0.1" / PackageFile, ApplicationDirectory]
 						{
-							CFile::fs_CreateDirectory(CFile::fs_GetPath(KeptData));
-							CFile::fs_WriteStringToFile(KeptData, "Kept");
+							CFile::fs_CreateDirectory(CFile::fs_GetPath(KeptDisk));
+							CFile::fs_WriteStringToFile(KeptDisk, "Kept environment data");
 							CFile::fs_WriteStringToFile(PackageFilePath, "Only in 1.0.1");
 
 #ifndef DPlatformFamily_Windows
@@ -421,7 +603,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 #endif
 						}
 					)
-					.f_Timeout(g_Timeout, "Timed out creating application files")
+					.f_Timeout(g_Timeout, "Timed out creating environment storage")
 				;
 
 				auto ForcedAddResult = co_await AppManagerTestHelper.f_LaunchSimple
@@ -462,13 +644,13 @@ void CAppManager_Environment_Tests::f_DoTests()
 				;
 				DMibAssert(UpdateResult.m_ExitCode, ==, 0u);
 
-				auto [bDataKept, bExtraExists, bPackageFileExists] = co_await
+				auto [bDiskKept, bExtraExists, bPackageFileExists] = co_await
 					(
-						g_Dispatch / [KeptData, ApplicationDirectory, PackageFile]()
+						g_Dispatch / [KeptDisk, ApplicationDirectory, PackageFile]()
 						{
 							return fg_Tuple
 								(
-									CFile::fs_FileExists(KeptData)
+									CFile::fs_FileExists(KeptDisk)
 									, CFile::fs_FileExists(ApplicationDirectory / "Extra.txt")
 									, CFile::fs_FileExists(ApplicationDirectory / PackageFile)
 								)
@@ -477,7 +659,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 					)
 					.f_Timeout(g_Timeout, "Timed out reading application files")
 				;
-				DMibExpectTrue(bDataKept);
+				DMibExpectTrue(bDiskKept);
 				DMibExpectFalse(bExtraExists);
 				DMibExpectFalse(bPackageFileExists);
 
@@ -883,25 +1065,854 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 			auto Installed = co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
 			DMibExpectTrue(Installed.f_FindEqual("LinkedNonExecutable") == nullptr);
+
+			CAppManagerInterface::CEnvironmentSettings LocalSettings;
+			LocalSettings.m_Type = CAppManagerInterface::EEnvironmentType_Local;
+			LocalSettings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("LinkedLocalEnv", LocalSettings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			auto LocalResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", PackageDirectory, "--name", "LinkedNonExecutableLocal", "--executable", "Executable", "--launch-environment", "LinkedLocalEnv"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+
+			DMibExpect(LocalResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(LocalResult.f_GetCombinedOut().f_Find("does not exist or does not have the executable flag set") >= 0);
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("LinkedLocalEnv").f_Timeout(g_Timeout, "Timed out removing environment");
 		}
 #endif
 
+		co_return {};
+	};
+
+	DMibTestSuite("Local Launch") -> TCFuture<void>
+	{
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper("AppManagerEnvironmentLaunchTests", Options, g_Timeout);
+
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		constexpr fp64 c_ShutdownTimeout = 12.0;
+		AppManagerTestHelper.m_pState->m_ExtraAppManagerParams.f_Insert("--shutdown-timeout={}"_f << c_ShutdownTimeout);
+
+		co_await AppManagerTestHelper.f_Setup(1);
+
+		auto &AppManagerInfo = *AppManagerTestHelper.m_pState->m_AppManagerInfos.f_FindAny();
+		auto &Interface = AppManagerInfo.m_Interface;
+
+		auto fGetEnvironments = [&]() -> TCUnsafeFuture<TCMap<CStr, CAppManagerInterface::CEnvironmentInfo>>
+			{
+				co_return co_await Interface.f_CallActor(&CAppManagerInterface::f_GetEnvironments)().f_Timeout(g_Timeout, "Timed out enumerating environments");
+			}
+		;
+
+		auto fGetInstalled = [&]() -> TCUnsafeFuture<TCMap<CStr, CAppManagerInterface::CApplicationInfo>>
+			{
+				co_return co_await Interface.f_CallActor(&CAppManagerInterface::f_GetInstalled)().f_Timeout(g_Timeout, "Timed out enumerating applications");
+			}
+		;
+
+		TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+		auto ChangeSubscription = co_await CAppManagerTestHelper::fs_SignalApplicationChanges(Interface, pChanges).f_Timeout(g_Timeout, "Timed out subscribing to application changes");
+		auto DestroyChangeSubscription = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					auto ToDestroy = fg_Move(ChangeSubscription);
+					co_await ToDestroy->f_Destroy();
+					co_return {};
+				}
+			)
+		;
+
+		auto fWaitForStatus = [&](TCFunction<bool (CStr const &_Status)> _fDone) -> TCUnsafeFuture<CStr>
+			{
+				CStr Status;
+				NTime::CStopwatch Stopwatch{true};
+				while (true)
+				{
+					umint Generation = pChanges->m_Generation;
+					auto Installed = co_await fGetInstalled();
+					if (auto pTestApp = Installed.f_FindEqual("TestApp"))
+						Status = pTestApp->m_Status;
+
+					if (_fDone(Status) || !co_await pChanges->f_WaitForChange(Generation, g_Timeout - Stopwatch.f_GetTime()))
+						co_return Status;
+				}
+			}
+		;
+		auto fIsLaunched = [](CStr const &_Status)
+			{
+				return _Status == "Launched";
+			}
+		;
+
 		{
-			DMibTestPath("Concurrent Adds Of One Name");
+			DMibTestPath("Initial Host Launch");
 
-			CAppManagerInterface::CApplicationAdd Add;
-			CAppManagerInterface::CApplicationSettings Settings;
+			auto Installed = co_await fGetInstalled();
+			auto pTestApp = Installed.f_FindEqual("TestApp");
+			DMibAssertTrue(pTestApp != nullptr);
+			DMibExpect(pTestApp->m_Status, ==, "Launched");
+		}
 
-			auto [First, Second] = co_await
+		{
+			DMibTestPath("Install Agent Application");
+
+			CStr AgentSourceDirectory = AppManagerTestHelper.f_RootDirectory() / "AgentSource";
+			CStr AppManagerExecutable = AppManagerInfo.m_RootDirectory / "AppManager";
+#ifdef DPlatformFamily_Windows
+			AppManagerExecutable += ".exe";
+#endif
+
+			co_await
 				(
-					Interface.f_CallActor(&CAppManagerInterface::f_Add)("RaceApp", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application")
-					+ Interface.f_CallActor(&CAppManagerInterface::f_Add)("RaceApp", Add, Settings).f_Timeout(g_Timeout, "Timed out adding application")
+					g_Dispatch / [AgentSourceDirectory, AppManagerExecutable, HostPlatform = AppManagerTestHelper.m_pState->m_PackageInfo.m_VersionID.m_Platform]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "AppManager";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = HostPlatform;
+
+						CFile::fs_CreateDirectory(AgentSourceDirectory);
+						CFile::fs_CopyFile(AppManagerExecutable, AgentSourceDirectory / CFile::fs_GetFile(AppManagerExecutable));
+						CFile::fs_WriteStringToFile(AgentSourceDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
+						CFile::fs_WriteStringToFile(AgentSourceDirectory / "NotAgentFile.txt", "Not an agent file");
+						co_return {};
+					}
 				)
-				.f_Wrap()
+				.f_Timeout(g_Timeout, "Timed out creating agent source directory")
 			;
 
-			DMibExpect(umint(!!First) + umint(!!Second), ==, 1u);
+			co_await AppManagerTestHelper.f_LaunchTool
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-add", "--from-file", AgentSourceDirectory, "--name", "Agent", "--settings-from-version-info=false"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding agent application")
+			;
 		}
+
+		{
+			DMibTestPath("Add Environment");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Local;
+			Settings.m_AutoStart = false;
+			Settings.m_AgentApplication = CStr("Agent");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("TestEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+		}
+
+		{
+			DMibTestPath("Launch In Environment");
+
+			CAppManagerInterface::CApplicationChangeSettings ChangeSettings;
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_LaunchEnvironment = CStr("TestEnv");
+
+			CAppManagerInterface::CApplicationSettings OverlappingSettings;
+			OverlappingSettings.m_UpdateGroup = CStr("Overlapping");
+
+			TCFuture<void> MoveFuture = Interface.f_CallActor(&CAppManagerInterface::f_ChangeSettings)("TestApp", ChangeSettings, Settings);
+			TCFuture<void> OverlappingFuture = Interface.f_CallActor(&CAppManagerInterface::f_ChangeSettings)("TestApp", ChangeSettings, OverlappingSettings);
+
+			co_await fg_Move(MoveFuture).f_Timeout(g_Timeout, "Timed out changing application settings");
+			co_await fg_Move(OverlappingFuture).f_Timeout(g_Timeout, "Timed out changing application settings");
+
+			auto Installed = co_await fGetInstalled();
+			auto pTestApp = Installed.f_FindEqual("TestApp");
+			DMibAssertTrue(pTestApp != nullptr);
+			DMibExpect(pTestApp->m_Status, ==, "Launched");
+			DMibExpect(pTestApp->m_LaunchEnvironment, ==, "TestEnv");
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("TestEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_Status, ==, "Running");
+			DMibExpectTrue(pEnvironment->m_Applications.f_FindEqual("TestApp") != nullptr);
+		}
+
+		{
+			DMibTestPath("Agent Files");
+
+			CStr StorageDirectory = AppManagerInfo.m_RootDirectory / ".Environment/TestEnv";
+
+			TCSet<CStr> AgentFileNames;
+			for (auto &File : CFile::fs_FindFiles(StorageDirectory / "Agent/*", EFileAttrib_File | EFileAttrib_Directory, true, false))
+				AgentFileNames[CFile::fs_GetFile(File)];
+
+			DMibExpectTrue(AgentFileNames.f_FindEqual("AppManagerSettings.json") != nullptr);
+			DMibExpectTrue(AgentFileNames.f_FindEqual("NotAgentFile.txt") == nullptr);
+			DMibExpectTrue(AgentFileNames.f_FindEqual("TrustDatabase.AppManager") == nullptr);
+			DMibExpectTrue(CFile::fs_FileExists(StorageDirectory / "State/TrustDatabase.AppManager", EFileAttrib_Directory | EFileAttrib_File));
+		}
+
+		{
+			DMibTestPath("Agent Remove Known Host");
+
+			CStr AgentExecutable;
+			for (auto &File : CFile::fs_FindFiles(AppManagerInfo.m_RootDirectory / ".Environment/TestEnv/Agent/*", EFileAttrib_File, true, false))
+			{
+				if (CFile::fs_GetFileNoExt(File) == "AppManager")
+					AgentExecutable = File;
+			}
+			DMibAssert(AgentExecutable, !=, "");
+
+			auto Result = co_await AppManagerTestHelper.f_LaunchSimple(AgentExecutable, {"--remove-known-host", AppManagerInfo.f_GetHostID()}, CFile::fs_GetPath(AgentExecutable))
+				.f_Timeout(g_Timeout, "Timed out removing known host in agent")
+			;
+			DMibExpect(Result.m_ExitCode, !=, 0u);
+			DMibExpect(Result.f_GetCombinedOut().f_Find("Known hosts are only kept by a running host AppManager"), >=, 0);
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("TestEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_Status, ==, "Running");
+		}
+
+		{
+			DMibTestPath("Stop And Start");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Stop)("TestApp").f_Timeout(g_Timeout, "Timed out stopping application");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Start)("TestApp").f_Timeout(g_Timeout, "Timed out starting application");
+
+			auto Installed = co_await fGetInstalled();
+			auto pTestApp = Installed.f_FindEqual("TestApp");
+			DMibAssertTrue(pTestApp != nullptr);
+			DMibExpect(pTestApp->m_Status, ==, "Launched");
+
+			auto StartAgainResult = co_await Interface.f_CallActor(&CAppManagerInterface::f_Start)("TestApp").f_Timeout(g_Timeout, "Timed out starting application").f_Wrap();
+			DMibExpectFalse(StartAgainResult);
+			if (!StartAgainResult)
+				DMibExpect(StartAgainResult.f_GetExceptionStr().f_Find("Application already started"), >=, 0);
+		}
+
+		{
+			DMibTestPath("Stop Environment");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStop)("TestEnv").f_Timeout(g_Timeout, "Timed out stopping environment");
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("TestEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_Status, ==, "Stopped");
+		}
+
+		{
+			DMibTestPath("Application Start Keeps Environment Stopped");
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_Start)("TestApp").f_Timeout(g_Timeout, "Timed out starting application").f_Wrap();
+			DMibExpectFalse(Result);
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("TestEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_Status, ==, "Stopped");
+		}
+
+		{
+			DMibTestPath("Environment Start Relaunches Applications");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStart)("TestEnv").f_Timeout(g_Timeout, "Timed out starting environment");
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("TestEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_Status, ==, "Running");
+
+			CStr Status = co_await fWaitForStatus(fIsLaunched);
+			DMibExpect(Status, ==, "Launched");
+		}
+
+		{
+			DMibTestPath("Manual Stop During Restart Wins");
+
+			// Collect status notifications so a fast relaunch cannot hide the preceding stop from the test.
+			struct CReportedStatuses
+			{
+				CStr m_InitialStatus;
+				bool m_bInitial = false;
+				bool m_bLeftLaunched = false;
+				bool m_bStopping = false;
+			};
+
+			// Subscribe separately for each restart so queued events from a previous launch cannot satisfy the wait.
+			auto fSubscribeStatuses = [&](TCSharedPointer<CReportedStatuses> const &_pReported) -> TCFuture<TCActorSubscriptionWithID<>>
+				{
+					return Interface.f_CallActor(&CAppManagerInterface::f_SubscribeChangeNotifications)
+						(
+							CAppManagerInterface::CSubscribeChangeNotifications
+							{
+								.m_fOnNotification = g_ActorFunctor / [_pReported, pChanges](CAppManagerInterface::COnChangeNotificationParams _Params) -> TCFuture<void>
+								{
+									for (auto &Change : _Params.m_Changes)
+									{
+										if (Change.m_Application != "TestApp")
+											continue;
+
+										CStr Status;
+										if (Change.m_Change.f_IsOfType<CAppManagerInterface::CApplicationChange_Status>())
+											Status = Change.m_Change.f_GetAsType<CAppManagerInterface::CApplicationChange_Status>().m_Status;
+										else if (Change.m_Change.f_IsOfType<CAppManagerInterface::CApplicationChange_AddOrChangeInfo>())
+											Status = Change.m_Change.f_GetAsType<CAppManagerInterface::CApplicationChange_AddOrChangeInfo>().m_Info.m_Status;
+										else
+											continue;
+
+										if (!_pReported->m_bInitial)
+										{
+											_pReported->m_InitialStatus = Status;
+											continue;
+										}
+
+										if (Status != "Launched")
+											_pReported->m_bLeftLaunched = true;
+
+										if (Status == "Stopping")
+											_pReported->m_bStopping = true;
+									}
+
+									if (_Params.m_bInitial)
+										_pReported->m_bInitial = true;
+
+									pChanges->f_Changed();
+									co_return {};
+								}
+								, .m_bWaitForNotification = false
+							}
+						)
+						.f_Timeout(g_Timeout, "Timed out subscribing to application changes")
+					;
+				}
+			;
+
+			TCSharedPointer<CReportedStatuses> pReported = fg_Construct();
+			auto StatusSubscription = co_await fSubscribeStatuses(pReported);
+			auto DestroyStatusSubscription = co_await fg_AsyncDestroy
+				(
+					[&]() -> TCFuture<void>
+					{
+						auto ToDestroy = fg_Move(StatusSubscription);
+						co_await ToDestroy->f_Destroy();
+						co_return {};
+					}
+				)
+			;
+
+			co_await pChanges->f_WaitFor
+				(
+					"the initial change notification"
+					, g_Timeout
+					, [&]
+					{
+						return pReported->m_bInitial;
+					}
+				)
+			;
+
+			TCFuture<void> RestartFuture = Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRestart)("TestEnv");
+
+			co_await pChanges->f_WaitFor
+				(
+					"the restart to stop the application"
+					, g_Timeout
+					, [&]
+					{
+						return pReported->m_bLeftLaunched;
+					}
+				)
+			;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStop)("TestEnv").f_Timeout(g_Timeout, "Timed out stopping environment");
+
+			auto fIsStopError = [](CStr const &_Error)
+				{
+					return _Error.f_Find("Environment 'TestEnv' was stopped") >= 0
+						|| _Error.f_Find("Environment 'TestEnv' is stopping") >= 0
+						|| _Error.f_Find("The start of environment 'TestEnv' was aborted") >= 0
+					;
+				}
+			;
+
+			auto RestartResult = co_await fg_Move(RestartFuture).f_Timeout(g_Timeout, "Timed out restarting environment").f_Wrap();
+			if (!RestartResult && !fIsStopError(RestartResult.f_GetExceptionStr()))
+				DMibExpect(RestartResult.f_GetExceptionStr(), ==, "an error of the stop");
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("TestEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			if (pEnvironment->m_Status != "Stopped" && !fIsStopError(pEnvironment->m_Status))
+				DMibExpect(pEnvironment->m_Status, ==, "Stopped");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStart)("TestEnv").f_Timeout(g_Timeout, "Timed out starting environment");
+
+			CStr Status = co_await fWaitForStatus(fIsLaunched);
+			DMibExpect(Status, ==, "Launched");
+
+			{
+				DMibTestPath("Application Stop");
+
+				TCSharedPointer<CReportedStatuses> pAppStopReported = fg_Construct();
+				auto AppStopStatusSubscription = co_await fSubscribeStatuses(pAppStopReported);
+				auto DestroyAppStopStatusSubscription = co_await fg_AsyncDestroy
+					(
+						[&]() -> TCFuture<void>
+						{
+							auto ToDestroy = fg_Move(AppStopStatusSubscription);
+							co_await ToDestroy->f_Destroy();
+							co_return {};
+						}
+					)
+				;
+
+				co_await pChanges->f_WaitFor
+					(
+						"the initial change notification"
+						, g_Timeout
+						, [&]
+						{
+							return pAppStopReported->m_bInitial;
+						}
+					)
+				;
+				DMibAssert(pAppStopReported->m_InitialStatus, ==, "Launched");
+
+				TCFuture<void> AppStopRestartFuture = Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRestart)("TestEnv");
+
+				co_await pChanges->f_WaitFor
+					(
+						"the restart to stop the application"
+						, g_Timeout
+						, [&]
+						{
+							return pAppStopReported->m_bStopping;
+						}
+					)
+				;
+
+				co_await Interface.f_CallActor(&CAppManagerInterface::f_Stop)("TestApp").f_Timeout(g_Timeout, "Timed out stopping application");
+				co_await fg_Move(AppStopRestartFuture).f_Timeout(g_Timeout, "Timed out restarting environment");
+
+				auto Installed = co_await fGetInstalled();
+				auto pTestApp = Installed.f_FindEqual("TestApp");
+				DMibAssertTrue(pTestApp != nullptr);
+				DMibExpect(pTestApp->m_Status, !=, "Launched");
+
+				co_await Interface.f_CallActor(&CAppManagerInterface::f_Start)("TestApp").f_Timeout(g_Timeout, "Timed out starting application");
+
+				CStr StartedStatus = co_await fWaitForStatus(fIsLaunched);
+				DMibExpect(StartedStatus, ==, "Launched");
+			}
+		}
+
+		{
+			DMibTestPath("Back To Host Launch");
+
+			CAppManagerInterface::CApplicationChangeSettings ChangeSettings;
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_LaunchEnvironment = CStr("");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_ChangeSettings)("TestApp", ChangeSettings, Settings).f_Timeout(g_Timeout, "Timed out changing application settings");
+
+			auto Installed = co_await fGetInstalled();
+			auto pTestApp = Installed.f_FindEqual("TestApp");
+			DMibAssertTrue(pTestApp != nullptr);
+			DMibExpect(pTestApp->m_Status, ==, "Launched");
+			DMibExpect(pTestApp->m_LaunchEnvironment, ==, "");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("TestEnv").f_Timeout(g_Timeout, "Timed out removing environment");
+		}
+
+		{
+			DMibTestPath("Confined To Parent Application");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Local;
+			Settings.m_AutoStart = false;
+			Settings.m_AgentApplication = CStr("Agent");
+			Settings.m_ParentApplication = CStr("Agent");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("ConfinedEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			auto Environments = co_await fGetEnvironments();
+			auto pEnvironment = Environments.f_FindEqual("ConfinedEnv");
+			DMibAssertTrue(pEnvironment != nullptr);
+			DMibExpect(pEnvironment->m_ParentApplication, ==, "Agent");
+		}
+
+		{
+			DMibTestPath("Launch Creates Agent Root Under Parent");
+
+			CAppManagerInterface::CApplicationChangeSettings ChangeSettings;
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_LaunchEnvironment = CStr("ConfinedEnv");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_ChangeSettings)("TestApp", ChangeSettings, Settings).f_Timeout(g_Timeout, "Timed out changing application settings");
+
+			auto Installed = co_await fGetInstalled();
+			auto pTestApp = Installed.f_FindEqual("TestApp");
+			DMibAssertTrue(pTestApp != nullptr);
+			DMibExpect(pTestApp->m_Status, ==, "Launched");
+
+			CStr ConfinedRoot = AppManagerInfo.m_RootDirectory / "App/Agent/.Environment/ConfinedEnv";
+			CStr UnconfinedRoot = AppManagerInfo.m_RootDirectory / ".Environment/ConfinedEnv";
+			DMibExpectTrue(CFile::fs_FileExists(ConfinedRoot, EFileAttrib_Directory));
+			DMibExpectFalse(CFile::fs_FileExists(UnconfinedRoot, EFileAttrib_Directory));
+		}
+
+		{
+			DMibTestPath("Parent Application Remove Protected");
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)("Agent").f_Timeout(g_Timeout, "Timed out removing application").f_Wrap();
+			DMibExpectFalse(Result);
+		}
+
+		{
+			DMibTestPath("Confined Cleanup");
+
+			CAppManagerInterface::CApplicationChangeSettings ChangeSettings;
+			CAppManagerInterface::CApplicationSettings Settings;
+			Settings.m_LaunchEnvironment = CStr("");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_ChangeSettings)("TestApp", ChangeSettings, Settings).f_Timeout(g_Timeout, "Timed out changing application settings");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("ConfinedEnv").f_Timeout(g_Timeout, "Timed out removing environment");
+		}
+
+		{
+			DMibTestPath("Automatic Start Retries A Failed Preparation");
+
+			// A file in place of the agent directory makes the preparation fail
+			CStr AgentDirectory = AppManagerInfo.m_RootDirectory / ".Environment/RetriedEnv/Agent";
+			CFile::fs_CreateDirectory(CFile::fs_GetPath(AgentDirectory));
+			CFile::fs_WriteStringToFile(AgentDirectory, "Blocked");
+
+			auto fWaitForEnvironment = [&](CStr const &_Status) -> TCUnsafeFuture<CStr>
+				{
+					NTime::CStopwatch Stopwatch{true};
+					CStr Status;
+					while (Stopwatch.f_GetTime() < g_Timeout)
+					{
+						auto Environments = co_await fGetEnvironments();
+						auto pEnvironment = Environments.f_FindEqual("RetriedEnv");
+						if (pEnvironment)
+							Status = pEnvironment->m_Status;
+
+						if (Status.f_Find(_Status) >= 0)
+							break;
+
+						co_await fg_Timeout(0.05);
+					}
+
+					co_return Status;
+				}
+			;
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Local;
+			Settings.m_AutoStart = true;
+			Settings.m_AgentApplication = CStr("Agent");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("RetriedEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			CStr FailedStatus = co_await fWaitForEnvironment("Failed to install the agent files");
+			DMibExpect(FailedStatus.f_Find("Failed to install the agent files"), >=, 0);
+
+			CFile::fs_DeleteFile(AgentDirectory);
+
+			CStr RetriedStatus = co_await fWaitForEnvironment("Running");
+			DMibExpect(RetriedStatus, ==, "Running");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStop)("RetriedEnv").f_Timeout(g_Timeout, "Timed out stopping environment");
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("RetriedEnv").f_Timeout(g_Timeout, "Timed out removing environment");
+		}
+
+#ifndef DPlatformFamily_Windows
+		{
+			DMibTestPath("Exit Before Registration Fails The Launch");
+
+			CStr PackageDirectory = AppManagerTestHelper.f_RootDirectory() / "ExitingApplication";
+
+			co_await
+				(
+					g_Dispatch / [PackageDirectory, HostPlatform = AppManagerTestHelper.m_pState->m_PackageInfo.m_VersionID.m_Platform]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted VersionInfo;
+						VersionInfo["Application"] = "ExitingApplication";
+						VersionInfo["Version"] = "master/1.0.0";
+						VersionInfo["Platform"] = HostPlatform;
+
+						CFile::fs_CreateDirectory(PackageDirectory);
+						CFile::fs_WriteStringToFile(PackageDirectory / "ExitingApplicationVersionInfo.json", VersionInfo.f_ToString());
+						CFile::fs_WriteStringToFile(PackageDirectory / "Exit.sh", "#!/bin/bash\nexit 1\n", false);
+						CFile::fs_SetAttributes
+							(
+								PackageDirectory / "Exit.sh"
+								, CFile::fs_GetAttributes(PackageDirectory / "Exit.sh") | EFileAttrib_UserExecute | EFileAttrib_UnixAttributesValid
+							)
+						;
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating package")
+			;
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Local;
+			Settings.m_AutoStart = false;
+			Settings.m_AgentApplication = CStr("Agent");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("ExitingEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			auto Result = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					,
+					{
+						"--application-add"
+						, "--from-file"
+						, PackageDirectory
+						, "--name"
+						, "ExitingApplication"
+						, "--executable"
+						, "Exit.sh"
+						, "--distributed-app"
+						, "--launch-environment"
+						, "ExitingEnv"
+					}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+
+			DMibExpect(Result.m_ExitCode, !=, 0u);
+			DMibExpect(Result.f_GetCombinedOut().f_Find("Failed to launch app"), >=, 0);
+			DMibExpect(Result.f_GetCombinedOut().f_Find("Exited with 1"), >=, 0);
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)("ExitingApplication").f_Timeout(g_Timeout, "Timed out removing application");
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentStop)("ExitingEnv").f_Timeout(g_Timeout, "Timed out stopping environment");
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("ExitingEnv").f_Timeout(g_Timeout, "Timed out removing environment");
+		}
+
+		{
+			DMibTestPath("Shutdown Doesn't Wait For Work In An Environment");
+
+			CStr TestDirectory = AppManagerTestHelper.f_RootDirectory() / "HeldUpdate";
+			CStr ScriptPath = TestDirectory / "PreUpdate.sh";
+			CStr ScriptStartedPath = TestDirectory / "PreUpdate.Started";
+			CStr ScriptCommandIDPath = TestDirectory / "PreUpdate.CommandID";
+			CStr StubbornDirectory = TestDirectory / "Stubborn";
+			CStr StubbornStartedPath = TestDirectory / "Stubborn.Started";
+			CStr StubbornCommandIDPath = TestDirectory / "Stubborn.CommandID";
+
+			TCSharedPointer<CTestStateChanges> pScriptChanges = fg_Construct();
+			co_await AppManagerTestHelper.f_SignalFileChanges(pScriptChanges, "PreUpdate.Started");
+
+			TCSharedPointer<CTestStateChanges> pStubbornChanges = fg_Construct();
+			co_await AppManagerTestHelper.f_SignalFileChanges(pStubbornChanges, "Stubborn.Started");
+
+			co_await
+				(
+					g_Dispatch / [=, HostPlatform = AppManagerTestHelper.m_pState->m_PackageInfo.m_VersionID.m_Platform]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						for (auto &Version : {CStr("1.0.0"), CStr("1.0.1")})
+						{
+							CStr PackageDirectory = TestDirectory / Version;
+
+							CEJsonSorted VersionInfo;
+							VersionInfo["Application"] = "HeldUpdate";
+							VersionInfo["Version"] = "master/{}"_f << Version;
+							VersionInfo["Platform"] = HostPlatform;
+
+							CFile::fs_CreateDirectory(PackageDirectory);
+							CFile::fs_WriteStringToFile(PackageDirectory / "HeldUpdateVersionInfo.json", VersionInfo.f_ToString());
+						}
+
+						// A child keeps script output open until it exits. Hold that child to verify shutdown ends it with the script.
+						CFile::fs_WriteStringToFile
+							(
+								ScriptPath
+								, "#!/bin/bash\n"
+								"sleep 600 &\n"
+								"echo $! > '{}'\n"
+								"touch '{}'\n"
+								"wait\n"_f
+								<< ScriptCommandIDPath
+								<< ScriptStartedPath
+								, false
+							)
+						;
+
+						{
+							CEJsonSorted VersionInfo;
+							VersionInfo["Application"] = "Stubborn";
+							VersionInfo["Version"] = "master/1.0.0";
+							VersionInfo["Platform"] = HostPlatform;
+
+							CFile::fs_CreateDirectory(StubbornDirectory);
+							CFile::fs_WriteStringToFile(StubbornDirectory / "StubbornVersionInfo.json", VersionInfo.f_ToString());
+
+							CStr ExecutablePath = StubbornDirectory / "Stubborn.sh";
+							CFile::fs_WriteStringToFile
+								(
+									ExecutablePath
+									, "#!/bin/bash\n"
+									"trap '' TERM\n"
+									"sleep 600 &\n"
+									"echo $! > '{}'\n"
+									"touch '{}'\n"
+									"wait\n"_f
+									<< StubbornCommandIDPath
+									<< StubbornStartedPath
+									, false
+								)
+							;
+							CFile::fs_SetAttributes(ExecutablePath, EFileAttrib_UnixAttributesValid | EFileAttrib_UserRead | EFileAttrib_UserWrite | EFileAttrib_UserExecute);
+						}
+
+						co_return {};
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating packages")
+			;
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Local;
+			Settings.m_AutoStart = false;
+			Settings.m_AgentApplication = CStr("Agent");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("ShutdownEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			// Clean up any surviving commands on test failure because their open output can keep the test running.
+			auto KillCommands = co_await fg_AsyncDestroy
+				(
+					[&]() -> TCFuture<void>
+					{
+						TCVector<CStr> CommandIDPaths{ScriptCommandIDPath, StubbornCommandIDPath};
+						for (auto &CommandIDPath : CommandIDPaths)
+							co_await CAppManagerTestHelper::fs_KillCommandIfRunning(CommandIDPath).f_Timeout(g_Timeout, "Timed out killing the command");
+						co_return {};
+					}
+				)
+			;
+
+			auto AddResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					,
+					{
+						"--application-add"
+						, "--from-file"
+						, TestDirectory / "1.0.0"
+						, "--name"
+						, "HeldUpdate"
+						, "--launch-environment"
+						, "ShutdownEnv"
+						, "--update-script-pre-update"
+						, ScriptPath
+					}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+			DMibAssert(AddResult.m_ExitCode, ==, 0u);
+
+			auto AddStubbornResult = co_await AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					,
+					{
+						"--application-add"
+						, "--from-file"
+						, StubbornDirectory
+						, "--name"
+						, "Stubborn"
+						, "--executable"
+						, "Stubborn.sh"
+						, "--launch-environment"
+						, "ShutdownEnv"
+					}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+			DMibAssert(AddStubbornResult.m_ExitCode, ==, 0u);
+
+			auto fWaitForFile = [&](CStr const &_Path, TCSharedPointer<CTestStateChanges> const &_pChanges) -> TCUnsafeFuture<bool>
+				{
+					// Watch marker files because the scripts create them without sending AppManager notifications.
+					NTime::CStopwatch Stopwatch{true};
+					while (true)
+					{
+						umint Generation = _pChanges->m_Generation;
+						bool bExists = co_await
+							(
+								g_Dispatch / [_Path]()
+								{
+									return CFile::fs_FileExists(_Path);
+								}
+							)
+						;
+						if (bExists || !co_await _pChanges->f_WaitForChange(Generation, g_Timeout - Stopwatch.f_GetTime()))
+							co_return bExists;
+					}
+				}
+			;
+
+			DMibAssertTrue(co_await fWaitForFile(StubbornStartedPath, pStubbornChanges));
+
+			auto HeldUpdate = AppManagerTestHelper.f_LaunchSimple
+				(
+					AppManagerInfo.m_RootDirectory / "AppManager"
+					, {"--application-update-from-file", "--name", "HeldUpdate", TestDirectory / "1.0.1"}
+					, AppManagerInfo.m_RootDirectory
+				)
+				.f_Timeout(g_Timeout, "Timed out updating application")
+			;
+
+			DMibAssertTrue(co_await fWaitForFile(ScriptStartedPath, pScriptChanges));
+
+			NTime::CStopwatch Stopwatch{true};
+			co_await AppManagerInfo.m_Launch->f_Destroy().f_Timeout(g_Timeout, "Timed out stopping the AppManager");
+			AppManagerInfo.m_Launch.f_Clear();
+			DMibExpect(Stopwatch.f_GetTime(), <, c_ShutdownTimeout + 5.0);
+
+			auto UpdateResult = co_await fg_Move(HeldUpdate);
+			DMibExpect(UpdateResult.m_ExitCode, !=, 0u);
+
+			for (auto &CommandIDPath : {ScriptCommandIDPath, StubbornCommandIDPath})
+			{
+				DMibTestPath(CFile::fs_GetFile(CommandIDPath));
+
+				bool bCommandRunning = co_await CAppManagerTestHelper::fs_KillCommandIfRunning(CommandIDPath).f_Timeout(g_Timeout, "Timed out checking the command");
+				DMibExpectFalse(bCommandRunning);
+			}
+		}
+#endif
 
 		co_return {};
 	};
@@ -1477,6 +2488,23 @@ void CAppManager_Environment_Tests::f_DoTests()
 		}
 	};
 #endif
+
+	DMibTestSuite("Guest Text")
+	{
+		DMibExpect(fg_AppManager_SanitizeGuestText("Installing updates", 256), ==, "Installing updates");
+		DMibExpect(fg_AppManager_SanitizeGuestText("Line\nTab\tEnd", 256), ==, "Line\nTab\tEnd");
+		DMibExpect(fg_AppManager_SanitizeGuestText("Line\r\nEnd\r", 256), ==, "Line\nEnd?");
+		DMibExpect(fg_AppManager_SanitizeGuestText("\x1B[2JCleared\rBack\x7F", 256), ==, "?[2JCleared?Back?");
+		DMibExpect(fg_AppManager_SanitizeGuestText("C1 \xC2\x9B" "2J", 256), ==, "C1 ?2J");
+		DMibExpect(fg_AppManager_SanitizeGuestText("\xC3\xA5\xC3\xA4", 256), ==, "\xC3\xA5\xC3\xA4");
+
+		DMibExpect(fg_AppManager_SanitizeGuestText("ab\xC3\xA5", 3), ==, "ab");
+		DMibExpect(fg_AppManager_SanitizeGuestText("abcdef", 3), ==, "abc");
+
+		DMibExpect(fg_AppManager_SanitizeGuestError("ab\x1B" "defgh", 8), ==, "ab?defgh");
+		DMibExpect(fg_AppManager_SanitizeGuestError("ab\x1B" "defghij\x1Blm", 8), ==, "ab\n...\nhij?lm");
+		DMibExpect(fg_AppManager_SanitizeGuestError("abcdef\xC3\xA5" "12345", 8), ==, "ab\n...\n12345");
+	};
 }
 
 DMibTestRegister(CAppManager_Environment_Tests, Malterlib::Cloud);

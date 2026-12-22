@@ -29,6 +29,9 @@ namespace NMib::NCloud
 		-> COnScopeExitShared
 	;
 
+	NStr::CStr fg_AppManager_SanitizeGuestText(NStr::CStr const &_Text, umint _MaxLength);
+	NStr::CStr fg_AppManager_SanitizeGuestError(NStr::CStr const &_Error, umint _MaxLength);
+
 	bool fg_AppManager_HasLinkedParent(NStr::CStr const &_Directory, NStr::CStr const &_File);
 	bool fg_AppManager_IsInPrivateDirectory(NStr::CStr const &_File);
 	void fg_AppManager_DeleteApplicationFile(NStr::CStr const &_Directory, NStr::CStr const &_File);

@@ -27,6 +27,8 @@ Key features include:
 - **CAppDistributionManager** - Manages application distribution across hosts
 - **CCloudClient** - Client application for cloud management operations
 
+Read `Documentation/Malterlib_Cloud_AppManager_Architecture.md` before changing AppManager.
+
 #### Version Control
 - **CVersionManager** - Manages application versions and updates
 - **CVersionInfo** - Version metadata and dependency tracking

@@ -5,6 +5,7 @@
 #include <Mib/Concurrency/LogError>
 
 #include "Malterlib_Cloud_App_AppManager.h"
+#include "EnvironmentAgent/Malterlib_Cloud_App_AppManager_EnvironmentAgentDeployment.h"
 
 namespace NMib::NCloud::NAppManager
 {
@@ -127,12 +128,34 @@ namespace NMib::NCloud::NAppManager
 		return f_CheckAbort();
 	}
 
+	namespace
+	{
+		CDistributedAppActor_Settings fg_MakeAppManagerSettings()
+		{
+			auto Settings = CDistributedAppActor_Settings("AppManager").f_AuditCategory("Malterlib/Cloud/AppManager");
+
+			if (fg_GetAgentDeploymentSettings().m_bEnvironmentAgent)
+				fg_SetAgentAppSettings(Settings);
+
+			return Settings;
+		}
+	}
+
 	CAppManagerActor::CAppManagerActor()
-		: CDistributedAppActor(CDistributedAppActor_Settings("AppManager").f_AuditCategory("Malterlib/Cloud/AppManager"))
+		: CDistributedAppActor(fg_MakeAppManagerSettings())
+		, mp_pEnvironmentManager(fg_Construct(this))
 		, mp_pHostMonitor(fg_Construct(this))
 		, mp_pRebootPrevention(fg_Construct(this))
 		, mp_pUpdateNotifier(fg_Construct(this))
 	{
+		auto &Deployment = fg_GetAgentDeploymentSettings();
+		if (Deployment.m_bEnvironmentAgent)
+			mp_pEnvironmentAgent = fg_Construct(this, Deployment);
+
+		// Use the host's application account names. Resolve their numeric IDs on the system running the agent.
+		if (Deployment.m_UserGroupNameTransform)
+			mp_pUniqueUserGroup->m_UserGroupNameTransform = *Deployment.m_UserGroupNameTransform;
+
 		mp_InitialStartupResultFuture = mp_InitialStartupResult.f_Future();
 	}
 
@@ -299,34 +322,57 @@ namespace NMib::NCloud::NAppManager
 		co_await fp_InitSensor();
 		co_await fp_InitLog();
 
-		CEJsonSorted AutoUpdateConfig;
-		if (auto pAutoUpdate = mp_State.m_ConfigDatabase.m_Data.f_GetMember("AutoUpdate", EJsonType_Object))
-			AutoUpdateConfig = CEJsonSorted::fs_FromCompatible(*pAutoUpdate);
+		if (!mp_pEnvironmentAgent)
+		{
+			CEJsonSorted AutoUpdateConfig;
+			if (auto pAutoUpdate = mp_State.m_ConfigDatabase.m_Data.f_GetMember("AutoUpdate", EJsonType_Object))
+				AutoUpdateConfig = CEJsonSorted::fs_FromCompatible(*pAutoUpdate);
 
-		co_await mp_pHostMonitor->f_Start(fg_Move(AutoUpdateConfig));
+			co_await mp_pHostMonitor->f_Start(fg_Move(AutoUpdateConfig));
+		}
 
 		co_await fp_ReadState();
 
-		co_await mp_pRebootPrevention->f_WatchInitialSensors();
+		if (!mp_pEnvironmentAgent)
+			co_await mp_pRebootPrevention->f_WatchInitialSensors();
 
-		// This run is outside the one-at-a-time guard of fp_UpdateLimits, so its older totals can be written after those of a registration during it,
-		// until the next change.
-		co_await (fp_PublishAppInterface() + fp_SetupLimits());
+		// Environment agents leave host limits to their AppManager. On the host, startup calls fp_SetupLimits directly while publishing the interface.
+		// A registration can start a second script through fp_UpdateLimits, and the startup script can write its earlier totals last.
+		if (mp_pEnvironmentAgent)
+			co_await fp_PublishAppInterface();
+		else
+			co_await (fp_PublishAppInterface() + fp_SetupLimits());
+
+		co_await mp_pEnvironmentManager->f_KillStaleAgents();
 
 		fp_InitApplications();
 		fp_UpdateApplicationDependencies();
 
 		CLogError LogError("Malterlib/Cloud/AppManager");
 
-		fp_PublishCoordinationInterface() > LogError("Failed to publish coordination interface");
-		fp_SubscribeCoordinationInterface() > LogError("Failed to subscribe to coordination interface");
+		if (!mp_pEnvironmentAgent)
+		{
+			fp_PublishCoordinationInterface() > LogError("Failed to publish coordination interface");
+			fp_SubscribeCoordinationInterface() > LogError("Failed to subscribe to coordination interface");
+		}
 
 		co_await (fp_SetupAppManagerInterfacePermissions() % "Failed to setup permissions");
 		co_await (fp_PublishAppManagerInterface() % "Failed to publish app manager interface");
 
+		if (mp_pEnvironmentAgent)
+		{
+			co_await (mp_pEnvironmentAgent->f_RegisterWithHost() % "Failed to register with environment host");
+
+			co_return {};
+		}
+
+		co_await (mp_EnvironmentHostInterface.f_Publish<CAppManagerEnvironmentHostInterface>(mp_State.m_DistributionManager, this) % "Failed to publish environment host interface");
+
 		co_await fp_SubscribeManagers();
 
 		co_await (fp_SetupDatabaseCleanup() % "Failed to setup database cleanup");
+
+		mp_pEnvironmentManager->f_AutoStartEnvironmentsAtStartup();
 
 		co_return {};
 	}

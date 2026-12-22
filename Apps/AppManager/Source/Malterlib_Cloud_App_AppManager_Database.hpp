@@ -52,11 +52,12 @@ namespace NMib::NCloud::NAppManagerDatabase
 		_Stream % m_UniqueKey;
 
 		{
+			// Stored notifications use a fixed stream version independent of the connected client's protocol.
 			uint32 AppManagerInterfaceVersion = CAppManagerInterface::EProtocolVersion_ResumableUpdateNotifications;
 
 			static_assert
 				(
-					CAppManagerInterface::EProtocolVersion_Current == CAppManagerInterface::EProtocolVersion_ResumableUpdateNotifications
+					CAppManagerInterface::EProtocolVersion_Current == CAppManagerInterface::EProtocolVersion_AddLaunchEnvironment
 					, "Add a new version mapping if m_Notification streaming changed"
 				)
 			;

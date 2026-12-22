@@ -71,13 +71,45 @@ namespace NMib::NCloud::NAppManager
 		TCSharedPointer<CApplication> pApplication;
 
 		if (_RegisterInfo.m_LaunchID)
+		{
 			pApplication = pThis->fp_ApplicationFromLaunchID(*_RegisterInfo.m_LaunchID);
+
+			// Require an environment application's registration to match its current host association once one exists. Ticket redemption normally
+			// establishes the association.
+			bool bBindsUnassociated
+				= pApplication && pApplication->m_AssociatedHostID.f_IsEmpty() && !pThis->fp_ApplicationFromHostID(HostID) && !pThis->mp_pEnvironmentManager->f_EnvironmentFromHostID(HostID)
+			;
+
+			if (pApplication && !pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty() && pApplication->m_AssociatedHostID != HostID && !bBindsUnassociated)
+			{
+				DMibLogWithCategory
+					(
+						Malterlib/Cloud/AppManager
+						, Error
+						, "Host '{}' registered with the launch ID of application '{}' in environment '{}' without its connection ticket"
+						, CallingHostInfo.f_GetHostInfo().f_GetDesc()
+						, pApplication->m_Name
+						, pApplication->m_Settings.m_LaunchEnvironment
+					)
+				;
+				co_return DErrorInstance("Application not associated with your host");
+			}
+		}
 
 		if (!pApplication)
 			pApplication = pThis->fp_ApplicationFromHostID(HostID);
 
 		if (!pApplication)
 		{
+			if (auto Subscription = pThis->mp_pEnvironmentManager->f_RegisterAgentAppInterface(_ClientInterface, _RegisterInfo.m_LaunchID, CallingHostInfo))
+				co_return fg_Move(Subscription);
+
+			if (_RegisterInfo.m_LaunchID)
+			{
+				DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Application from an earlier launch registered: {}", CallingHostInfo.f_GetHostInfo().f_GetDesc());
+				co_return DErrorInstance("Application not associated with your host");
+			}
+
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Unassociated application registered: {}", CallingHostInfo.f_GetHostInfo().f_GetDesc());
 			co_return DErrorInstance("Application not associated with your host");
 		}
@@ -106,6 +138,7 @@ namespace NMib::NCloud::NAppManager
 			if (bUpdateTypeChanged)
 				pThis->fp_OnAppUpdateInfoChange(pApplication);
 			bApplicationJsonChanged = true;
+
 			pThis->fp_UpdateLimits();
 		}
 
@@ -130,7 +163,13 @@ namespace NMib::NCloud::NAppManager
 			OnRegisterDistributedApp.f_SetResult();
 		Application.m_OnRegisterDistributedApp.f_Clear();
 
-		co_return g_ActorSubscription / [pApplication, AssignSequence = ++Application.m_AppInterfaceAssignSequence, HostInfo = CallingHostInfo.f_GetHostInfo()]() -> TCFuture<void>
+		auto AssignSequence = ++Application.m_AppInterfaceAssignSequence;
+
+		// A process relaunched by the agent can register directly even when the host has no launch waiting for it.
+		if (Application.m_Settings.m_bDistributedApp && Application.m_pLaunchedEnvironment && Application.m_bLaunched && !Application.m_bLaunching)
+			pThis->mp_pEnvironmentManager->f_ConfirmEnvironmentAppStart(pApplication) > fg_LogError("Malterlib/Cloud/AppManager", "Failed to confirm application start");
+
+		co_return g_ActorSubscription / [pApplication, AssignSequence, HostInfo = CallingHostInfo.f_GetHostInfo()]() -> TCFuture<void>
 			{
 				if (pApplication->m_bDeleted || AssignSequence != pApplication->m_AppInterfaceAssignSequence)
 					co_return {};
@@ -158,6 +197,21 @@ namespace NMib::NCloud::NAppManager
 
 		CCallingHostInfo CallingHostInfo = NConcurrency::fg_GetCallingHostInfo();
 
+		// The host monitor can read configuration files for applications. Let agents register without adding their paths to the monitor.
+		auto pApplication = pThis->fp_ApplicationFromHostID(CallingHostInfo.f_GetRealHostID());
+		if (!pApplication)
+		{
+			DMibLogWithCategory
+				(
+					Malterlib/Cloud/AppManager
+					, Info
+					, "Host '{}' is not an application on this host, so its config files are not monitored"
+					, CallingHostInfo.f_GetHostInfo().f_GetDesc()
+				)
+			;
+			co_return {};
+		}
+
 		DMibLogWithCategory
 			(
 				Malterlib/Cloud/AppManager
@@ -179,7 +233,7 @@ namespace NMib::NCloud::NAppManager
 		CCallingHostInfo CallingHostInfo = NConcurrency::fg_GetCallingHostInfo();
 
 		auto pApplication = pThis->fp_ApplicationFromHostID(CallingHostInfo.f_GetRealHostID());
-		if (!pApplication)
+		if (!pApplication && !pThis->mp_pEnvironmentManager->f_EnvironmentFromHostID(CallingHostInfo.f_GetRealHostID()))
 		{
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Unassociated application requested sensor reporter: {}", CallingHostInfo.f_GetHostInfo().f_GetDesc());
 			co_return DErrorInstance("Application not associated with your host");
@@ -206,7 +260,7 @@ namespace NMib::NCloud::NAppManager
 		CCallingHostInfo CallingHostInfo = NConcurrency::fg_GetCallingHostInfo();
 
 		auto pApplication = pThis->fp_ApplicationFromHostID(CallingHostInfo.f_GetRealHostID());
-		if (!pApplication)
+		if (!pApplication && !pThis->mp_pEnvironmentManager->f_EnvironmentFromHostID(CallingHostInfo.f_GetRealHostID()))
 		{
 			DMibLogWithCategory(Malterlib/Cloud/AppManager, Error, "Unassociated application requested log reporter: {}", CallingHostInfo.f_GetHostInfo().f_GetDesc());
 			co_return DErrorInstance("Application not associated with your host");

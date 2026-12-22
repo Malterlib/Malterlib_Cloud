@@ -21,12 +21,13 @@ namespace NMib::NCloud::NAppManager
 			co_return Auditor.f_AccessDenied("(Known host remove)", Permissions);
 
 		if (!mp_AppManagerCoordinationInterface.m_pActor || mp_State.m_bStoppingApp)
-			co_return Auditor.f_Exception("Known hosts are only kept by a running AppManager");
+			co_return Auditor.f_Exception("Known hosts are only kept by a running host AppManager");
 
 		if (CStr Error = fp_CheckKnownHostDecommissioned(Removal); !Error.f_IsEmpty())
 			co_return Auditor.f_Exception(Error);
 
-		// Use the coordination interface to identify peers. Other subscribers do not participate in update coordination.
+		// Use the coordination interface to identify peers. Other subscribers, including environment agents, do not participate in update
+		// coordination.
 		TCMap<CStr, TCDistributedActor<CAppManagerCoordinationInterface>> RemoteAppManagers;
 		for (auto &RemoteAppManager : mp_RemoteAppManagerState)
 		{

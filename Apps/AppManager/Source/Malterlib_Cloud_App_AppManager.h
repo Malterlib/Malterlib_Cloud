@@ -22,7 +22,11 @@
 
 #include "Malterlib_Cloud_App_AppManagerApp.h"
 #include "Malterlib_Cloud_App_AppManager_CoordinationInterface.h"
+#include "Malterlib_Cloud_App_AppManager_EnvironmentInterface.h"
 #include "Malterlib_Cloud_App_AppManager_Shutdown.h"
+#include "Environment/Malterlib_Cloud_App_AppManager_Environment.h"
+#include "Environment/Malterlib_Cloud_App_AppManager_EnvironmentLease.h"
+#include "Environment/Malterlib_Cloud_App_AppManager_EnvironmentSettings.h"
 
 namespace NMib::NCloud::NAppManager
 {
@@ -35,6 +39,8 @@ namespace NMib::NCloud::NAppManager
 		static constexpr double mc_DefaultUpdateNotificationTimeout = 60.0;
 
 	private:
+		friend struct CEnvironment;
+
 		using EUpdateStage = CAppManagerInterface::EUpdateStage;
 		struct CFirstApplicationUpdate;
 
@@ -89,6 +95,7 @@ namespace NMib::NCloud::NAppManager
 			, EApplicationSetting_RunAsUserHasShell              = DBit(26)
 			, EApplicationSetting_AutoUpdate                     = DBit(27)
 			, EApplicationSetting_LaunchInProcess                = DBit(28)
+			, EApplicationSetting_LaunchEnvironment              = DBit(29)
 			, EApplicationSetting_NeedUpdateSettings
 			= EApplicationSetting_Executable
 			| EApplicationSetting_ExecutableParameters
@@ -96,6 +103,7 @@ namespace NMib::NCloud::NAppManager
 			| EApplicationSetting_RunAsGroup
 			| EApplicationSetting_SelfUpdateSource
 			| EApplicationSetting_LaunchInProcess
+			| EApplicationSetting_LaunchEnvironment
 		};
 
 		enum EStopFlag
@@ -140,6 +148,7 @@ namespace NMib::NCloud::NAppManager
 			TCSet<CStr> m_Dependencies;
 			CStr m_VersionManagerApplication;
 			CStr m_UpdateGroup;
+			CStr m_LaunchEnvironment;
 			TCSet<CStr> m_UpdateTags;
 			TCSet<CStr> m_UpdateBranches;
 			CUpdateScripts m_UpdateScripts;
@@ -154,18 +163,33 @@ namespace NMib::NCloud::NAppManager
 			bool m_bLaunchInProcess = false;
 		};
 
+		struct CEnvironmentAgentRole;
+		struct CEnvironmentManager;
 		struct CPackageInstaller;
 		struct CHostMonitorController;
 		struct CRebootPreventionTracker;
 		struct CUpdateNotifier;
+
+		struct CAppManagerEnvironmentHostInterfaceImplementation : public CAppManagerEnvironmentHostInterface
+		{
+			auto f_RegisterEnvironmentAgent(CStr _LaunchID, NConcurrency::TCDistributedActorInterfaceWithID<CAppManagerEnvironmentInterface> _Interface)
+				-> TCFuture<NConcurrency::TCActorSubscriptionWithID<>> override
+			;
+			TCFuture<void> f_ReportApplicationState(CAppManagerEnvironmentInterface::CApplicationStateChange _Change) override;
+			TCFuture<CStr> f_RequestApplicationConnectionTicket(CStr _LaunchID) override;
+
+			DMibDelegatedActorImplementation(CAppManagerActor);
+		};
 
 		struct CApplication
 		{
 			CApplication(CStr const &_Name, CAppManagerActor *_pThis);
 
 			void f_Clear();
+			void f_ClearEnvironmentLaunch();
 			void f_Delete();
 			void f_AbortPendingLaunches();
+			void f_ResolveLaunchStopWaits();
 
 			TCFuture<uint32> f_Stop(EStopFlag _Flags);
 			TCFuture<uint32> f_CloseEncryption(uint32 _Status);
@@ -176,6 +200,7 @@ namespace NMib::NCloud::NAppManager
 
 			bool f_NeedsEncryption() const;
 			bool f_EncryptionOpened() const;
+			bool f_EncryptionClosing() const;
 			bool f_IsChildApp() const;
 			bool f_IsRemoving() const;
 			bool f_IsParentRemoved() const;
@@ -186,6 +211,7 @@ namespace NMib::NCloud::NAppManager
 			TCVector<TCSharedPointer<CApplication>> f_CountRemovalInDependents();
 			bool f_IsStoppedByRemoval() const;
 			bool f_DependenciesSatisfied(CStr &o_State, CAppManagerInterface::EStatusSeverity &o_Severity, bool &o_bNeedsEncryption) const;
+			bool f_LaunchOpensEncryption() const;
 			bool f_IsLaunched() const;
 
 			TCVector<TCSharedPointer<CApplication>> f_GetDependents() const;
@@ -201,6 +227,8 @@ namespace NMib::NCloud::NAppManager
 
 			CStr m_AssociatedHostID;
 			CStr m_LaunchID;
+			CStr m_EnvironmentTicketID;
+			CActorSubscription m_EnvironmentTicketSubscription; /// Replacing the subscription revokes the last unused connection ticket.
 			TCDistributedActorInterface<CDistributedAppInterfaceClient> m_AppInterface;
 			umint m_AppInterfaceAssignSequence = 0;
 			CDistributedAppInterfaceServer::CRegisterInfo m_RegisterInfo;
@@ -244,10 +272,13 @@ namespace NMib::NCloud::NAppManager
 			bool m_bStopClosesEncryption = false; /// The stop or forced removal owns the storage close.
 			bool m_bStopped = false;
 			bool m_bStopIncomplete = false;       /// A pending or failed stop may still leave the process running.
+			bool m_bStopConfirmed = false;        /// The agent confirmed the stop, and no launch was sent since.
 			bool m_bAutoStart = false;
+			bool m_bAgentRestartPending = false;  /// Environments restart with this updated agent when the parent is available again.
 			umint m_nPendingAutoLaunches = 0;     /// The part of mp_PendingAutoLaunches that a removal ends.
 			bool m_bOperationInProgress = false;
 			bool m_bEncryptionOpened = false;
+			bool m_bClosingEncryption = false;    /// Blocks new starts of environments under this application and its children while its encrypted storage closes.
 			bool m_bLaunching = false;
 			bool m_bLaunched = false;
 			bool m_bJustUpdated = false;
@@ -265,6 +296,8 @@ namespace NMib::NCloud::NAppManager
 
 			TCVector<TCPromise<void>> m_OnRegisterDistributedApp;
 			TCVector<TCPromise<void>> m_OnStartedDistributedApp;
+			TCSharedPointer<TCPromise<void>> m_pEnvironmentStartupEnd; /// Set while a launch in an environment waits for the startup result.
+			bool m_bEnvironmentLaunchFailed = false;                   /// The agent reported an error, such as an exit, or was lost since it confirmed the current launch.
 
 			TCLinkedList<TCFunctionMutable<void (bool _bAborted)>> m_OnLaunchFinished;
 
@@ -277,6 +310,16 @@ namespace NMib::NCloud::NAppManager
 			CActorSubscription m_ProcessLaunchSubscription;
 			TCSharedPointer<TCAtomic<bool>> m_pDeletedFlag = fg_Construct(false); /// Mirrors m_bDeleted for cleanup on blocking actors.
 			TCVector<TCPromise<void>> m_OnStops;
+			TCVector<TCPromise<void>> m_OnLaunchStopWaitEnd;                      /// Launches that wait for a pending stop. A removal ends the waits as well.
+
+			TCSharedPointer<CEnvironment> m_pLaunchedEnvironment; /// Set before the agent launch call so ticket requests during startup can find the environment.
+			TCSharedPointer<CEnvironment> m_pStoppingEnvironment; /// Identifies an agent-mediated application stop that environment teardown must await.
+			TCVector<TCPromise<void>> m_OnEnvironmentStopFinished;
+
+			CStr m_DirectoryOverride;
+			bool m_bEphemeral = false;      /// The entry lives only as long as the environment agent and is never persisted.
+			CStr m_EnvironmentHostAddress;  /// Address of the host AppManager that the application's distributed app interface connects to.
+			CStr m_EnvironmentHostLaunchID; /// The application registers with this launch ID assigned by the host.
 
 			CApplication *m_pParentApplication = nullptr;
 			DLinkDS_Link(CApplication, m_ChildrenLink);
@@ -415,6 +458,14 @@ namespace NMib::NCloud::NAppManager
 			auto f_SubscribeUpdateNotifications(CSubscribeUpdateNotifications _Params) -> NConcurrency::TCFuture<NConcurrency::TCActorSubscriptionWithID<>> override;
 			auto f_SubscribeChangeNotifications(CSubscribeChangeNotifications _Params) -> NConcurrency::TCFuture<NConcurrency::TCActorSubscriptionWithID<>> override;
 
+			TCFuture<void> f_EnvironmentAdd(CStr _Name, CEnvironmentSettings _Settings) override;
+			TCFuture<void> f_EnvironmentRemove(CStr _Name) override;
+			TCFuture<void> f_EnvironmentChangeSettings(CStr _Name, CEnvironmentSettings _Settings) override;
+			TCFuture<void> f_EnvironmentStart(CStr _Name) override;
+			TCFuture<void> f_EnvironmentStop(CStr _Name) override;
+			TCFuture<void> f_EnvironmentRestart(CStr _Name) override;
+			TCFuture<TCMap<CStr, CEnvironmentInfo>> f_GetEnvironments() override;
+
 			DMibDelegatedActorImplementation(CAppManagerActor);
 		};
 
@@ -544,6 +595,7 @@ namespace NMib::NCloud::NAppManager
 			TCSharedPointer<CApplication> m_pApplication;
 			CVersionManager::CVersionIDAndPlatform m_VersionID;
 			CStr m_SourcePath;
+			TCSharedPointer<CEnvironment> m_pPendingInstallEnvironment;
 			TCSharedPointer<CStr> m_pDownloadDirectory = fg_Construct();
 			TCSharedPointer<bool> m_pDownloadSucceeded = fg_Construct(false);
 			bool m_bNullApplication = false;
@@ -656,17 +708,6 @@ namespace NMib::NCloud::NAppManager
 		{
 			CVersionManager::CVersionIDAndPlatform m_Version;
 			CVersionManager::CVersionInformation m_Info;
-		};
-
-		struct CUpdateScriptLaunch
-		{
-			CStr m_Description;
-			CStr m_Script;
-			CStr m_Directory;
-			CStr m_Parameter;
-			CStr m_RunAsUser;
-			CStr m_RunAsGroup;
-			TCMap<CStr, CStr> m_Environment;
 		};
 
 		struct CLaunchState
@@ -784,11 +825,13 @@ namespace NMib::NCloud::NAppManager
 		void fp_StopApplication_Finish(TCSharedPointer<CApplication> const &_pApplication, bool _bSuccessful);
 		TCFuture<void> fp_StopApplication_StopDependents(TCSharedPointer<CApplication> _pApplication, TCFuture<void> _SaveState);
 		TCFuture<void> fp_PreStopApplication(TCSharedPointer<CApplication> _pApplication);
+		TCFuture<uint32> fp_StopApplication_InEnvironment(TCSharedPointer<CApplication> _pApplication);
 		TCFuture<uint32> fp_StopApplication_Process(TCSharedPointer<CApplication> _pApplication);
 
 		TCFuture<CAppLaunchResult> fp_LaunchApp(TCSharedPointer<CApplication> _pApplication, bool _bOpenEncryption);
 		TCFuture<CAppLaunchResult> fp_LaunchAppInternal(TCSharedPointer<CApplication> _pApplication, bool _bOpenEncryption);
 		void fp_OnLaunchFailed(TCSharedPointer<CApplication> const &_pApplication, CStr const &_Error);
+		auto fp_LaunchApp_InEnvironment(TCSharedPointer<CApplication> _pApplication, TCSharedPointer<CLaunchState> _pState) -> TCFuture<CAppLaunchResult>;
 
 		auto fp_LaunchSelfUpdateSource(TCSharedPointer<CApplication> _pApplication) -> TCFuture<CAppLaunchResult>;
 		TCFuture<void> fp_LaunchSelfUpdateSource_DropReplacedUpdate(TCSharedPointer<CApplication> _pApplication);
@@ -851,7 +894,16 @@ namespace NMib::NCloud::NAppManager
 			)
 			-> TCFuture<void>
 		;
-		TCFuture<void> fp_RunBashScript(CUpdateScriptLaunch _Script, NStr::CStrSecure _RunAsUserPassword, TCSharedPointer<CApplication> _pApplication, bool _bPostLaunch);
+		auto fp_RunBashScript
+			(
+				CAppManagerEnvironmentInterface::CEnvironmentScript _Script
+				, NStr::CStrSecure _RunAsUserPassword = {}
+				, fp64 _Timeout = 0.0
+				, TCSharedPointer<CApplication> _pApplication = nullptr
+				, bool _bPostLaunch = false
+			)
+			-> TCFuture<void>
+		;
 		TCFuture<bool> fp_SelfUpdate(TCSharedPointer<CApplication> _pApplication);
 		TCFuture<ERebootResult> fp_Reboot(bool _bErrorOnPreventReboot);
 
@@ -864,9 +916,21 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<uint32> fp_CommandLine_StopApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_RestartApplication(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 
+		void fp_BuildCommandLine_Environments(CDistributedAppCommandLineSpecification &o_CommandLine);
+		void fp_BuildCommandLine_EnvironmentSettings(CDistributedAppCommandLineSpecification::CSection &o_Section);
+		void fp_BuildCommandLine_EnvironmentOperations(CDistributedAppCommandLineSpecification::CSection &o_Section);
+
 		void fp_AbortPendingDistributedAppWaits(CApplication &_Application, CStr const &_Error);
 		TCFuture<void> fp_WaitForApplicationRegistration(CApplication &_Application);
 		TCFuture<void> fp_WaitForApplicationStartResult(TCSharedPointer<CApplication> const &_pApplication);
+
+		TCFuture<uint32> fp_CommandLine_EnumEnvironments(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_AddEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_ChangeEnvironmentSettings(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_RemoveEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_StartEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_StopEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_RestartEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 
 		TCFuture<uint32> fp_CommandLine_ListAvailableVersions(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_VersionManagerList(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
@@ -884,8 +948,9 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_AddApplication_CheckPermissions(TCSharedPointer<CAddApplicationState> _pState);
 		TCFuture<void> fp_AddApplication_SelectVersion(TCSharedPointer<CAddApplicationState> _pState);
 		TCFuture<void> fp_AddApplication_ReadLocalPackage(TCSharedPointer<CAddApplicationState> _pState);
-		TCFuture<void> fp_AddApplication_SetUpEncryption(TCSharedPointer<CAddApplicationState> _pState);
+		TCFuture<void> fp_AddApplication_SetUpEncryptionBeforeDownload(TCSharedPointer<CAddApplicationState> _pState);
 		TCFuture<void> fp_AddApplication_Download(TCSharedPointer<CAddApplicationState> _pState);
+		auto fp_AddApplication_ReserveInstall(TCSharedPointer<CAddApplicationState> _pState) -> TCFuture<CEnvironmentLease>;
 		TCFuture<TCVector<CStr>> fp_AddApplication_InstallOnHost(TCSharedPointer<CAddApplicationState> _pState);
 		void fp_AddApplication_ApplyVersion(CAddApplicationState &_State, CVersionManager::CVersionIDAndPlatform const &_VersionID, CVersionManager::CVersionInformation const &_VersionInfo);
 		static void fsp_CleanUpStagingDirectory(CStr const &_Directory, bool _bOwnsRoot);
@@ -964,6 +1029,7 @@ namespace NMib::NCloud::NAppManager
 		COnScopeExitShared fp_RegisterEncryptionClose(CStr const &_Name);
 		TCFuture<void> fp_ChangeEncryption(TCSharedPointer<CApplication> _pApplication, EEncryptOperation _Operation, bool _bForceOverwrite);
 #ifdef DPlatformFamily_Linux
+		TCFuture<void> fp_CloseEncryption_ReleaseStorage(TCSharedPointer<CApplication> _pApplication);
 		auto fp_GetEncryptionScriptEnvironment(CApplication const &_Application, EEncryptOperation _Operation, bool _bForceOverwrite) -> TCMap<CStr, CStr>;
 #endif
 
@@ -1148,6 +1214,11 @@ namespace NMib::NCloud::NAppManager
 
 		static constexpr uint32 mcp_CurrentAppMangerVersion = 0x101;
 
+		static constexpr fp64 mcp_EnvironmentScriptTimeout = 60.0 * 60.0;
+
+		// This directory name is reserved in the AppManager root and application directories. Application names cannot start with a dot.
+		static constexpr ch8 const *mcp_pEnvironmentStorageDirectory = ".Environment";
+
 		static constexpr ch8 const *mcp_pArchiveUnpackDirectory = ".ArchiveUnpack";
 
 #ifdef DPlatformFamily_Windows
@@ -1160,6 +1231,8 @@ namespace NMib::NCloud::NAppManager
 #endif
 
 		TCMap<CStr, TCSharedPointer<CApplication>> mp_Applications;
+		TCUniquePointer<CEnvironmentAgentRole> mp_pEnvironmentAgent;      /// Only set when this AppManager runs as the agent of an environment.
+		TCUniquePointer<CEnvironmentManager> mp_pEnvironmentManager;
 		TCUniquePointer<CHostMonitorController> mp_pHostMonitor;
 		TCUniquePointer<CRebootPreventionTracker> mp_pRebootPrevention;
 		TCUniquePointer<CUpdateNotifier> mp_pUpdateNotifier;
@@ -1205,6 +1278,7 @@ namespace NMib::NCloud::NAppManager
 		TCDistributedActorInstance<CDistributedAppInterfaceServerImplementation> mp_AppInterfaceServer;
 		TCDistributedActorInstance<CAppManagerInterfaceImplementation> mp_AppManagerInterface;
 		TCDistributedActorInstance<CAppManagerCoordinationInterfaceImplementation> mp_AppManagerCoordinationInterface;
+		TCDistributedActorInstance<CAppManagerEnvironmentHostInterfaceImplementation> mp_EnvironmentHostInterface;
 
 		CTrustedPermissionSubscription mp_Permissions;
 
@@ -1250,6 +1324,8 @@ namespace NMib::NCloud::NAppManager
 	CStr fg_ConcatOutput(CStr const &_StdOut, CStr const &_StdErr);
 }
 
+#include "Environment/Malterlib_Cloud_App_AppManager_EnvironmentManager.h"
+#include "EnvironmentAgent/Malterlib_Cloud_App_AppManager_EnvironmentAgent.h"
 #include "Malterlib_Cloud_App_AppManager_HostMonitor.h"
 #include "Malterlib_Cloud_App_AppManager_PackageInstaller.h"
 #include "Malterlib_Cloud_App_AppManager_RebootPrevention.h"

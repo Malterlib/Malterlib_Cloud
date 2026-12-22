@@ -1,0 +1,67 @@
+# AppManager Architecture
+
+How the sources in `Apps/AppManager/Source` divide the work.
+
+## State ownership
+
+`CAppManagerActor` owns the application records and state database. Its `CActorInternal` components share the containing
+actor's context, so a change can check application and environment state in the same turn. `CEnvironmentManager` owns the
+environment records and lifecycle flags. Instance actors report events to the manager. A suspended check can resume after
+another call has changed the state, so check synchronously when the next operation relies on the result.
+
+- **A part** is a struct on the thread of the AppManager actor, derived from `CActorInternal`. Use one for state that is checked and then
+  changed together with application state in one actor turn, such as whether an environment accepts an application.
+- **An actor** has its own state and talks to something outside the AppManager, such as a process. An actor never decides from a copy of
+  application or environment state, since the copy can be old when it is used. The exception is `CEnvironmentActor`, which keeps the settings
+  that its start began to prepare: a later change applies at the next start.
+
+| Directory | Responsibility |
+| --- | --- |
+| `CEnvironmentManager` | The environments, with their settings, lifecycle, agent connections and leases |
+| `CEnvironmentAgentRole` | What only the agent of an environment does. It exists only in an AppManager that runs as an agent |
+| `CShutdownController` | The deadlines of a shutdown, and the waits and work that it ends |
+| `CHostMonitorController` | The host monitor, its configuration, and when patches may be installed |
+| `CUpdateNotifier` | The subscribers to update notifications and the order they are notified in |
+| `CRebootPreventionTracker` | The sensors that hold back reboots |
+
+| Actor | Does |
+| --- | --- |
+| `CEnvironmentActor` | One start of an environment. `CLocalEnvironmentActor` implements it |
+| `CProcessLauncherActor` | Runs commands, so that a shutdown can end them |
+
+## Instance and runtime lifetime
+
+The manager creates an instance actor with the settings from that start. It checks storage, mounts and cancellation after
+preparation and before calling `f_Launch`. Save the container launch ID and ticket-request token before creation so a
+container that survives AppManager can reconnect using those values.
+
+| Directory | Contents |
+| --- | --- |
+| `Apps/AppManager/Source` | Applications, updates, the command line, the remote interfaces and the parts that aren't about environments |
+| `Environment` | `CEnvironmentManager`, with one file for each concern, such as starting, stopping or removing environments |
+| `EnvironmentTypes` | The environment actors and what they need |
+| `EnvironmentAgent` | `CEnvironmentAgentRole` |
+
+A command-line window client owns the VM it boots. Reserve the bundle through the handoff so another start cannot use it
+concurrently. Direct host-side force-stop requires an instance AppManager owns.
+
+For every start, `CEnvironmentManager` installs the agent files. It then creates an environment actor, and destroys the actor when the
+instance is stopped. It calls the actor in this order:
+
+1. `f_Prepare` prepares the storage and the instance.
+2. `f_Launch` starts the process.
+
+## Rules to Keep
+
+- `CEnvironmentManager` alone owns the lifecycle flags of an environment. The actors report events to it.
+- Host work that an environment must wait for, such as installs and scripts, holds a `CEnvironmentLease` for as long as it runs. Taking the
+  lease and checking that the environment admits the work happen in the same actor turn. The waits also cover applications in progress,
+  which the environment tracks itself.
+- A check that must still hold when the next statement runs belongs in a plain function. The result of a coroutine that suspended
+  resumes its caller through the actor queue, so other calls can run in between.
+- Everything that can take time must end at shutdown, which has 90 seconds in total. Launch commands through the
+  `CProcessLauncherActor` that `CShutdownController::f_Launcher` returns, and register other work with the `f_RegisterAbort` or
+  `f_EndAtShutdown` of the controller. Some parts launch processes themselves. Applications, update scripts and the agent process end
+  theirs when the application, script or environment is stopped or aborted. A shutdown doesn't end the scripts for encryption and limits.
+  The comment at `CAppManagerActor::fp_StopApp` lists the deadlines.
+- At a destroy the environments go first and the process launcher last, since each uses the next.

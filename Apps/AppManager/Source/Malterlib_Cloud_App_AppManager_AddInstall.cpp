@@ -77,6 +77,7 @@ namespace NMib::NCloud::NAppManager
 		Options.m_bForceInstall = State.m_Params.m_bForceInstall;
 		Options.m_bMoveSourceFiles = UnpackSource == ArchiveUnpackDirectory;
 
+		Options.m_AllowExist[Directory / mcp_pEnvironmentStorageDirectory];
 		Options.m_AllowExist[Directory + "/lost+found"];
 		Options.m_AllowExist[Directory + "/.home"];
 		Options.m_AllowExist[Directory + "/.tmp"];

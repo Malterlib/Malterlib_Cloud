@@ -25,6 +25,11 @@ namespace NMib::NCloud::NAppManager
 		ManifestConfig.m_IncludeWildcards = Application.m_Settings.m_Backup_IncludeWildcards;
 		ManifestConfig.m_ExcludeWildcards = Application.m_Settings.m_Backup_ExcludeWildcards;
 
+		// Exclude environment storage at any depth. Exclusions match backup paths, so an include rule that remaps those directories can still include
+		// them. The patterns match the contents, so a backup can keep the directories themselves, empty.
+		ManifestConfig.m_ExcludeWildcards[CStr("{}/*"_f << mcp_pEnvironmentStorageDirectory)];
+		ManifestConfig.m_ExcludeWildcards[CStr("*/{}/*"_f << mcp_pEnvironmentStorageDirectory)];
+
 		ManifestConfig.m_ExcludeWildcards[mcp_pArchiveUnpackDirectory];
 		ManifestConfig.m_ExcludeWildcards[CStr("*/{}"_f << mcp_pArchiveUnpackDirectory)];
 		ManifestConfig.m_ExcludeWildcards[CStr("{}/*"_f << mcp_pArchiveUnpackDirectory)];
