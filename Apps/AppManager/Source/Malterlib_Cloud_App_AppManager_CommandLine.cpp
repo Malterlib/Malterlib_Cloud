@@ -932,20 +932,22 @@ namespace NMib::NCloud::NAppManager
 			(
 				{
 					"Names"_o= _o["--remove-known-host"]
-					, "Description"_o= "Remove known host for group and application on this AppManager and any connected remote AppManagers."
+					, "Description"_o= "Remove a decommissioned host from matching update groups on this AppManager and its connected coordination peers.\n"
+					"The command refuses a host that is still connected or reports a matching application. It names any AppManagers that still list the host or "
+					"could not confirm removal. Run the command again to retry."
 					, "Options"_o=
 					{
 						"Application"_o=
 						{
 							"Names"_o= _o["--application"]
 							, "Default"_o= ""
-							, "Description"_o= "The version manager application to to remove the host on. Leave empt to remove from all applications."
+							, "Description"_o= "Limit removal to this VersionManager application. Leave empty to match all applications."
 						}
 						, "Group"_o=
 						{
 							"Names"_o= _o["--group"]
 							, "Default"_o= ""
-							, "Description"_o= "The update group to to remove the host on. Leave empt to remove from all groups."
+							, "Description"_o= "Limit removal to this update group. Leave empty to match all groups."
 						}
 					}
 					, "Parameters"_o=
@@ -959,7 +961,7 @@ namespace NMib::NCloud::NAppManager
 				}
 				, [this](CEJsonSorted &&_Params, NStorage::TCSharedPointer<CCommandLineControl> &&_pCommandLine)
 				{
-					return fp_CommandLine_UpdateApplication(fg_Move(_Params), fg_Move(_pCommandLine));
+					return fp_CommandLine_RemoveKnownHost(fg_Move(_Params), fg_Move(_pCommandLine));
 				}
 			)
 		;

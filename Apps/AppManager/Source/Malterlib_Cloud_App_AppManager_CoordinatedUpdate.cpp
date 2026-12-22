@@ -10,23 +10,84 @@ namespace NMib::NCloud::NAppManager
 {
 	TCFuture<uint32> CAppManagerActor::fp_CommandLine_RemoveKnownHost(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
 	{
-		auto Auditor = f_Auditor();
-		CStr Group = _Params["Group"].f_String();
-		CStr Application = _Params["Application"].f_String();
-		CStr HostID = _Params["HostID"].f_String();
+		auto CallingHostInfo = fg_GetCallingHostInfo();
+		auto Auditor = f_Auditor({}, CallingHostInfo);
+		CKnownHostRemoval Removal{.m_Group = _Params["Group"].f_String(), .m_Application = _Params["Application"].f_String(), .m_HostID = _Params["HostID"].f_String()};
 
-		TCFutureVector<void> ResultsVector;
+		// Check command permission before forwarding the removal under this AppManager's identity.
+		TCVector<CStr> Permissions = {"AppManager/CommandAll", "AppManager/Command/KnownHostRemove"};
+		bool bHasPermission = co_await (mp_Permissions.f_HasPermission("Remove known host in AppManager", Permissions, CallingHostInfo) % "Permission denied removing known host" % Auditor);
+		if (!bHasPermission)
+			co_return Auditor.f_AccessDenied("(Known host remove)", Permissions);
 
+		if (!mp_AppManagerCoordinationInterface.m_pActor || mp_State.m_bStoppingApp)
+			co_return Auditor.f_Exception("Known hosts are only kept by a running AppManager");
+
+		if (CStr Error = fp_CheckKnownHostDecommissioned(Removal); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
+
+		// Use the coordination interface to identify peers. Other subscribers do not participate in update coordination.
+		TCMap<CStr, TCDistributedActor<CAppManagerCoordinationInterface>> RemoteAppManagers;
 		for (auto &RemoteAppManager : mp_RemoteAppManagerState)
 		{
-			if (!RemoteAppManager.m_Actor)
-				continue;
-			RemoteAppManager.m_Actor.f_CallActor(&CAppManagerCoordinationInterface::f_RemoveKnownHost)(Group, Application, HostID) > ResultsVector;
+			if (RemoteAppManager.m_Actor)
+				RemoteAppManagers[RemoteAppManager.f_GetHostID()] = RemoteAppManager.m_Actor;
 		}
 
-		mp_AppManagerCoordinationInterface.m_pActor->f_RemoveKnownHost(Group, Application, HostID) > ResultsVector;
+		TCFutureMap<CStr, void> RemoveResults;
+		for (auto &Actor : RemoteAppManagers)
+		{
+			auto &RemoteHostID = RemoteAppManagers.fs_GetKey(Actor);
+			Actor.f_CallActor(&CAppManagerCoordinationInterface::f_RemoveKnownHost)
+				(Removal.m_Group, Removal.m_Application, Removal.m_HostID)
+				.f_Timeout(60.0, "Timed out waiting for AppManager '{}' to remove the known host"_f << RemoteHostID)
+				> RemoveResults[RemoteHostID]
+			;
+		}
+		fp_RemoveKnownHost(Removal) > RemoveResults[mp_State.m_HostID];
 
-		co_await (co_await (fg_AllDoneWrapped(ResultsVector) % Auditor) | (g_Unwrap % Auditor));
+		auto Removed = co_await fg_AllDoneWrapped(RemoveResults);
+
+		TCFutureMap<CStr, bool> CheckResults;
+		for (auto &Actor : RemoteAppManagers)
+		{
+			auto &RemoteHostID = RemoteAppManagers.fs_GetKey(Actor);
+			Actor.f_CallActor(&CAppManagerCoordinationInterface::f_HasKnownHost)
+				(Removal.m_Group, Removal.m_Application, Removal.m_HostID)
+				.f_Timeout(60.0, "Timed out asking AppManager '{}' for its known hosts"_f << RemoteHostID)
+				> CheckResults[RemoteHostID]
+			;
+		}
+
+		auto Checked = co_await fg_AllDoneWrapped(CheckResults);
+
+		CStr Errors;
+		TCVector<CStr> RemovedOn;
+		for (auto &Result : Removed)
+		{
+			auto &AppManagerHostID = Removed.fs_GetKey(Result);
+			if (Result)
+				RemovedOn.f_Insert(AppManagerHostID);
+			else
+				fg_AddStrSep(Errors, "AppManager '{}' failed to remove the known host: {}"_f << AppManagerHostID << Result.f_GetExceptionStr(), "\n");
+		}
+
+		if (fp_HasKnownHost(Removal))
+			fg_AddStrSep(Errors, "AppManager '{}' still lists host '{}' as a known host"_f << mp_State.m_HostID << Removal.m_HostID, "\n");
+
+		for (auto &Result : Checked)
+		{
+			auto &AppManagerHostID = Checked.fs_GetKey(Result);
+			if (!Result)
+				fg_AddStrSep(Errors, "Could not verify the removal on AppManager '{}'. {}"_f << AppManagerHostID << Result.f_GetExceptionStr(), "\n");
+			else if (*Result)
+				fg_AddStrSep(Errors, "AppManager '{}' still lists host '{}' as a known host"_f << AppManagerHostID << Removal.m_HostID, "\n");
+		}
+
+		if (!Errors.f_IsEmpty())
+			co_return Auditor.f_Exception(Errors);
+
+		*_pCommandLine += "Removed known host '{}' on AppManagers {vs}\n"_f << Removal.m_HostID << RemovedOn;
 
 		co_return 0;
 	}
@@ -293,7 +354,7 @@ namespace NMib::NCloud::NAppManager
 				}
 				, fg_Format("Remote app manager failed before reaching '{}' stage", CAppManagerInterface::fs_UpdateStageToStr(_Stage))
 				, fg_Format("Timed out waiting for other AppManagers to reach '{}' stage", CAppManagerInterface::fs_UpdateStageToStr(_Stage))
-				, fg_Format("Timed out waiting for remote app manager to connect while waiting for other AppManagers to reach '{}' stage", CAppManagerInterface::fs_UpdateStageToStr(_Stage))
+				, fg_Format("Timed out waiting for known hosts while waiting for other AppManagers to reach '{}' stage", CAppManagerInterface::fs_UpdateStageToStr(_Stage))
 				, (_Flags & EWaitStageFlag_IgnoreFailed) != 0
 			)
 		;
@@ -396,7 +457,7 @@ namespace NMib::NCloud::NAppManager
 				}
 				, "Remote app manager failed while waiting for our turn to update"
 				, "Timed out waiting for our turn to update"
-				, "Timed out waiting for remote app manager to connect while waiting for our turn to update"
+				, "Timed out waiting for known hosts while waiting for our turn to update"
 				, false
 			)
 		;
@@ -411,7 +472,7 @@ namespace NMib::NCloud::NAppManager
 			, TCFunctionMutable<bool (TCPromise<void> &_Promise)> _fEvalState
 			, CStr _RemoteFailError
 			, CStr _TimeoutError
-			, CStr _DisconnectedError
+			, CStr _KnownHostsTimeoutError
 			, bool _bIgnoreFailed
 		)
 		-> TCFuture<void>
@@ -444,34 +505,28 @@ namespace NMib::NCloud::NAppManager
 				}
 
 				bool bFailed = false;
-				TCSet<CStr> ConnectedRemoteHosts;
-				ConnectedRemoteHosts[mp_State.m_HostID];
 
 				TCSet<CStr> RemoteKnownHosts;
 				auto *pRemoteKnownHosts = mp_KnownRemoteApplications.f_FindEqual(RemoteKey.f_WithoutType());
 				if (pRemoteKnownHosts)
 					RemoteKnownHosts = *pRemoteKnownHosts;
 
+				// Membership checks wait only for the other known hosts in this update group. Bypassing the update order still requires
+				// matching membership lists from those hosts.
+				TCSet<CStr> WaitForHosts = RemoteKnownHosts;
+				WaitForHosts.f_Remove(mp_State.m_HostID);
+
 				for (auto &RemoteAppManager : mp_RemoteAppManagerState)
 				{
-					auto *pKnownApplications = RemoteAppManager.m_KnownApplications.f_FindEqual(RemoteKey.f_WithoutType());
-					if (!RemoteAppManager.m_bInitialStateReceived || !pKnownApplications)
+					if (!RemoteAppManager.m_bInitialStateReceived)
 						continue;
-					if (*pKnownApplications != RemoteKnownHosts)
-					{
-						if (!Promise.f_IsSet())
-						{
-							Promise.f_SetException
-								(
-									DMibErrorInstance(fg_Format("AppManagers don't agree on known hosts for application '{vs}' != '{vs}'", *pKnownApplications, RemoteKnownHosts))
-								)
-							;
-						}
-						mp_OnAppUpdateInfoChange.f_Remove(pOnAppUpdateInfoChangeWeak);
-						return;
-					}
 
-					ConnectedRemoteHosts[mp_RemoteAppManagerState.fs_GetKey(RemoteAppManager)];
+					// A peer can report an application before its known-host list. Wait for the lists to agree and continue checking reported update
+					// failures.
+					auto &RemoteHostID = mp_RemoteAppManagerState.fs_GetKey(RemoteAppManager);
+					auto *pKnownApplications = RemoteAppManager.m_KnownApplications.f_FindEqual(RemoteKey.f_WithoutType());
+					if (pKnownApplications && *pKnownApplications == RemoteKnownHosts)
+						WaitForHosts.f_Remove(RemoteHostID);
 
 					for (auto &AppInfo : RemoteAppManager.m_AppInfos)
 					{
@@ -536,14 +591,14 @@ namespace NMib::NCloud::NAppManager
 					return;
 				}
 
-				if (ConnectedRemoteHosts != RemoteKnownHosts)
+				if (!WaitForHosts.f_IsEmpty())
 				{
 					if (!pState->m_bWasDisconnected)
 					{
 						pState->m_bWasDisconnected = true;
 						pState->m_DisconnectStopwatch.f_Start();
 					}
-					return; // Wait for missing to connect
+					return; // Wait for the known hosts to connect and agree
 				}
 
 				pState->m_bWasDisconnected = false;
@@ -568,7 +623,7 @@ namespace NMib::NCloud::NAppManager
 					if (pState->m_bWasDisconnected && pState->m_DisconnectStopwatch.f_GetTime() >= DisconnectTimeout)
 					{
 						if (!Promise.f_IsSet())
-							Promise.f_SetException(DErrorInstance(_DisconnectedError));
+							Promise.f_SetException(DErrorInstance(_KnownHostsTimeoutError));
 						mp_OnAppUpdateInfoChange.f_Remove(pOnAppUpdateInfoChangeWeak);
 					}
 					co_return {};
