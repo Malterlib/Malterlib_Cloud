@@ -243,6 +243,7 @@ namespace NMib::NCloud
 			NStorage::TCOptional<bool> m_AutoStart;
 			NStorage::TCOptional<NContainer::TCVector<NStr::CStr>> m_OSDependencies; /// Supplements the agent application's OS dependencies.
 
+			NStorage::TCOptional<NStr::CStr> m_ContainerRuntime; /// Empty selects the host platform's default runtime.
 			NStorage::TCOptional<NStr::CStr> m_ContainerImage;
 			NStorage::TCOptional<NStr::CStr> m_ContainerNetwork;
 			NStorage::TCOptional<NContainer::TCMap<NStr::CStr, NStr::CStr>> m_ContainerExtraMounts;
@@ -256,7 +257,7 @@ namespace NMib::NCloud
 			NStorage::TCOptional<NStr::CStr> m_VMBackend; /// Empty selects the host platform's default VM backend.
 			NStorage::TCOptional<uint32> m_VMCPUCount;
 			NStorage::TCOptional<uint64> m_VMMemoryMB;
-			NStorage::TCOptional<uint64> m_VMDataDiskGB;  /// Initial size of the VM data disk. Zero selects the default.
+			NStorage::TCOptional<uint64> m_VMDataDiskGB;  /// Initial size of the VM data disk or Colima storage image. Zero selects the default.
 		};
 
 		struct CEnvironmentInfo
@@ -276,6 +277,7 @@ namespace NMib::NCloud
 			bool m_bAutoStart = true;
 			NContainer::TCVector<NStr::CStr> m_OSDependencies;
 
+			NStr::CStr m_ContainerRuntime;
 			NStr::CStr m_ContainerImage;
 			NStr::CStr m_ContainerNetwork;
 			NContainer::TCMap<NStr::CStr, NStr::CStr> m_ContainerExtraMounts;

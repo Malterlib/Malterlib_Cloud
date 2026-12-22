@@ -220,6 +220,7 @@ namespace NMib::NCloud
 		Return["AgentApplication"] = fg_ToJson(m_AgentApplication);
 		Return["ParentApplication"] = fg_ToJson(m_ParentApplication);
 		Return["bAutoStart"] = fg_ToJson(m_bAutoStart);
+		Return["ContainerRuntime"] = fg_ToJson(m_ContainerRuntime);
 		Return["ContainerImage"] = fg_ToJson(m_ContainerImage);
 		Return["ContainerNetwork"] = fg_ToJson(m_ContainerNetwork);
 		Return["ContainerExtraMounts"] = fg_ToJson(m_ContainerExtraMounts);

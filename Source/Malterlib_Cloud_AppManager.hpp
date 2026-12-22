@@ -217,6 +217,7 @@ namespace NMib::NCloud
 		_Stream % m_ParentApplication;
 		_Stream % m_AutoStart;
 
+		_Stream % m_ContainerRuntime;
 		_Stream % m_ContainerImage;
 		_Stream % m_ContainerNetwork;
 		_Stream % m_ContainerExtraMounts;
@@ -247,6 +248,7 @@ namespace NMib::NCloud
 		_Stream % m_ParentApplication;
 		_Stream % m_bAutoStart;
 
+		_Stream % m_ContainerRuntime;
 		_Stream % m_ContainerImage;
 		_Stream % m_ContainerNetwork;
 		_Stream % m_ContainerExtraMounts;

@@ -83,6 +83,21 @@ namespace NMib::NCloud::NAppManager
 				"Use --environment-stop to block automatic starts until an explicit start or restart."
 			}
 		;
+		auto SettingsOption_ContainerRuntime = "ContainerRuntime?"_o=
+			{
+				"Names"_o= _o["--container-runtime"]
+#ifdef DPlatformFamily_macOS
+				, "Type"_o= COneOf{"AppleContainer", "Colima"}
+				, "Default"_o= "AppleContainer"
+#else
+				, "Type"_o= COneOf{"Docker"}
+				, "Default"_o= "Docker"
+#endif
+				, "Description"_o= "Container runtime. 'AppleContainer' requires Apple silicon and macOS 26 or later.\n"
+				"If AppManager manages the Apple container service as root, restart AppManager after upgrading the tools to load the new service.\n"
+				"'Colima' runs Docker containers in a shared VM."
+			}
+		;
 		auto SettingsOption_ContainerImage = "ContainerImage?"_o=
 			{
 				"Names"_o= _o["--container-image"]
@@ -96,10 +111,10 @@ namespace NMib::NCloud::NAppManager
 				"Names"_o= _o["--container-network"]
 				, "Type"_o= ""
 				, "Default"_o= ""
-				, "Description"_o= "The container network mode.\n"
-				"Leave empty to use the container runtime's default network, which is shared with the containers of other environments and\n"
-				"reaches host services as the runtime allows, as bridge and default do.\n"
-				"Other networks than bridge, none and default, like host, container:<Name> or a named network, need the\n"
+				, "Description"_o= "Network mode for the container.\n"
+				"Leave empty to use the runtime's default network, which can be shared by other containers.\n"
+				"Host reachability depends on the runtime and network. Use none only on Linux, where the agent connects through a Unix socket.\n"
+				"Modes other than bridge, none and default, including named networks, require\n"
 				"AppManager/EnvironmentHostAccess permission."
 			}
 		;
@@ -110,9 +125,10 @@ namespace NMib::NCloud::NAppManager
 				{
 					"*"_o= ""
 				}
-				, "Description"_o= "Additional bind mounts for the environment beyond its agent and data storage.\n"
-				"Maps host paths to paths inside the environment. Needs the AppManager/EnvironmentHostAccess permission.\n"
-				"Example: '{\"/opt/Data\": \"/opt/Data\"}'\n"
+				, "Description"_o= "Bind additional host paths into the container.\n"
+				"Map each host path to its destination in the container. Requires AppManager/EnvironmentHostAccess.\n"
+				"For Colima, use existing directories accessible to the account running the VM.\n"
+				"For example, pass '{\"/opt/Data\": \"/opt/Data\"}'.\n"
 			}
 		;
 		auto SettingsOption_ContainerReadOnly = "ContainerReadOnly?"_o=
@@ -152,7 +168,8 @@ namespace NMib::NCloud::NAppManager
 				"Names"_o= _o["--memory-limit"]
 				, "Type"_o= 0
 				, "Default"_o= 0
-				, "Description"_o= "Memory limit in megabytes for a container environment. Set to 0 for no limit."
+				, "Description"_o= "Container memory limit in MiB. Use 0 to omit the limit and let the runtime choose its default.\n"
+				"For Colima, this limit applies to the container inside the shared VM."
 			}
 		;
 		auto SettingsOption_CPULimit = "CPULimit?"_o=
@@ -160,7 +177,8 @@ namespace NMib::NCloud::NAppManager
 				"Names"_o= _o["--cpu-limit"]
 				, "Type"_o= 0.0
 				, "Default"_o= 0.0
-				, "Description"_o= "Number of CPUs a container environment may use. Set to 0 for no limit."
+				, "Description"_o= "Container CPU limit. Use 0 to let the runtime choose its default.\n"
+				"The Apple container runtime requires a whole number."
 			}
 		;
 		auto SettingsOption_VMImage = "VMImage?"_o=
@@ -189,9 +207,9 @@ namespace NMib::NCloud::NAppManager
 				"Names"_o= _o["--vm-data-disk-size"]
 				, "Type"_o= 0
 				, "Default"_o= 0
-				, "Description"_o= "Logical size in gigabytes of the persistent data disk holding the application\n"
-				"storage of the VM environment. The disk image is created sparse on the first\n"
-				"start and keeps its size afterwards; set to 0 to use the default of 64."
+				, "Description"_o= "Logical capacity in GiB of the persistent application data disk\n"
+				"for a VM or Colima environment. AppManager creates a sparse image on first use\n"
+				"and keeps its size on later starts. Use 0 for the default of 64 GiB."
 			}
 		;
 
@@ -222,6 +240,7 @@ namespace NMib::NCloud::NAppManager
 						, SettingsOption_AgentApplication
 						, fg_ParentApplicationOption()
 						, SettingsOption_AutoStart
+						, SettingsOption_ContainerRuntime
 						, SettingsOption_ContainerImage
 						, SettingsOption_ContainerNetwork
 						, SettingsOption_ContainerExtraMounts
@@ -255,6 +274,7 @@ namespace NMib::NCloud::NAppManager
 						, fStripDefault(SettingsOption_AgentApplication)
 						, fStripDefault(fg_ParentApplicationOption())
 						, fStripDefault(SettingsOption_AutoStart)
+						, fStripDefault(SettingsOption_ContainerRuntime)
 						, fStripDefault(SettingsOption_ContainerImage)
 						, fStripDefault(SettingsOption_ContainerNetwork)
 						, fStripDefault(SettingsOption_ContainerExtraMounts)
@@ -294,12 +314,9 @@ namespace NMib::NCloud::NAppManager
 						{
 							"Names"_o= _o["--delete-application-data"]
 							, "Default"_o= false
-							, "Description"_o= "Delete the storage of the environment, with the application data of a container or VM environment and the\n"
-							"files that removed applications kept there. Without it the storage is kept, and an environment added later\n"
-							"with the same name and parent application uses it. The VM image bundle, with the system\n"
-							"disk the guest wrote, is kept either way. The container of a container environment is removed either way, with\n"
-							"the changes in its file system outside the storage, like installed OS updates. Docker keeps the volumes that\n"
-							"its image declares either way."
+							, "Description"_o= "Delete the environment's persistent storage.\n"
+							"This also deletes application data left by an earlier environment with the same name, parent and type, and the same runtime for containers.\n"
+							"Removing the container also discards its writable layer. AppManager keeps the VM image bundle and guest system disk."
 						}
 					}
 				}
@@ -512,6 +529,45 @@ namespace NMib::NCloud::NAppManager
 				, [](CEJsonSorted &&_Params, CDistributedAppCommandLineClient &_CommandLineClient) -> uint32
 				{
 					return fg_RunVMWindowHost(_Params["Config"].f_String());
+				}
+			)
+		;
+
+		o_Section.f_RegisterCommand
+			(
+				{
+					"Names"_o= _o["--colima-settings"]
+					, "Description"_o= "Show or change the configured CPU count, memory and disk size for the shared Colima VM.\n"
+					"Applying changes can restart active environments. Settings can remain pending until a later start or pull."
+					, "Options"_o=
+					{
+						"CPUCount?"_o=
+						{
+							"Names"_o= _o["--cpu-count"]
+							, "Type"_o= 0
+							, "Default"_o= -1
+							, "Description"_o= "Virtual CPUs for the shared Colima VM. Use 0 for the default."
+						}
+						, "MemoryMB?"_o=
+						{
+							"Names"_o= _o["--memory"]
+							, "Type"_o= 0
+							, "Default"_o= -1
+							, "Description"_o= "Memory in MiB for the shared Colima VM. Use 0 for the default."
+						}
+						, "DiskGB?"_o=
+						{
+							"Names"_o= _o["--disk-size"]
+							, "Type"_o= 0
+							, "Default"_o= -1
+							, "Description"_o= "Disk capacity in GiB for the shared Colima VM. You can increase the size.\n"
+							"Use 0 for the default when creating the VM or to keep the current size of an existing disk."
+						}
+					}
+				}
+				, [this](CEJsonSorted &&_Params, NStorage::TCSharedPointer<CCommandLineControl> &&_pCommandLine)
+				{
+					return fp_CommandLine_ColimaSettings(fg_Move(_Params), fg_Move(_pCommandLine));
 				}
 			)
 		;

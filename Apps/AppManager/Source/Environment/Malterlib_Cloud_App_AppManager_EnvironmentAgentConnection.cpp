@@ -127,6 +127,10 @@ namespace NMib::NCloud::NAppManager
 		if (Traits.m_bHasContainer && fg_AppManager_ContainerSharesHostName(Settings.m_ContainerExtraArguments, Settings.m_ContainerNetwork))
 			return {};
 
+		// The Apple runtime names the guest after the container. Its default capabilities do not allow the agent to change that name.
+		if (Traits.m_bHasContainer && f_GetContainerRuntime(_Environment).f_IsAppleContainer())
+			return {};
+
 		// Set the container hostname at creation. Exclude it from the reuse comparison so a computer rename does not force recreation. A VM
 		// agent reads its name at daemon startup.
 		try
@@ -336,6 +340,12 @@ namespace NMib::NCloud::NAppManager
 
 		if (!_pEnvironment->m_bStopping && bWasStarted)
 			_pEnvironment->f_SetStatus("Agent disconnected", CAppManagerInterface::EStatusSeverity_Error);
+
+		// Check the Colima VM on its next runtime use because it can exit along with an agent.
+		if (!_pEnvironment->m_bStopping && f_UsesColimaSystem(_pEnvironment))
+			mp_ColimaSystem(&CColimaSystemActor::f_CheckAtNextUse) > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to request a check of the colima system");
+
+		f_OnEnvironmentAgentLost(_pEnvironment, "Environment '{}' agent disconnected"_f << _pEnvironment->m_Name);
 
 		TCVector<TCSharedPointer<CApplication>> RelaunchApplications;
 		for (auto &pApplication : mp_pThis->mp_Applications)

@@ -23,6 +23,7 @@ namespace NMib::NCloud::NAppManager
 		, EEnvironmentSetting_VMCPUCount              = DMibBit(7)
 		, EEnvironmentSetting_VMMemoryMB              = DMibBit(8)
 		, EEnvironmentSetting_VMDataDiskGB            = DMibBit(9)
+		, EEnvironmentSetting_ContainerRuntime        = DMibBit(10)
 		, EEnvironmentSetting_ContainerImage          = DMibBit(11)
 		, EEnvironmentSetting_ContainerNetwork        = DMibBit(12)
 		, EEnvironmentSetting_ContainerExtraMounts    = DMibBit(13)
@@ -64,6 +65,7 @@ namespace NMib::NCloud::NAppManager
 		CStr m_AgentApplication;
 		CStr m_ParentApplication; /// Stores the environment under this application's directory, which can be encrypted.
 
+		CStr m_ContainerRuntime;
 		CStr m_ContainerImage;
 		CStr m_ContainerNetwork;
 		TCMap<CStr, CStr> m_ContainerExtraMounts;
@@ -77,7 +79,7 @@ namespace NMib::NCloud::NAppManager
 		CStr m_VMBackend;
 		uint32 m_VMCPUCount = 0;
 		uint64 m_VMMemoryMB = 0;
-		uint64 m_VMDataDiskGB = 0; /// Initial size of the VM data disk. Zero selects the default.
+		uint64 m_VMDataDiskGB = 0; /// Initial size of the VM data disk or Colima storage image. Zero selects the default.
 
 		bool m_bAutoStart = true;
 

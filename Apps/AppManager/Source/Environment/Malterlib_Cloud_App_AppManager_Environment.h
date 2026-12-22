@@ -72,6 +72,8 @@ namespace NMib::NCloud::NAppManager
 		bool m_bStoppedManually = false;
 		bool m_bDataRemovalStarted = false; /// Saved before deleting data so a partly deleted environment cannot start.
 
+		uint32 m_ListenPort = 0;
+
 		CEnvironmentInstanceState m_InstanceState;
 		TCActor<CEnvironmentActor> m_Actor;
 		umint m_iInstance = 0;    /// Instance number used to discard events from older actors.

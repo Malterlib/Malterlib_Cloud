@@ -25,6 +25,7 @@ namespace NMib::NCloud::NAppManager
 
 		TCFuture<CPreparedEnvironment> f_Prepare(CEnvironmentAgentParams _Agent) override;
 		TCFuture<void> f_Launch() override;
+		TCFuture<CEnvironmentAgentSetup> f_SetupAgent() override;
 
 	protected:
 		void fp_AbortStart() override;
@@ -40,6 +41,7 @@ namespace NMib::NCloud::NAppManager
 		TCActor<CContainerActor> const mp_Container;
 		CEnvironmentAgentProcess mp_AgentProcess;
 		TCVector<CStr> mp_ClientArguments;
+		bool mp_bCreatesContainer = false; /// Use the longer AppleContainer connection timeout when creating a container.
 		NWeb::NHTTP::CUrl mp_AgentAddress;
 	};
 }

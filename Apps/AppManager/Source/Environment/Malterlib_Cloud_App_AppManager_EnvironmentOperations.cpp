@@ -103,11 +103,42 @@ namespace NMib::NCloud::NAppManager
 		co_return {};
 	}
 
-	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_ReplaceContainerAfterPull(TCSharedPointer<CEnvironment> _pEnvironment)
+	// Reject a pull result if the runtime changed while the pull waited. The downloaded image belongs to the original runtime.
+	CStr CAppManagerActor::CEnvironmentManager::fsp_CheckPullRuntime(CEnvironment const &_Environment, CEnvironmentSettings const &_PullSettings)
 	{
+		if ((_Environment.m_Settings.f_ChangedSettings(_PullSettings) & EEnvironmentSetting_ContainerRuntime) == EEnvironmentSetting_None)
+			return {};
+
+		return fg_Format("The container runtime of environment '{}' changed during the pull. Pull it again.", _Environment.m_Name);
+	}
+
+	CStr CAppManagerActor::CEnvironmentManager::fp_CheckEnvironmentPull(TCSharedPointer<CEnvironment> const &_pEnvironment, CEnvironmentSettings const &_PullSettings)
+	{
+		// Refuse a pull during a Colima settings batch because acquiring a use can apply VM settings before the stop pass finishes.
+		if (m_nColimaSettingsBatches && f_UsesColimaSystem(_pEnvironment))
+			return fg_Format("The colima settings are being applied. Pull environment '{}' again when they are.", _pEnvironment->m_Name);
+
+		return fsp_CheckPullRuntime(*_pEnvironment, _PullSettings);
+	}
+
+	auto CAppManagerActor::CEnvironmentManager::fp_ReplaceContainerAfterPull
+		(
+			TCSharedPointer<CEnvironment> _pEnvironment
+			, fp64 _GuestDeferralsEnd
+			, TCSharedPointer<CFileApplyClosure> _pFileApplyClosure
+		)
+		-> TCFuture<void>
+	{
+		co_await (fp_WaitForEnvironmentIdle(_pEnvironment, _GuestDeferralsEnd, false, _pFileApplyClosure) % "Failed to wait for the environment applications");
+		if (_pEnvironment->m_bDeleted)
+			co_return DMibErrorInstance("The environment was removed");
+
 		co_await (fp_StopEnvironmentInternal(_pEnvironment) % "Failed to stop environment");
 
-		co_await fp_RemoveEnvironmentContainer(_pEnvironment);
+		{
+			auto ContainerSystemUse = co_await fp_EnsureContainerSystem(_pEnvironment);
+			co_await fp_RemoveEnvironmentContainer(_pEnvironment);
+		}
 
 		_pEnvironment->m_InstanceState.m_ContainerFingerprint = {};
 		_pEnvironment->m_InstanceState.m_ContainerMounts.f_Clear();
@@ -150,11 +181,25 @@ namespace NMib::NCloud::NAppManager
 		if (!pEnvironment->m_Settings.f_Traits().m_bHasImagePull)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' is not a container environment", _Name));
 
-		// A failed image pull must leave the existing container in place. An image changed in the settings during the pull recreates the
-		// container at its next start anyway, so the replacement doesn't check that the pulled image is still the configured one.
-		co_await (fp_GetContainer(*pEnvironment)(&CContainerActor::f_PullImage) % "Failed to pull environment image" % Auditor);
+		auto PullRuntimeSettings = pEnvironment->m_Settings;
+		if (CStr Error = fp_CheckEnvironmentPull(pEnvironment, PullRuntimeSettings); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
 
-		// The idle waits share one guest deadline, which closes the file applies from that time also between the waits and during the stop.
+		CStr PulledImage;
+
+		// Limit each Colima use to runtime commands. Holding it through an idle wait or environment stop could block a VM restart those
+		// operations need.
+		{
+			auto ContainerSystemUse = co_await (fp_EnsureContainerSystem(pEnvironment, true) % "Failed to start the container system" % Auditor);
+
+			if (CStr Error = fp_CheckEnvironmentPull(pEnvironment, PullRuntimeSettings); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
+
+			// Runtime acquisition can restart Colima and replace the old container independently of this pull.
+			PulledImage = pEnvironment->m_Settings.m_ContainerImage;
+			co_await (fp_GetContainer(*pEnvironment)(&CContainerActor::f_PullImage) % "Failed to pull environment image" % Auditor);
+		}
+
 		fp64 GuestDeferralsEnd = CAppManagerGuestDeferral::fs_Now() + CAppManagerGuestDeferral::mc_LimitSeconds;
 		TCSharedPointer<CFileApplyClosure> pFileApplyClosure = fg_Construct();
 		pFileApplyClosure->m_Deadline = GuestDeferralsEnd;
@@ -173,24 +218,45 @@ namespace NMib::NCloud::NAppManager
 		// Release update admission before restoring the environment.
 		auto UpdateAdmissionClosed = co_await
 			(
-				fp_CloseUpdateAdmissionWhenIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor
+				fp_CloseUpdateAdmissionWhenIdle(pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor
 			)
 		;
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
-		// Read the running state after the image pull because a start or stop may have occurred while the pull was suspended. An environment that an
-		// --environment-restart stopped counts as started: its start fails while the replacement runs, so the replacement starts it.
-		bool bWasStarted = pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_nRestartsPending;
+		bool bWasStarted = false;
+		{
+			if (CStr Error = fp_CheckEnvironmentPull(pEnvironment, PullRuntimeSettings); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
 
-		// Reserve replacement by name before suspending so another removal cannot delete a new container under the same name.
-		if (pEnvironment->m_bReplacingContainerAfterPull)
-			co_return Auditor.f_Exception(fg_Format("Environment '{}' is already being replaced after a pull", _Name));
+			auto ContainerSystemUse = co_await (fp_EnsureContainerSystem(pEnvironment, true) % "Failed to start the container system" % Auditor);
+			if (pEnvironment->m_bDeleted)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
-		if (pEnvironment->m_bRemoving)
-			co_return Auditor.f_Exception(fg_Format("Environment '{}' is being removed", _Name));
+			if (CStr Error = fp_CheckEnvironmentPull(pEnvironment, PullRuntimeSettings); !Error.f_IsEmpty())
+				co_return Auditor.f_Exception(Error);
 
-		pEnvironment->m_bReplacingContainerAfterPull = true;
+			// Record the state after the pull. Count a pending restart or batch restoration so this replacement can restore an environment
+			// those operations leave to it.
+			bWasStarted = pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_bSettingsRestartPending || pEnvironment->m_nRestartsPending;
+
+			// Reserve replacement by name before suspending so another removal cannot delete a new container under the same name.
+			if (pEnvironment->m_bReplacingContainerAfterPull)
+				co_return Auditor.f_Exception(fg_Format("A pull is already replacing the container for environment '{}'", _Name));
+
+			if (pEnvironment->m_bRemoving)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' is being removed", _Name));
+
+			pEnvironment->m_bReplacingContainerAfterPull = true;
+		}
+
+		// The restart within this command can reuse the image just pulled if the image reference still matches.
+		pEnvironment->m_JustPulledImage = PulledImage;
+		auto ClearJustPulledImage = g_OnScopeExit / [pEnvironment]
+			{
+				pEnvironment->m_JustPulledImage = {};
+			}
+		;
 
 		TCAsyncResult<void> ReplaceResult;
 		{
@@ -200,7 +266,7 @@ namespace NMib::NCloud::NAppManager
 				}
 			;
 
-			ReplaceResult = co_await fp_ReplaceContainerAfterPull(pEnvironment).f_Wrap();
+			ReplaceResult = co_await fp_ReplaceContainerAfterPull(pEnvironment, GuestDeferralsEnd, pFileApplyClosure).f_Wrap();
 			if (!ReplaceResult && pEnvironment->m_bDeleted)
 				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 		}
@@ -230,6 +296,9 @@ namespace NMib::NCloud::NAppManager
 
 		if (!ReplaceResult)
 			co_return Auditor.f_Exception("Failed to replace the container: {}"_f << ReplaceResult.f_GetExceptionStr());
+
+		if (CStr Error = fsp_CheckPullRuntime(*pEnvironment, PullRuntimeSettings); !Error.f_IsEmpty())
+			co_return Auditor.f_Exception(Error);
 
 		Auditor.f_Info(fg_Format("Pulled the image for environment '{}'", _Name));
 
@@ -296,13 +365,13 @@ namespace NMib::NCloud::NAppManager
 		;
 
 		pFileApplyClosure->f_AddEnvironment(pEnvironment);
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
 
 		// Wait again after closing update admission to catch work admitted before the first wait resumed. A superseding start releases the
 		// closure immediately.
 		pFileApplyClosure->f_CloseUpdateAdmission();
 
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
@@ -327,7 +396,7 @@ namespace NMib::NCloud::NAppManager
 		co_await (fp_SetEnvironmentStoppedManually(pEnvironment, true) % "Failed to save environment state" % Auditor);
 
 		// Check idle state after saving because work started during the save can still need to finish.
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
@@ -395,7 +464,7 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
+		co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
 		if (pEnvironment->m_bDeleted)
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
@@ -438,7 +507,7 @@ namespace NMib::NCloud::NAppManager
 			// manual stop supersedes the restart.
 			pFileApplyClosure->f_CloseUpdateAdmission();
 
-			co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
+			co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
 			if (pEnvironment->m_bDeleted)
 				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 
@@ -468,7 +537,7 @@ namespace NMib::NCloud::NAppManager
 
 			co_await (fp_SetEnvironmentStoppedManually(pEnvironment, false) % "Failed to save environment state" % Auditor);
 
-			co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
+			co_await (fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure) % "Failed to wait for the environment applications" % Auditor);
 			if (pEnvironment->m_bDeleted)
 				co_return Auditor.f_Exception(fg_Format("Environment '{}' was removed", _Name));
 

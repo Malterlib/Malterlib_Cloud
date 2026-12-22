@@ -89,6 +89,8 @@ namespace NMib::NCloud::NAppManager
 		// Stopping patching releases the package manager so an application update waiting for it can finish shutting down.
 		mp_pHostMonitor->f_EndPatching();
 
+		mp_pEnvironmentManager->f_EndColimaWaitsAtShutdown();
+
 		mp_Shutdown.f_AbortWork();
 
 		for (auto &pApplication : mp_Applications)

@@ -50,9 +50,6 @@ namespace NMib::NCloud::NAppManager
 
 		mp_PauseReportingForSecondsAtShutdown = mp_State.m_ConfigDatabase.m_Data.f_GetMemberValue("PauseReportingForSecondsAtShutdown", mp_PauseReportingForSecondsAtShutdown).f_Float();
 
-		if (auto *pUserNameTransform = mp_State.m_ConfigDatabase.m_Data.f_GetMember("UserGroupNameTransform"))
-			mp_pUniqueUserGroup->m_UserGroupNameTransform = pUserNameTransform->f_String();
-
 		if (auto *pPendingSelfUpdateProcess = mp_State.m_StateDatabase.m_Data.f_GetMember("PendingSelfUpdateProcess"))
 		{
 			PendingSelfUpdate = fsp_PendingSelfUpdateFromRecord(*pPendingSelfUpdateProcess);

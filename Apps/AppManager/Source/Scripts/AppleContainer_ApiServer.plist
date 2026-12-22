@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright © Unbroken AB -->
+<!-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception -->
+
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.apple.container.apiserver</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@ApiServer@</string>
+		<string>start</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>CONTAINER_APP_ROOT</key>
+		<string>@AppRoot@</string>
+		<key>CONTAINER_INSTALL_ROOT</key>
+		<string>@InstallRoot@</string>
+		<key>CONTAINER_LOG_ROOT</key>
+		<string>@LogRoot@</string>
+	</dict>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.container.apiserver</key>
+		<true/>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>LimitLoadToSessionType</key>
+	<array>
+		<string>Aqua</string>
+		<string>Background</string>
+		<string>System</string>
+	</array>
+</dict>
+</plist>

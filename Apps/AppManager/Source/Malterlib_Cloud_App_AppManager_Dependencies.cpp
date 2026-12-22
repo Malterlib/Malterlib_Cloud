@@ -353,7 +353,7 @@ namespace NMib::NCloud::NAppManager
 		{
 			auto *pEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(Application.m_Settings.m_LaunchEnvironment);
 
-			// Let the settings batch restore this environment after it stopped the others.
+			// Let the settings batch restore this environment. A competing start can apply VM settings before the remaining stops finish.
 			if (pEnvironment && mp_pEnvironmentManager->f_EnvironmentWaitsForSettingsRestart(*pEnvironment) && !(*pEnvironment)->f_IsStarted() && !(*pEnvironment)->m_bStarting)
 			{
 				fp_SetAppLaunchStatus

@@ -61,6 +61,12 @@ namespace NMib::NCloud::NAppManager
 			m_bAutoStart = pValue->f_Boolean();
 		}
 
+		if (auto *pValue = _Params.f_GetMember("ContainerRuntime"))
+		{
+			o_ChangedSettings |= EEnvironmentSetting_ContainerRuntime;
+			m_ContainerRuntime = pValue->f_String();
+		}
+
 		if (auto *pValue = _Params.f_GetMember("ContainerImage"))
 		{
 			o_ChangedSettings |= EEnvironmentSetting_ContainerImage;
@@ -164,6 +170,8 @@ namespace NMib::NCloud::NAppManager
 			m_ParentApplication = _Source.m_ParentApplication;
 		if (_ChangedSettings & EEnvironmentSetting_AutoStart)
 			m_bAutoStart = _Source.m_bAutoStart;
+		if (_ChangedSettings & EEnvironmentSetting_ContainerRuntime)
+			m_ContainerRuntime = _Source.m_ContainerRuntime;
 		if (_ChangedSettings & EEnvironmentSetting_ContainerImage)
 			m_ContainerImage = _Source.m_ContainerImage;
 		if (_ChangedSettings & EEnvironmentSetting_ContainerNetwork)
@@ -213,6 +221,11 @@ namespace NMib::NCloud::NAppManager
 		{
 			m_bAutoStart = *_Settings.m_AutoStart;
 			o_ChangedSettings |= EEnvironmentSetting_AutoStart;
+		}
+		if (_Settings.m_ContainerRuntime)
+		{
+			m_ContainerRuntime = *_Settings.m_ContainerRuntime;
+			o_ChangedSettings |= EEnvironmentSetting_ContainerRuntime;
 		}
 		if (_Settings.m_ContainerImage)
 		{
@@ -292,6 +305,20 @@ namespace NMib::NCloud::NAppManager
 			ChangedSettings |= EEnvironmentSetting_ParentApplication;
 		if (m_bAutoStart != _Other.m_bAutoStart)
 			ChangedSettings |= EEnvironmentSetting_AutoStart;
+		// Treat an empty runtime and the explicit platform default the same during settings comparison.
+		auto fEffectiveRuntime = [](CStr const &_Runtime) -> CStr
+			{
+				if (!_Runtime.f_IsEmpty())
+					return _Runtime;
+#ifdef DPlatformFamily_macOS
+				return "AppleContainer";
+#else
+				return "Docker";
+#endif
+			}
+		;
+		if (fEffectiveRuntime(m_ContainerRuntime) != fEffectiveRuntime(_Other.m_ContainerRuntime))
+			ChangedSettings |= EEnvironmentSetting_ContainerRuntime;
 		if (m_ContainerImage != _Other.m_ContainerImage)
 			ChangedSettings |= EEnvironmentSetting_ContainerImage;
 		if (m_ContainerNetwork != _Other.m_ContainerNetwork)
@@ -368,6 +395,20 @@ namespace NMib::NCloud::NAppManager
 		if (m_Type > CAppManagerInterface::EEnvironmentType_Container)
 			return fError("Unknown environment type");
 
+		constexpr fp64 c_MaxCPULimit = 1000000.0;
+		if (!(m_CPULimit >= 0.0) || m_CPULimit > c_MaxCPULimit)
+			return fError("The CPU limit is out of range");
+
+		{
+#ifdef DPlatformFamily_macOS
+			bool bKnownRuntime = m_ContainerRuntime.f_IsEmpty() || m_ContainerRuntime == "AppleContainer" || m_ContainerRuntime == "Colima";
+#else
+			bool bKnownRuntime = m_ContainerRuntime.f_IsEmpty() || m_ContainerRuntime == "Docker";
+#endif
+			if (!bKnownRuntime)
+				return fError(fg_Format("'{}' is not a supported container runtime on this host", m_ContainerRuntime));
+		}
+
 		if (m_Type == CAppManagerInterface::EEnvironmentType_Container)
 		{
 			if (m_ContainerImage.f_IsEmpty())
@@ -376,6 +417,7 @@ namespace NMib::NCloud::NAppManager
 				return fError(fg_Format("'{}' is not a valid container image", m_ContainerImage));
 			else if (!m_VMImage.f_IsEmpty())
 				return fError("For container environments you cannot specify a VM image");
+
 			// The runtimes resolve relative paths in different directories, so the checks that protect encrypted storage could not compare them
 			for (auto &Mount : m_ContainerExtraMounts)
 			{
@@ -401,6 +443,20 @@ namespace NMib::NCloud::NAppManager
 						return fError(fg_Format("The path '{}' in the container belongs to the AppManager, so extra mounts cannot use it", Mount));
 				}
 			}
+
+			bool bAppleContainer = m_ContainerRuntime == "AppleContainer";
+#ifdef DPlatformFamily_macOS
+			if (m_ContainerNetwork == "none")
+				return fError("The agents of containers on this host reach the AppManager over the network, so the network mode none is only for Linux");
+
+			bAppleContainer = bAppleContainer || m_ContainerRuntime.f_IsEmpty();
+#endif
+			if (bAppleContainer && m_CPULimit.f_Fraction() != 0.0)
+				return fError("The Apple container runtime only allocates a whole number of CPUs");
+
+			// An Apple container volume is outside the parent application's storage.
+			if (bAppleContainer && !m_ParentApplication.f_IsEmpty())
+				return fError("Environments with a parent application need the Colima container runtime on this host");
 		}
 		else if (m_bContainerReadOnly || !m_ContainerNetwork.f_IsEmpty())
 			return fError("The container network and the read-only root filesystem only apply to container environments");

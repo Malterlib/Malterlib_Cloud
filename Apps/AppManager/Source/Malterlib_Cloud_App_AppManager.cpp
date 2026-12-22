@@ -402,10 +402,24 @@ namespace NMib::NCloud::NAppManager
 				}
 			)
 		;
+
+		mp_pEnvironmentManager->f_CreateContainerSystems();
 	}
 
 	TCFuture<void> CAppManagerActor::fp_StartApp(NEncoding::CEJsonSorted const _Params)
 	{
+		if (auto *pUserNameTransform = mp_State.m_ConfigDatabase.m_Data.f_GetMember("UserGroupNameTransform"))
+		{
+			if (!pUserNameTransform->f_IsString())
+			{
+				CExceptionPointer pException = DMibErrorInstance("UserGroupNameTransform in the configuration must be a string");
+				fp_InitialStartupFailed(pException);
+				co_return pException;
+			}
+
+			mp_pUniqueUserGroup->m_UserGroupNameTransform = pUserNameTransform->f_String();
+		}
+
 		fp_CreateSystemActors();
 
 		CStr Environment = mp_State.m_ConfigDatabase.m_Data.f_GetMemberValue("Environment", "").f_String();

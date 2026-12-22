@@ -295,7 +295,7 @@ namespace NMib::NCloud::NAppManager
 		pFileApplyClosure->m_bAbortsStarts = true;
 
 		// Release the stop closure before the window session accepts updates.
-		auto UpdateAdmissionClosed = co_await fp_CloseUpdateAdmissionWhenIdle(_pEnvironment, GuestDeferralsEnd, pFileApplyClosure);
+		auto UpdateAdmissionClosed = co_await fp_CloseUpdateAdmissionWhenIdle(_pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure);
 
 		co_await fp_StopEnvironmentInternal(_pEnvironment);
 

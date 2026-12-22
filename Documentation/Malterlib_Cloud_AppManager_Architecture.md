@@ -18,11 +18,7 @@ The AppManager sources are under `Apps/AppManager/Source`.
 | `EnvironmentTypes` | Instance actors and shared container runtimes |
 | `Scripts` | Embedded scripts and runtime configuration templates |
 
-| Actor | Does |
-| --- | --- |
-| `CEnvironmentActor` | One start of an environment. `CLocalEnvironmentActor`, `CContainerEnvironmentActor` and `CVMEnvironmentActor` implement it |
-| `COSDependencyInstallerActor` | Installs OS packages, and gives turns to use the package manager |
-| `CProcessLauncherActor` | Runs commands, so that a shutdown can end them |
+Use `CEnvironmentSettings::f_Traits` when behavior depends on an environment property such as guest-managed storage.
 
 ## Instance and runtime lifetime
 
@@ -30,43 +26,22 @@ The manager creates an instance actor with the settings from that start. It chec
 preparation and before calling `f_Launch`. Save the container launch ID and ticket-request token before creation so a
 container that survives AppManager can reconnect using those values.
 
-| Directory | Contents |
-| --- | --- |
-| `Apps/AppManager/Source` | Applications, updates, the command line, the remote interfaces and the parts that aren't about environments |
-| `Environment` | `CEnvironmentManager`, with one file for each concern, such as starting, stopping or removing environments |
-| `EnvironmentTypes` | The environment actors and what they need |
-| `EnvironmentAgent` | `CEnvironmentAgentRole` |
-| `Scripts` | The scripts for environments and OS packages, which are embedded in the executable. They take their values as arguments, except the password of `VMAgent_SSHAskPass.sh`, which is in its environment, and the connect settings of `VMAgent_Install.sh`, which hold a ticket and are a staged file |
+`CContainerEnvironmentActor` represents one instance. `CContainerActor` can address a container that outlives that instance.
+Keep a Colima runtime use during startup, including a stop before reattaching a reused container. Release a use before
+waiting for a separate start or idle check that can depend on a VM restart. The restart's stop pass runs without acquiring
+a use because the restart waits for that pass.
 
 A command-line window client owns the VM it boots. Reserve the bundle through the handoff so another start cannot use it
 concurrently. Direct host-side force-stop requires an instance AppManager owns.
 
-For every start, `CEnvironmentManager` installs the agent files, and adds the listen address if the environment runs in a guest. It then
-creates an environment actor with the settings that the environment has at that point, and destroys the actor when the instance is
-stopped. It calls the actor in this order, and saves the state that the actor returns before it goes on:
+## Work admission and shutdown
 
-1. `f_Prepare` refuses a start that can't work, and prepares the storage and the instance.
-2. `f_Launch` starts the process, container or virtual machine.
-3. `f_SetupAgent`, unless the agent has connected by then, installs the agent in a virtual machine, and tells how long to wait for the
-   agent to connect.
-
-What depends only on the settings of an environment, such as whether its applications run in a guest, comes from
-`CEnvironmentSettings::f_Traits`. Use the traits instead of testing the type.
-
-## Rules to Keep
-
-- `CEnvironmentManager` alone owns the lifecycle flags of an environment. The actors report events to it.
-- Host work that an environment must wait for, such as installs, file applies and scripts, holds a `CEnvironmentLease` for as long as it
-  runs. Taking the lease and checking that the environment admits the work happen in the same actor turn. The waits also cover
-  applications in progress, agent updates and agent configurations, which the environment tracks itself.
-- A check that must still hold when the next statement runs belongs in a plain function. The result of a coroutine that suspended
-  resumes its caller through the actor queue, so other calls can run in between.
-- The launch ID and ticket of a container are saved before the container is created, since a container that outlives the AppManager can
-  reconnect only with them.
-- Data removal is recorded before anything is deleted, so an environment with partly deleted data doesn't start.
-- Everything that can take time must end at shutdown, which has 90 seconds in total. Launch commands through the
-  `CProcessLauncherActor` that `CShutdownController::f_Launcher` returns, and register other work with the `f_RegisterAbort` or
-  `f_EndAtShutdown` of the controller. Some parts launch processes themselves. Applications, update scripts, the agent process, the VM
-  agent installer and the VM window host end theirs when the application, script or environment is stopped or aborted. A shutdown doesn't
-  end the scripts for encryption and limits. The comment at `CAppManagerActor::fp_StopApp` lists the deadlines.
-- At a destroy the environments go first and the process launcher last, since each uses the next.
+- Acquire the `CEnvironmentLease` in the same actor turn that admits an install, file apply or script. The operation holds
+  the lease for the duration of its work. A separate idle check can also see application operations and agent package work.
+- Share a monotonic deadline across related guest waits. Keep admission to new file applies closed after the cutoff.
+  In-flight applies can outlast the host wait. The agent serializes later staging and cleanup against an apply for the
+  same application name.
+- Save the data-removal flag before deleting storage so a partly deleted environment cannot start.
+- Launch long commands through `CShutdownController::f_Launcher`. Ending a wait can leave its work running.
+  Drain host writes before unmounting storage they can still reach by path.
+- Destroy environments before their shared runtimes and destroy the process launcher after the runtimes.

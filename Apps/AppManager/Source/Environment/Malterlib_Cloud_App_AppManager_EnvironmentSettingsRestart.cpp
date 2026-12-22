@@ -5,10 +5,11 @@
 
 namespace NMib::NCloud::NAppManager
 {
-	// Let the settings batch start the environments it stopped after its stop pass.
+	// Let the settings batch start the environments it stopped after its stop pass. An earlier start could apply shared VM changes
+	// prematurely.
 	bool CAppManagerActor::CEnvironmentManager::f_EnvironmentWaitsForSettingsRestart(TCSharedPointer<CEnvironment> const &_pEnvironment)
 	{
-		return _pEnvironment->m_bSettingsRestartPending;
+		return _pEnvironment->m_bSettingsRestartPending || (m_nColimaSettingsBatches && f_UsesColimaSystem(_pEnvironment));
 	}
 
 	auto CAppManagerActor::CEnvironmentManager::f_RestartEnvironmentsForSettings
@@ -40,7 +41,7 @@ namespace NMib::NCloud::NAppManager
 		{
 			bConnected = co_await mp_pThis->fp_CommandLineProgress(_pCommandLine, bConnected, "Stopping environment '{}'\n"_f << pEnvironment->m_Name, false);
 
-			auto StopResult = co_await fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure).f_Wrap();
+			auto StopResult = co_await fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure).f_Wrap();
 			if (StopResult)
 			{
 				// Close update admission after the idle wait and recheck because another operation could have started before this actor
@@ -50,7 +51,7 @@ namespace NMib::NCloud::NAppManager
 				// Reserve the environment for the batch before draining admitted updates, then keep the reservation through its stop.
 				pEnvironment->m_bSettingsRestartPending = true;
 
-				StopResult = co_await fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, pFileApplyClosure).f_Wrap();
+				StopResult = co_await fp_WaitForEnvironmentIdle(pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure).f_Wrap();
 
 				// Leave a VM that a window client acquired during the waits. The client session can restore its earlier startup state when
 				// it closes.

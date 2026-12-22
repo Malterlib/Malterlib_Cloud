@@ -81,6 +81,16 @@ namespace NMib::NCloud::NAppManager
 
 	void CAppManagerActor::CEnvironmentManager::f_ReadEnvironmentsState()
 	{
+		if (auto pColima = mp_pThis->mp_State.m_StateDatabase.m_Data.f_GetMember("ColimaSettings"))
+		{
+			if (auto pValue = pColima->f_GetMember("CPUCount", EJsonType_Integer))
+				m_ColimaSizing.m_CPUCount = (uint32)pValue->f_Integer();
+			if (auto pValue = pColima->f_GetMember("MemoryMB", EJsonType_Integer))
+				m_ColimaSizing.m_MemoryMB = (uint64)pValue->f_Integer();
+			if (auto pValue = pColima->f_GetMember("DiskGB", EJsonType_Integer))
+				m_ColimaSizing.m_DiskGB = (uint64)pValue->f_Integer();
+		}
+
 		if (auto pVMSettings = mp_pThis->mp_State.m_StateDatabase.m_Data.f_GetMember("VMSettings"))
 		{
 			if (auto pValue = pVMSettings->f_GetMember("Window", EJsonType_Boolean))
@@ -122,6 +132,8 @@ namespace NMib::NCloud::NAppManager
 			if (auto pValue = EnvironmentJson.f_GetMember("DataRemovalStarted", EJsonType_Boolean))
 				Environment.m_bDataRemovalStarted = pValue->f_Boolean();
 
+			if (auto pValue = EnvironmentJson.f_GetMember("ContainerRuntime", EJsonType_String))
+				Settings.m_ContainerRuntime = pValue->f_String();
 			if (auto pValue = EnvironmentJson.f_GetMember("ContainerImage", EJsonType_String))
 				Settings.m_ContainerImage = pValue->f_String();
 			if (auto pValue = EnvironmentJson.f_GetMember("ContainerNetwork", EJsonType_String))
@@ -180,6 +192,8 @@ namespace NMib::NCloud::NAppManager
 				for (auto &Mount : pValue->f_Array())
 					Environment.m_InstanceState.m_ContainerMounts.f_Insert(fg_TempCopy(Mount.f_String()));
 			}
+			if (auto pValue = EnvironmentJson.f_GetMember("ListenPort", EJsonType_Integer))
+				Environment.m_ListenPort = (uint32)pValue->f_Integer();
 			if (auto pValue = EnvironmentJson.f_GetMember("VMMACAddress", EJsonType_String))
 				Environment.m_InstanceState.m_VMMACAddress = pValue->f_String();
 			if (auto pValue = EnvironmentJson.f_GetMember("VMAgentLaunchID", EJsonType_String))
@@ -222,6 +236,7 @@ namespace NMib::NCloud::NAppManager
 		EnvironmentJson["StoppedManually"] = Environment.m_bStoppedManually;
 		EnvironmentJson["DataRemovalStarted"] = Environment.m_bDataRemovalStarted;
 
+		EnvironmentJson["ContainerRuntime"] = Settings.m_ContainerRuntime;
 		EnvironmentJson["ContainerImage"] = Settings.m_ContainerImage;
 		EnvironmentJson["ContainerNetwork"] = Settings.m_ContainerNetwork;
 		{
@@ -262,6 +277,7 @@ namespace NMib::NCloud::NAppManager
 			for (auto &Mount : Environment.m_InstanceState.m_ContainerMounts)
 				MountsJson.f_Insert(Mount);
 		}
+		EnvironmentJson["ListenPort"] = Environment.m_ListenPort;
 		EnvironmentJson["VMMACAddress"] = Environment.m_InstanceState.m_VMMACAddress;
 		EnvironmentJson["VMAgentLaunchID"] = Environment.m_InstanceState.m_VMAgentLaunchID;
 		EnvironmentJson["VMAgentFingerprint"] = Environment.m_InstanceState.m_VMAgentFingerprint;
@@ -311,6 +327,7 @@ namespace NMib::NCloud::NAppManager
 		OutEnvironment.m_ParentApplication = Settings.m_ParentApplication;
 		OutEnvironment.m_bAutoStart = Settings.m_bAutoStart;
 
+		OutEnvironment.m_ContainerRuntime = Settings.m_ContainerRuntime;
 		OutEnvironment.m_ContainerImage = Settings.m_ContainerImage;
 		OutEnvironment.m_ContainerNetwork = Settings.m_ContainerNetwork;
 		OutEnvironment.m_ContainerExtraMounts = Settings.m_ContainerExtraMounts;

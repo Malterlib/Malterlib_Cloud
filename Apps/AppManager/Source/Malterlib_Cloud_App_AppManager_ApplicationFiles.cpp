@@ -115,6 +115,51 @@ namespace NMib::NCloud
 		}
 	}
 
+#ifndef DPlatformFamily_Windows
+	// Preserve listed files or directory subtrees only if their path below the storage root contains no links. Keep their parent directories
+	// and delete other entries. Return whether any listed path qualified for preservation.
+	auto fg_AppManager_DeleteEnvironmentFiles
+		(
+			NStr::CStr const &_StorageDirectory
+			, NContainer::TCSet<NStr::CStr> const &_KeptEntries
+			, NFunction::TCFunctionNoAlloc<void ()> const &_fCheckAbort
+		)
+		-> bool
+	{
+		using namespace NMib::NStr;
+
+		NContainer::TCSet<NStr::CStr> KeptPaths;
+		for (auto &File : _KeptEntries)
+		{
+			CStr FullPath = _StorageDirectory / File;
+			if (fg_AppManager_HasLinkedParent(_StorageDirectory, File) || NFile::CFile::fs_FileExists(FullPath, NFile::EFileAttrib_Link))
+				continue;
+
+			if (!NFile::CFile::fs_FileExists(FullPath, NFile::EFileAttrib_File | NFile::EFileAttrib_Directory))
+				continue;
+
+			for (NStr::CStr Path = File; !Path.f_IsEmpty(); Path = NFile::CFile::fs_GetPath(Path))
+				KeptPaths[Path];
+		}
+
+		auto fDelete = [&](auto &&_fDelete, NStr::CStr const &_Directory) -> void
+			{
+				for (auto &Entry : NFile::CFileBeneath::fs_ListDirectory(_StorageDirectory, _Directory))
+				{
+					NStr::CStr Path = _Directory.f_IsEmpty() ? Entry.m_Name : NStr::CStr(_Directory / Entry.m_Name);
+					if (!KeptPaths.f_FindEqual(Path))
+						NFile::CFileBeneath::fs_DeleteRecursive(_StorageDirectory, Path, _fCheckAbort);
+					else if (!_KeptEntries.f_FindEqual(Path))
+						_fDelete(_fDelete, Path);
+				}
+			}
+		;
+		fDelete(fDelete, "");
+
+		return !KeptPaths.f_IsEmpty();
+	}
+#endif
+
 	// Empty ownership names preserve the corresponding owner or group. If a child application's directory is a link, change the link itself.
 	void fg_AppManager_SetApplicationDirectoryOwners
 		(

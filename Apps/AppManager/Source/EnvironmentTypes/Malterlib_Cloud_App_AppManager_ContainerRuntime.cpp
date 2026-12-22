@@ -142,8 +142,16 @@ namespace NMib::NCloud
 
 		for (auto &Mount : _Launch.m_ReadOnlyMounts)
 		{
-			Arguments.f_Insert("--volume");
-			Arguments.f_Insert("{}:{}:ro"_f << _Launch.m_ReadOnlyMounts.fs_GetKey(Mount) << Mount);
+			if (_Launch.m_bAppleContainer)
+			{
+				Arguments.f_Insert("--mount");
+				Arguments.f_Insert("type=bind,source={},target={},readonly"_f << _Launch.m_ReadOnlyMounts.fs_GetKey(Mount) << Mount);
+			}
+			else
+			{
+				Arguments.f_Insert("--volume");
+				Arguments.f_Insert("{}:{}:ro"_f << _Launch.m_ReadOnlyMounts.fs_GetKey(Mount) << Mount);
+			}
 		}
 
 		for (auto &AddHost : _Launch.m_AddHosts)
@@ -164,18 +172,20 @@ namespace NMib::NCloud
 			Arguments.f_Insert(_Launch.m_WorkingDirectory);
 		}
 
-		// When Docker itself stops, as in a reboot or an upgrade of Docker, it stops the container and kills it after 10 seconds by default, while the
-		// agent gives its applications 75 seconds to stop.
-		Arguments.f_Insert("--stop-timeout");
-		Arguments.f_Insert("80");
+		// Set the grace period when creating a Docker container so the agent has time to stop applications if Docker itself shuts down.
+		if (!_Launch.m_bAppleContainer)
+		{
+			Arguments.f_Insert("--stop-timeout");
+			Arguments.f_Insert("80");
 
-		// Use SIGTERM for graceful stop because the image can supply a different signal.
-		Arguments.f_Insert("--stop-signal");
-		Arguments.f_Insert("SIGTERM");
+			// Use SIGTERM for graceful stop because the image can supply a different signal.
+			Arguments.f_Insert("--stop-signal");
+			Arguments.f_Insert("SIGTERM");
 
-		// Rotate the runtime's copies of application output because AppManager already keeps its own logs.
-		Arguments.f_Insert("--log-driver");
-		Arguments.f_Insert("local");
+			// Rotate the runtime's copies of application output because AppManager already keeps its own logs.
+			Arguments.f_Insert("--log-driver");
+			Arguments.f_Insert("local");
+		}
 
 		for (auto &Argument : _Launch.m_ExtraArguments)
 			Arguments.f_Insert(Argument);
@@ -191,9 +201,12 @@ namespace NMib::NCloud
 		return Arguments;
 	}
 
-	bool fg_AppManager_ContainerErrorReportsMissing(NStr::CStr const &_ErrorOutput)
+	bool fg_AppManager_ContainerErrorReportsMissing(NStr::CStr const &_RuntimeExecutable, NStr::CStr const &_ErrorOutput)
 	{
-		return _ErrorOutput.f_Find("No such container") >= 0;
+		if (_ErrorOutput.f_Find("No such container") >= 0)
+			return true;
+
+		return _RuntimeExecutable == "container" && _ErrorOutput.f_Find("not found") >= 0;
 	}
 
 	NStr::CStr fg_AppManager_EnvironmentContainerName(NStr::CStr const &_TransformedEnvironmentName)
@@ -210,21 +223,94 @@ namespace NMib::NCloud
 
 		return "mib-envdel-{}"_f << _TransformedEnvironmentName;
 	}
+
+	bool fg_AppManager_ContainerVolumeErrorReportsMissing(NStr::CStr const &_RuntimeExecutable, NStr::CStr const &_ErrorOutput)
+	{
+		if (_ErrorOutput.f_FindNoCase("No such volume") >= 0)
+			return true;
+
+		return _RuntimeExecutable == "container" && _ErrorOutput.f_Find("not found") >= 0;
+	}
 }
 
 namespace NMib::NCloud::NAppManager
 {
-	CContainerRuntime::CContainerRuntime(CStr const &_RootDirectory)
-		: m_RootDirectory(_RootDirectory)
+	CContainerRuntime::CContainerRuntime(CEnvironmentSettings const &_Settings, CStr const &_RootDirectory)
+		: m_Executable(_Settings.m_ContainerRuntime)
+		, m_RootDirectory(_RootDirectory)
+		, m_bColimaSystem(fs_UsesColimaSystem(_Settings))
 	{
+		if (m_Executable.f_IsEmpty())
+		{
+#ifdef DPlatformFamily_macOS
+			m_Executable = "container";
+#else
+			m_Executable = "docker";
+#endif
+		}
+		else if (m_Executable == "AppleContainer")
+			m_Executable = "container";
+		else if (m_Executable == "Docker" || m_Executable == "Colima") // Colima runs the Docker daemon
+			m_Executable = "docker";
+
+		m_bAppleContainerSystem = f_IsAppleContainer() && fs_ManagesAppleContainerSystem();
 	}
 
-	// The client inherits the environment for settings such as the Docker context in HOME
+	bool CContainerRuntime::fs_UsesColimaSystem(CEnvironmentSettings const &_Settings)
+	{
+#ifdef DPlatformFamily_macOS
+		return _Settings.f_Traits().m_bHasContainer && _Settings.m_ContainerRuntime == "Colima";
+#else
+		return false;
+#endif
+	}
+
+	bool CContainerRuntime::fs_ManagesAppleContainerSystem()
+	{
+#ifdef DPlatformFamily_macOS
+		return CProcessLaunch::fs_GetElevation() == NProcess::EProcessElevation_IsRoot;
+#else
+		return false;
+#endif
+	}
+
+	CStr CContainerRuntime::fs_ColimaAppRoot(CStr const &_RootDirectory)
+	{
+		return _RootDirectory / "Colima";
+	}
+
+	CStr CContainerRuntime::fs_AppleContainerAppRoot(CStr const &_RootDirectory)
+	{
+		return _RootDirectory / "AppleContainer";
+	}
+
+	bool CContainerRuntime::f_IsAppleContainer() const
+	{
+		return m_Executable == "container";
+	}
+
+	bool CContainerRuntime::f_UsesAgentSocket() const
+	{
+		return !f_IsAppleContainer() && !m_bColimaSystem;
+	}
+
+	// Inherit the caller's environment for an unmanaged runtime. Set the private data roots and endpoints for a managed runtime.
 	CProcessLaunchParams CContainerRuntime::f_LaunchParams(TCVector<CStr> &&_Arguments, CStr const &_WorkingDirectory) const
 	{
 		CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable(m_Executable, fg_Move(_Arguments), _WorkingDirectory, {});
 		LaunchParams.m_bAllowExecutableLocate = true;
 		LaunchParams.m_bMergeEnvironment = true;
+
+		if (m_bColimaSystem)
+			CColimaSystemActor::fs_ApplyLaunchEnvironment(LaunchParams, fs_ColimaAppRoot(m_RootDirectory));
+
+#ifdef DPlatformFamily_macOS
+		if (f_IsAppleContainer())
+			LaunchParams.m_Environment["PATH"] = CProcessLauncherActor::fs_PathWithLocalTools(fg_GetSys()->f_GetEnvironmentVariable("PATH"));
+
+		if (m_bAppleContainerSystem)
+			CAppleContainerSystemActor::fs_ApplyLaunchEnvironment(LaunchParams, fs_AppleContainerAppRoot(m_RootDirectory));
+#endif
 
 		return LaunchParams;
 	}
@@ -237,8 +323,31 @@ namespace NMib::NCloud::NAppManager
 		return Launch;
 	}
 
+	TCVector<CStr> CContainerRuntime::f_ShellCommandPrefix() const
+	{
+		TCVector<CStr> Prefix;
+		if (m_bAppleContainerSystem)
+			Prefix = fg_CreateVector<CStr>("sudo", "env", "CONTAINER_APP_ROOT=" + fs_AppleContainerAppRoot(m_RootDirectory));
+		else if (m_bColimaSystem)
+		{
+			if (NProcess::NPlatform::fg_Process_GetElevation() != EProcessElevation_IsNotElevated)
+				Prefix.f_Insert("sudo");
+			Prefix.f_Insert("env");
+			Prefix.f_Insert("DOCKER_HOST=unix://" + (fs_ColimaAppRoot(m_RootDirectory) / "colima" / "default" / "docker.sock"));
+		}
+
+		Prefix.f_Insert(m_Executable);
+
+		return Prefix;
+	}
+
 	bool CContainerRuntime::f_ReportsMissingContainer(CStr const &_ErrorOutput) const
 	{
-		return fg_AppManager_ContainerErrorReportsMissing(_ErrorOutput);
+		return fg_AppManager_ContainerErrorReportsMissing(m_Executable, _ErrorOutput);
+	}
+
+	bool CContainerRuntime::f_ReportsMissingVolume(CStr const &_ErrorOutput) const
+	{
+		return fg_AppManager_ContainerVolumeErrorReportsMissing(m_Executable, _ErrorOutput);
 	}
 }

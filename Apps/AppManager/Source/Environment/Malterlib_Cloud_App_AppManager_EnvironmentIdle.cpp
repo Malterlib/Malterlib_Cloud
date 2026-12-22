@@ -11,6 +11,7 @@ namespace NMib::NCloud::NAppManager
 		(
 			TCSharedPointer<CEnvironment> _pEnvironment
 			, fp64 _GuestDeferralsEnd
+			, bool _bOnlyWhileStarted
 			, TCSharedPointer<CFileApplyClosure> _pFileApplyClosure
 		)
 		-> TCFuture<void>
@@ -35,6 +36,9 @@ namespace NMib::NCloud::NAppManager
 		while (true)
 		{
 			if (_pEnvironment->m_bDeleted || pFileApplyClosure->m_bEnded)
+				co_return {};
+
+			if (_bOnlyWhileStarted && !_pEnvironment->f_IsStarted())
 				co_return {};
 
 			fp64 Now = CAppManagerGuestDeferral::fs_Now();
@@ -106,15 +110,16 @@ namespace NMib::NCloud::NAppManager
 		(
 			TCSharedPointer<CEnvironment> _pEnvironment
 			, fp64 _GuestDeferralsEnd
+			, bool _bOnlyWhileStarted
 			, TCSharedPointer<CFileApplyClosure> _pFileApplyClosure
 		)
 		-> TCFuture<CEnvironmentLease>
 	{
-		co_await fp_WaitForEnvironmentIdle(_pEnvironment, _GuestDeferralsEnd, _pFileApplyClosure);
+		co_await fp_WaitForEnvironmentIdle(_pEnvironment, _GuestDeferralsEnd, _bOnlyWhileStarted, _pFileApplyClosure);
 
 		auto UpdateAdmissionClosed = _pEnvironment->f_CloseUpdateAdmission();
 
-		co_await fp_WaitForEnvironmentIdle(_pEnvironment, _GuestDeferralsEnd, _pFileApplyClosure);
+		co_await fp_WaitForEnvironmentIdle(_pEnvironment, _GuestDeferralsEnd, _bOnlyWhileStarted, _pFileApplyClosure);
 
 		co_return fg_Move(UpdateAdmissionClosed);
 	}
@@ -211,7 +216,7 @@ namespace NMib::NCloud::NAppManager
 
 			if (!fRestartPrevented())
 			{
-				co_await (fp_WaitForEnvironmentIdle(_pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % CStr("Aborted the restart of environment '{}'"_f << _pEnvironment->m_Name));
+				co_await (fp_WaitForEnvironmentIdle(_pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure) % CStr("Aborted the restart of environment '{}'"_f << _pEnvironment->m_Name));
 
 				if (fSuperseded())
 					co_return {};
@@ -234,7 +239,7 @@ namespace NMib::NCloud::NAppManager
 			// Close admission and check again for work admitted after the first wait. The closure can end early if another stop begins.
 			pFileApplyClosure->f_CloseUpdateAdmission();
 
-			co_await (fp_WaitForEnvironmentIdle(_pEnvironment, GuestDeferralsEnd, pFileApplyClosure) % CStr("Aborted the restart of environment '{}'"_f << _pEnvironment->m_Name));
+			co_await (fp_WaitForEnvironmentIdle(_pEnvironment, GuestDeferralsEnd, false, pFileApplyClosure) % CStr("Aborted the restart of environment '{}'"_f << _pEnvironment->m_Name));
 
 			if (fSuperseded())
 				co_return {};

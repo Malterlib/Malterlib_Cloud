@@ -307,6 +307,186 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpectFalse(Result);
 		}
 
+#ifdef DPlatformFamily_macOS
+		{
+			DMibTestPath("Fractional CPUs With Apple Container");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+			Settings.m_ContainerRuntime = CStr("AppleContainer");
+			Settings.m_ContainerImage = CStr("ubuntu:24.04");
+			Settings.m_CPULimit = 1.5;
+			Settings.m_AutoStart = false;
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("FractionalEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment").f_Wrap();
+			DMibExpectFalse(Result);
+			if (!Result)
+				DMibExpectTrue(Result.f_GetExceptionStr().f_Find("whole number of CPUs") >= 0);
+		}
+
+		{
+			DMibTestPath("Parent Application With Apple Container");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+			Settings.m_ContainerImage = CStr("ubuntu:24.04");
+			Settings.m_ParentApplication = CStr("EnvApp");
+			Settings.m_AutoStart = false;
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("ParentAppleEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment").f_Wrap();
+			DMibExpectFalse(Result);
+			if (!Result)
+				DMibExpectTrue(Result.f_GetExceptionStr().f_Find("need the Colima container runtime") >= 0);
+		}
+
+		// The backing file can be deleted while its mount remains in the Colima VM. Unmount the volume before removing the file.
+		{
+			DMibTestPath("Colima Data Image Keeps Runtime");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+			Settings.m_ContainerRuntime = CStr("Colima");
+			Settings.m_ContainerImage = CStr("ubuntu:24.04");
+			Settings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("ColimaDataEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			co_await
+				(
+					g_Dispatch / [DataDirectory = AppManagerInfo.m_RootDirectory / ".Environment/ColimaDataEnv/Data"]
+					{
+						CFile::fs_CreateDirectory(DataDirectory);
+						CFile::fs_WriteStringToFile(DataDirectory / "DataDisk.img", "");
+					}
+				)
+				.f_Timeout(g_Timeout, "Timed out creating data image")
+			;
+
+			CAppManagerInterface::CEnvironmentSettings ChangeSettings;
+			ChangeSettings.m_ContainerRuntime = CStr("AppleContainer");
+
+			auto ChangeResult = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentChangeSettings)
+				("ColimaDataEnv", ChangeSettings)
+				.f_Timeout(g_Timeout, "Timed out changing environment settings")
+				.f_Wrap()
+			;
+			DMibExpectFalse(ChangeResult);
+			if (!ChangeResult)
+				DMibExpectTrue(ChangeResult.f_GetExceptionStr().f_Find("The data volume of environment 'ColimaDataEnv' exists") >= 0);
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("ColimaDataEnv").f_Timeout(g_Timeout, "Timed out removing environment");
+		}
+#endif
+
+		{
+			DMibTestPath("Account For An Application That Stores An Environment");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Add)
+				("StorageApp", CAppManagerInterface::CApplicationAdd{}, CAppManagerInterface::CApplicationSettings{})
+				.f_Timeout(g_Timeout, "Timed out adding application")
+			;
+
+#ifndef DPlatformFamily_Linux
+			TCVector<CStr> SharedNames = {"storageapp"};
+#	ifdef DPlatformFamily_Windows
+			SharedNames.f_Insert("StorageApp.");
+#	endif
+			for (auto &SharedName : SharedNames)
+			{
+				DMibTestPath(SharedName);
+
+				auto SharedResult = co_await Interface.f_CallActor(&CAppManagerInterface::f_Add)
+					(SharedName, CAppManagerInterface::CApplicationAdd{}, CAppManagerInterface::CApplicationSettings{})
+					.f_Timeout(g_Timeout, "Timed out adding application")
+					.f_Wrap()
+				;
+				DMibExpectFalse(SharedResult);
+				if (!SharedResult)
+					DMibExpectTrue(SharedResult.f_GetExceptionStr().f_Find("would share the directory of application 'StorageApp'") >= 0);
+			}
+#endif
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+#ifdef DPlatformFamily_macOS
+			Settings.m_ContainerRuntime = CStr("Colima");
+#endif
+			Settings.m_ContainerImage = CStr("ubuntu:24.04");
+			Settings.m_ParentApplication = CStr("StorageApp");
+			Settings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("ParentEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			CAppManagerInterface::CApplicationChangeSettings ChangeSettings;
+			CAppManagerInterface::CApplicationSettings ApplicationSettings;
+			ApplicationSettings.m_RunAsUser = CStr("nobody");
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_ChangeSettings)
+				("StorageApp", ChangeSettings, ApplicationSettings)
+				.f_Timeout(g_Timeout, "Timed out changing application settings")
+				.f_Wrap()
+			;
+			DMibExpectFalse(Result);
+			if (!Result)
+				DMibExpectTrue(Result.f_GetExceptionStr().f_Find("Environment 'ParentEnv' uses the directory of the application") >= 0);
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("ParentEnv").f_Timeout(g_Timeout, "Timed out removing environment");
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_Remove)("StorageApp", CAppManagerInterface::CApplicationRemove()).f_Timeout(g_Timeout, "Timed out removing application");
+		}
+
+		{
+			DMibTestPath("Account For An Agent Application That Is Added Later");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+			Settings.m_ContainerImage = CStr("ubuntu:24.04");
+			Settings.m_AgentApplication = CStr("LaterAgent");
+			Settings.m_AutoStart = false;
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("LaterAgentEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment");
+
+			CAppManagerInterface::CApplicationSettings ApplicationSettings;
+			ApplicationSettings.m_RunAsUser = CStr("nobody");
+
+			auto Result = co_await Interface.f_CallActor(&CAppManagerInterface::f_Add)
+				("LaterAgent", CAppManagerInterface::CApplicationAdd{}, ApplicationSettings)
+				.f_Timeout(g_Timeout, "Timed out adding application")
+				.f_Wrap()
+			;
+			DMibExpectFalse(Result);
+			if (!Result)
+				DMibExpectTrue(Result.f_GetExceptionStr().f_Find("Environment 'LaterAgentEnv' uses the directory of the application") >= 0);
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentRemove)("LaterAgentEnv").f_Timeout(g_Timeout, "Timed out removing environment");
+		}
+
+		{
+			DMibTestPath("Unknown Container Runtime");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+			Settings.m_ContainerRuntime = CStr("/bin/sh");
+			Settings.m_ContainerImage = CStr("ubuntu:24.04");
+			Settings.m_AutoStart = false;
+
+			auto AddResult = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentAdd)("RuntimeEnv", Settings).f_Timeout(g_Timeout, "Timed out adding environment").f_Wrap();
+			DMibExpectFalse(AddResult);
+			if (!AddResult)
+				DMibExpectTrue(AddResult.f_GetExceptionStr().f_Find("is not a supported container runtime") >= 0);
+
+			CAppManagerInterface::CEnvironmentSettings ChangeSettings;
+			ChangeSettings.m_ContainerRuntime = CStr("/bin/sh");
+
+			auto ChangeResult = co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentChangeSettings)
+				("ContainerEnv", ChangeSettings)
+				.f_Timeout(g_Timeout, "Timed out changing environment settings")
+				.f_Wrap()
+			;
+			DMibExpectFalse(ChangeResult);
+			if (!ChangeResult)
+				DMibExpectTrue(ChangeResult.f_GetExceptionStr().f_Find("is not a supported container runtime") >= 0);
+		}
+
 		{
 			DMibTestPath("Referencing Application");
 
@@ -1763,6 +1943,10 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 						CFile::fs_CreateDirectory(AgentSourceDirectory);
 						CFile::fs_CopyFile(AppManagerExecutable, AgentSourceDirectory / CFile::fs_GetFile(AppManagerExecutable));
+#ifdef DMibLLVMSanitizerRuntime
+						if (CStr Runtime = CFile::fs_GetPath(AppManagerExecutable) / DMibLLVMSanitizerRuntime; CFile::fs_FileExists(Runtime, EFileAttrib_File))
+							CFile::fs_CopyFile(Runtime, AgentSourceDirectory / DMibLLVMSanitizerRuntime);
+#endif
 						CFile::fs_WriteStringToFile(AgentSourceDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
 						CFile::fs_WriteStringToFile(AgentSourceDirectory / "NotAgentFile.txt", "Not an agent file");
 						co_return {};
@@ -2538,8 +2722,16 @@ void CAppManager_Environment_Tests::f_DoTests()
 		}
 	};
 
+#endif
+
 	DMibTestSuite("Application Owners Below Links")
 	{
+		if (!CFile::fs_CanCreateSymbolicLink(EFileAttrib_File, ESymbolicLinkFlag_None))
+		{
+			DMibConOut("Skipped: the user cannot create symbolic links\n");
+			return;
+		}
+
 		CStr RootDirectory = CFile::fs_GetProgramDirectory() / "AppManagerApplicationOwners";
 		CStr ApplicationDirectory = RootDirectory / "App";
 		CStr OutsideDirectory = RootDirectory / "Outside";
@@ -2570,6 +2762,12 @@ void CAppManager_Environment_Tests::f_DoTests()
 		// Choose another group the current user belongs to so the assertions can detect which directories changed group.
 		CStr CurrentGroup = CFile::fs_GetGroup(OutsideDirectory / "Sub");
 		CStr OtherGroup;
+#ifdef DPlatformFamily_Windows
+		CFile::fs_SetGroup(OutsideDirectory / "Executable", "S-1-5-32-545"); // Users
+		OtherGroup = CFile::fs_GetGroup(OutsideDirectory / "Executable");
+		if (OtherGroup == CurrentGroup)
+			OtherGroup.f_Clear();
+#else
 		{
 			gid_t Groups[256];
 			int nGroups = ::getgroups(256, Groups);
@@ -2579,6 +2777,23 @@ void CAppManager_Environment_Tests::f_DoTests()
 				if (group *pGroup = NMib::NPlatform::fg_Helper_GetGrGid(Groups[iGroup], State); pGroup && CurrentGroup != pGroup->gr_name)
 					OtherGroup = pGroup->gr_name;
 			}
+		}
+#endif
+
+		if (!OtherGroup.f_IsEmpty())
+		{
+			DMibTestPath("Files That Need Owners");
+
+			CStr File = ApplicationDirectory / "A/B/Executable";
+			CStr FileGroup = CFile::fs_GetGroup(File);
+			DMibExpectFalse(fg_AppManager_ApplicationFileNeedsOwners(File, "", ""));
+			DMibExpectFalse(fg_AppManager_ApplicationFileNeedsOwners(File, "", FileGroup));
+			DMibExpectTrue(fg_AppManager_ApplicationFileNeedsOwners(File, "", OtherGroup));
+			DMibExpectFalse(fg_AppManager_ApplicationFileNeedsOwners(ApplicationDirectory / "A/B", "", OtherGroup));
+			DMibExpectFalse(fg_AppManager_ApplicationFileNeedsOwners(ApplicationDirectory / "LinkedExecutable", "", OtherGroup));
+
+			CFile::fs_CreateHardLink(File, OutsideDirectory / "HardLink");
+			DMibTest(!DMibExpr(fg_AppManager_ApplicationFileNeedsOwners(File, "", OtherGroup)))(ETestFlag_NoValues);
 		}
 
 		{
@@ -2606,7 +2821,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 			CStr LinkedApplicationDirectory = RootDirectory / "LinkedApp";
 			CFile::fs_CreateDirectory(MovedDirectory / "A");
 			CFile::fs_CreateSymbolicLink(OutsideDirectory, MovedDirectory / "Linked", EFileAttrib_Directory, ESymbolicLinkFlag_None);
-			CFile::fs_CreateSymbolicLink("Moved", LinkedApplicationDirectory, EFileAttrib_Directory, ESymbolicLinkFlag_None);
+			CFile::fs_CreateSymbolicLink("Moved", LinkedApplicationDirectory, EFileAttrib_Directory, ESymbolicLinkFlag_Relative);
 
 			CStr Group = CFile::fs_GetGroup(MovedDirectory);
 			fg_AppManager_SetApplicationDirectoryOwners(LinkedApplicationDirectory, LinkedApplicationDirectory, {"A", "Linked/Sub"}, "", Group);
@@ -2615,6 +2830,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpect(CFile::fs_GetGroup(MovedDirectory), ==, Group);
 		}
 
+#ifndef DPlatformFamily_Windows
 		// The filesystem resolves .. after following earlier links in the target.
 		{
 			DMibTestPath("Linked Application Directory Through Link And Parent");
@@ -2641,6 +2857,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 				DMibExpect(CFile::fs_GetGroup(RootDirectory / "Decoy/A"), ==, DecoyGroup);
 			}
 		}
+#endif
 
 		// Only the parent account controls the linked child path, so the child ownership change cannot follow it.
 		{
@@ -2682,6 +2899,39 @@ void CAppManager_Environment_Tests::f_DoTests()
 				DMibExpect(CFile::fs_GetGroup(ParentDirectory / "Child"), ==, OtherGroup);
 				DMibExpect(CFile::fs_GetGroup(ParentDirectory), ==, ParentGroup);
 			}
+		}
+	};
+
+#ifndef DPlatformFamily_Windows
+	DMibTestSuite("Delete Environment Files")
+	{
+		CStr RootDirectory = CFile::fs_GetProgramDirectory() / "AppManagerDeleteEnvironmentFiles";
+		CStr StorageDirectory = RootDirectory / "Storage";
+		fg_TestAddCleanupPath(RootDirectory);
+
+		if (CFile::fs_FileExists(RootDirectory))
+			CFile::fs_DeleteDirectoryRecursive(RootDirectory);
+
+		CFile::fs_CreateDirectory(StorageDirectory / "Agent");
+		CFile::fs_CreateDirectory(StorageDirectory / "Data/Files");
+		CFile::fs_WriteStringToFile(StorageDirectory / "Agent/AppManager", "Agent", false);
+		CFile::fs_WriteStringToFile(StorageDirectory / "Data/DataDisk.img", "Kept", false);
+		CFile::fs_WriteStringToFile(StorageDirectory / "DataDisk.img", "Deleted", false);
+		CFile::fs_CreateDirectory(StorageDirectory / "Data/Root/App");
+		CFile::fs_WriteStringToFile(StorageDirectory / "Data/Root/App/Data.txt", "Kept", false);
+
+		DMibExpectTrue(fg_AppManager_DeleteEnvironmentFiles(StorageDirectory, {"Data/DataDisk.img", "Data/Root", "Missing.img"}, {}));
+		DMibExpect(CFile::fs_ReadStringFromFile(StorageDirectory / "Data/Root/App/Data.txt"), ==, "Kept");
+		DMibExpect(CFile::fs_ReadStringFromFile(StorageDirectory / "Data/DataDisk.img"), ==, "Kept");
+		DMibExpectFalse(CFile::fs_FileExists(StorageDirectory / "Data/Files"));
+		DMibExpectFalse(CFile::fs_FileExists(StorageDirectory / "Agent"));
+		DMibExpectFalse(CFile::fs_FileExists(StorageDirectory / "DataDisk.img"));
+
+		{
+			DMibTestPath("Nothing Kept");
+
+			DMibExpectFalse(fg_AppManager_DeleteEnvironmentFiles(StorageDirectory, {"DataDisk.img"}, {}));
+			DMibExpectFalse(CFile::fs_FileExists(StorageDirectory / "Data"));
 		}
 	};
 
@@ -3401,6 +3651,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 			CAppManagerInterface::CEnvironmentSettings Settings;
 			Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+			Settings.m_ContainerRuntime = CStr("Docker");
 			Settings.m_ContainerImage = CStr("ubuntu:24.04");
 			Settings.m_AgentApplication = CStr("Agent");
 			Settings.m_AutoStart = false;
@@ -3428,6 +3679,15 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 		CStr Containers = co_await fGetContainers();
 		DMibExpect(Containers, !=, "");
+
+		{
+			DMibTestPath("Change To Same Runtime");
+
+			CAppManagerInterface::CEnvironmentSettings Settings;
+			Settings.m_ContainerRuntime = CStr("");
+
+			co_await Interface.f_CallActor(&CAppManagerInterface::f_EnvironmentChangeSettings)("DockerEnv", Settings).f_Timeout(g_Timeout, "Timed out changing environment settings");
+		}
 
 		{
 			DMibTestPath("Start Reuses Container");
@@ -3828,6 +4088,10 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 						CFile::fs_CreateDirectory(AgentSourceDirectory);
 						CFile::fs_CopyFile(AgentExecutable, AgentSourceDirectory / "AppManager");
+#	ifdef DMibLLVMSanitizerRuntime
+						if (CStr Runtime = CFile::fs_GetPath(AgentExecutable) / DMibLLVMSanitizerRuntime; CFile::fs_FileExists(Runtime, EFileAttrib_File))
+							CFile::fs_CopyFile(Runtime, AgentSourceDirectory / DMibLLVMSanitizerRuntime);
+#	endif
 						CFile::fs_WriteStringToFile(AgentSourceDirectory / "AppManagerVersionInfo.json", VersionInfo.f_ToString());
 						co_return {};
 					}
@@ -4279,32 +4543,52 @@ void CAppManager_Environment_Tests::f_DoTests()
 				}
 			;
 
-			TCVector<CStr> Expected = ExpectedPrefix;
-			Expected.f_Insert("--volume");
-			Expected.f_Insert("/opt/M/Environment/TestEnv/Agent:/opt/Malterlib/Agent:ro");
-			Expected.f_Insert("--stop-timeout");
-			Expected.f_Insert("80");
-			Expected.f_Insert("--stop-signal");
-			Expected.f_Insert("SIGTERM");
-			Expected.f_Insert("--log-driver");
-			Expected.f_Insert("local");
-			Expected.f_Insert(ExpectedSuffix);
+			{
+				DMibTestPath("Docker");
 
-			DMibExpect(fg_AppManager_BuildContainerRunArguments(Launch), ==, Expected);
+				TCVector<CStr> Expected = ExpectedPrefix;
+				Expected.f_Insert("--volume");
+				Expected.f_Insert("/opt/M/Environment/TestEnv/Agent:/opt/Malterlib/Agent:ro");
+				Expected.f_Insert("--stop-timeout");
+				Expected.f_Insert("80");
+				Expected.f_Insert("--stop-signal");
+				Expected.f_Insert("SIGTERM");
+				Expected.f_Insert("--log-driver");
+				Expected.f_Insert("local");
+				Expected.f_Insert(ExpectedSuffix);
+
+				DMibExpect(fg_AppManager_BuildContainerRunArguments(Launch), ==, Expected);
+			}
+
+			{
+				DMibTestPath("Apple Container");
+
+				Launch.m_bAppleContainer = true;
+
+				TCVector<CStr> Expected = ExpectedPrefix;
+				Expected.f_Insert("--mount");
+				Expected.f_Insert("type=bind,source=/opt/M/Environment/TestEnv/Agent,target=/opt/Malterlib/Agent,readonly");
+				Expected.f_Insert(ExpectedSuffix);
+
+				DMibExpect(fg_AppManager_BuildContainerRunArguments(Launch), ==, Expected);
+			}
 		}
 
 		{
 			DMibTestPath("Missing Container Errors");
 
-			DMibExpectTrue(fg_AppManager_ContainerErrorReportsMissing("Error response from daemon: No such container: mib-env-TestEnv"));
+			DMibExpectTrue(fg_AppManager_ContainerErrorReportsMissing("docker", "Error response from daemon: No such container: mib-env-TestEnv"));
+			DMibExpectTrue(fg_AppManager_ContainerErrorReportsMissing("container", "Error: notFound: \"container not found: mib-env-TestEnv\""));
 			DMibExpectFalse
 				(
 					fg_AppManager_ContainerErrorReportsMissing
 					(
-						"Failed to initialize: unable to resolve docker endpoint: context \"missing\": context not found: open meta.json: no such file or directory"
+						"docker"
+						, "Failed to initialize: unable to resolve docker endpoint: context \"missing\": context not found: open meta.json: no such file or directory"
 					)
 				)
 			;
+			DMibExpectFalse(fg_AppManager_ContainerErrorReportsMissing("container", "Error: internalError: \"failed to stop container\""));
 		}
 
 		{
@@ -4314,7 +4598,53 @@ void CAppManager_Environment_Tests::f_DoTests()
 			DMibExpectFalse(fg_AppManager_DataDeleteContainerName("analytics").f_StartsWith(fg_AppManager_EnvironmentContainerName("")));
 		}
 
+		{
+			DMibTestPath("Missing Volume Errors");
+
+			DMibExpectTrue(fg_AppManager_ContainerVolumeErrorReportsMissing("docker", "Error response from daemon: get mib-env-TestEnv-data: no such volume"));
+			DMibExpectTrue(fg_AppManager_ContainerVolumeErrorReportsMissing("docker", "Error: No such volume: mib-env-TestEnv-data"));
+			DMibExpectTrue(fg_AppManager_ContainerVolumeErrorReportsMissing("container", "Error: notFound: \"volume not found: mib-env-TestEnv-data\""));
+			DMibExpectTrue(fg_AppManager_ContainerVolumeErrorReportsMissing("container", "Error: volume not found: mib-env-TestEnv-data"));
+			DMibExpectFalse(fg_AppManager_ContainerVolumeErrorReportsMissing("container", "Error: failed to delete one or more volumes: [\"mib-env-TestEnv-data\"]"));
+			DMibExpectFalse(fg_AppManager_ContainerVolumeErrorReportsMissing("docker", "Error response from daemon: remove mib-env-TestEnv-data: volume is in use - [0123456789abcdef]"));
+			DMibExpectFalse(fg_AppManager_ContainerVolumeErrorReportsMissing("docker", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"));
+		}
+
 		co_return {};
+	};
+
+	DMibTestSuite("Apple Container Api Server Plist")
+	{
+		// A substituted value that contains another placeholder must remain literal.
+		CStr Plist = fg_AppManager_BuildAppleContainerApiServerPlist("/Tools & <Dev>/bin/container-apiserver", "/opt/@LogRoot@/AppleContainer", "/Tools & <Dev>");
+
+		DMibExpectTrue(Plist.f_StartsWith("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+		DMibExpectTrue
+			(
+				Plist.f_Find
+				(
+					"	<array>\n"
+					"		<string>/Tools &amp; &lt;Dev>/bin/container-apiserver</string>\n"
+					"		<string>start</string>\n"
+					"	</array>\n"
+				)
+				>= 0
+			)
+		;
+		DMibExpectTrue
+			(
+				Plist.f_Find
+				(
+					"		<key>CONTAINER_APP_ROOT</key>\n"
+					"		<string>/opt/@LogRoot@/AppleContainer</string>\n"
+					"		<key>CONTAINER_INSTALL_ROOT</key>\n"
+					"		<string>/Tools &amp; &lt;Dev></string>\n"
+					"		<key>CONTAINER_LOG_ROOT</key>\n"
+					"		<string>/opt/@LogRoot@/AppleContainer/logs</string>\n"
+				)
+				>= 0
+			)
+		;
 	};
 
 	DMibTestSuite("Guest Deferral")

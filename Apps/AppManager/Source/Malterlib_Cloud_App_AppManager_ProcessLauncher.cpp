@@ -12,6 +12,18 @@ namespace NMib::NCloud::NAppManager
 	using namespace NProcess;
 	using namespace NStr;
 
+	CStr CProcessLauncherActor::fs_PathWithLocalTools(CStr const &_Path)
+	{
+		CStr Path = _Path;
+		for (auto &Directory : {gc_Str<"/usr/local/bin">.m_Str, gc_Str<"/opt/homebrew/bin">.m_Str})
+		{
+			if (Path.f_Find(Directory) < 0)
+				Path = Directory + ":" + Path;
+		}
+
+		return Path;
+	}
+
 	// Use a process group so shutdown can reach descendants. Callers must also check the earlier distributed app stopping flag
 	// where a late launch could leave partial work.
 	auto CProcessLauncherActor::f_LaunchEndedAtShutdown(CLaunch _Launch) -> TCFuture<CLaunchResult>

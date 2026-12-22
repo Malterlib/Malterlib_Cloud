@@ -116,8 +116,8 @@ namespace NMib::NCloud::NAppManager
 	auto CAppManagerActor::CEnvironmentManager::fp_CheckSettingsChangeState(CEnvironment const &_Environment, CEnvironmentSettings const &_NewSettings, EEnvironmentSetting _ChangedSettings)
 		-> CStr
 	{
-		// The deletion would continue in the storage of the new parent, which can hold the data of an earlier environment with this name
-		if ((_ChangedSettings & EEnvironmentSetting_ParentApplication) && _Environment.m_bDataRemovalStarted)
+		// The deletion would continue in the storage of the new parent or runtime, which can hold the data of an earlier environment with this name
+		if ((_ChangedSettings & (EEnvironmentSetting_ParentApplication | EEnvironmentSetting_ContainerRuntime)) && _Environment.m_bDataRemovalStarted)
 			return fg_Format("The data of environment '{}' is being deleted. Remove the environment with --delete-application-data to finish that.", _Environment.m_Name);
 
 		if ((_ChangedSettings & (EEnvironmentSetting_VMImage | EEnvironmentSetting_ParentApplication)))
@@ -138,6 +138,27 @@ namespace NMib::NCloud::NAppManager
 
 		if (_ChangedSettings & EEnvironmentSetting_Type)
 			return "Remove and add the environment to change its type";
+
+		// A stopped container can still exist in its original runtime. Keep that runtime until the container has been removed.
+		if ((_ChangedSettings & EEnvironmentSetting_ContainerRuntime) && !_Environment.m_InstanceState.m_ContainerFingerprint.f_IsEmpty())
+			return "The container of the environment exists. Remove and add the environment to change its container runtime.";
+
+		// Keep the runtime fixed while the environment is starting, running or stopping so teardown reaches the correct instance.
+		if ((_ChangedSettings & EEnvironmentSetting_ContainerRuntime) && (_Environment.f_IsStarted() || _Environment.m_bStarting || _Environment.m_bStopping))
+			return "Stop the environment before changing the container runtime";
+
+		// Keep the same runtime through replacement because the pull and removal must use the same container store.
+		if ((_ChangedSettings & EEnvironmentSetting_ContainerRuntime) && _Environment.m_bReplacingContainerAfterPull)
+			return "The container of the environment is being replaced after a pull. Remove and add the environment to change its container runtime.";
+
+		if ((_ChangedSettings & EEnvironmentSetting_ContainerRuntime) && fp_EnvironmentUsesRemoteStorage(_Environment))
+		{
+			for (auto &pApplication : mp_pThis->mp_Applications)
+			{
+				if (pApplication->m_Settings.m_LaunchEnvironment == _Environment.m_Name)
+					return fg_Format("Application '{}' keeps its files in the storage of the container runtime. Remove the application first.", pApplication->m_Name);
+			}
+		}
 
 		return {};
 	}
@@ -200,10 +221,39 @@ namespace NMib::NCloud::NAppManager
 			co_return {};
 		}
 
-		if (ChangedSettings & (EEnvironmentSetting_ParentApplication | EEnvironmentSetting_AgentApplication))
+		// Check restart access for changes to mounts, parent storage or runtime because they can change the Colima VM's shared directories.
+		EEnvironmentSetting ColimaShareSettings = EEnvironmentSetting_ContainerExtraMounts | EEnvironmentSetting_ParentApplication | EEnvironmentSetting_ContainerRuntime;
+		bool bColimaShareChange = (ChangedSettings & ColimaShareSettings) && (CContainerRuntime::fs_UsesColimaSystem(OldSettings) || CContainerRuntime::fs_UsesColimaSystem(NewSettings));
+		TCVector<CStr> CheckedColimaNames;
+		if (bColimaShareChange)
 		{
-			if (CStr Error = fp_CheckEnvironmentAccounts(NewSettings); !Error.f_IsEmpty())
-				co_return Auditor.f_Exception(Error);
+			CheckedColimaNames = f_RunningColimaEnvironmentNames(_Name);
+			co_await f_CheckEnvironmentRestartAccess(CheckedColimaNames, "Restart environments to change the colima shares in AppManager", _CallingHostInfo);
+
+			if (pEnvironment->m_bDeleted || pEnvironment->m_bRemoving || pEnvironment->m_Settings.f_ChangedSettings(OldSettings) != EEnvironmentSetting_None)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' was changed or removed while its settings changed", _Name));
+		}
+
+		if ((ChangedSettings & EEnvironmentSetting_ContainerRuntime) && !(pEnvironment->f_IsStarted() || pEnvironment->m_bStarting || pEnvironment->m_bStopping))
+		{
+			bool bDataVolumeExists = co_await (fp_EnvironmentDataVolumeExists(pEnvironment) % "Failed to check the data volume of the current container runtime" % Auditor);
+
+			if (pEnvironment->m_bDeleted || pEnvironment->m_bRemoving || pEnvironment->m_Settings.f_ChangedSettings(OldSettings) != EEnvironmentSetting_None)
+				co_return Auditor.f_Exception(fg_Format("Environment '{}' was changed or removed while its container runtime changed", _Name));
+
+			if (bDataVolumeExists)
+			{
+				co_return Auditor.f_Exception
+					(
+						fg_Format
+						(
+							"The data volume of environment '{}' exists in the current container runtime, and another one can't use it. Remove and add the environment to change its "
+							"container runtime. The current one keeps the data unless the environment is removed with --delete-application-data."
+							, _Name
+						)
+					)
+				;
+			}
 		}
 
 		if (ChangedSettings & EEnvironmentSetting_ParentApplication)
@@ -250,6 +300,19 @@ namespace NMib::NCloud::NAppManager
 
 		if (CStr Error = fp_CheckSettingsChangeState(*pEnvironment, NewSettings, ChangedSettings); !Error.f_IsEmpty())
 			co_return Auditor.f_Exception(Error);
+
+		// Recheck the running and starting environments after the storage checks. An additional environment requires a new access check.
+		if (bColimaShareChange)
+		{
+			for (auto &RunningName : f_RunningColimaEnvironmentNames(_Name))
+			{
+				if (CheckedColimaNames.f_Contains(RunningName) < 0)
+				{
+					Auditor.f_Error(fg_Format("Colima environment '{}' is now running or starting and needs a restart access check", RunningName));
+					co_return DMibErrorInstance("An additional Colima environment needs a restart access check. Change the settings again.");
+				}
+			}
+		}
 
 		pEnvironment->m_Settings = NewSettings;
 

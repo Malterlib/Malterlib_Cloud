@@ -186,6 +186,9 @@ namespace NMib::NCloud::NAppManager
 		_pEnvironment->m_bStarting = true;
 		_pEnvironment->m_bStopping = false;
 
+		// Keep the shared runtime use until cleanup clears the starting flag so a Colima restart can include this environment in its stop pass.
+		TCSharedPointer<CActorSubscription> pContainerSystemUse = fg_Construct();
+
 		bool bConnected = false;
 		CExceptionPointer pStartError; // Stays empty when the start ends without a result, as when the AppManager is destroyed.
 		auto Cleanup = g_OnScopeExit / [&, _pEnvironment]
@@ -209,7 +212,7 @@ namespace NMib::NCloud::NAppManager
 			}
 		;
 
-		auto StartResult = co_await fp_StartEnvironmentInstance(_pEnvironment).f_Wrap();
+		auto StartResult = co_await fp_StartEnvironmentInstance(_pEnvironment, pContainerSystemUse).f_Wrap();
 		if (!StartResult)
 		{
 			pStartError = StartResult.f_GetException();

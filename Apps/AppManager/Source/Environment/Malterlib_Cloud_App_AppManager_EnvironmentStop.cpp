@@ -389,6 +389,12 @@ namespace NMib::NCloud::NAppManager
 		}
 	}
 
+	void CAppManagerActor::CEnvironmentManager::f_EndColimaWaitsAtShutdown()
+	{
+		if (mp_ColimaSystem)
+			mp_ColimaSystem(&CColimaSystemActor::f_BeginShutdown) > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to end the colima waits at shutdown");
+	}
+
 	void CAppManagerActor::CEnvironmentManager::f_CloseGuestWorkAtShutdown()
 	{
 		for (auto &pEnvironment : m_Environments)
@@ -427,6 +433,24 @@ namespace NMib::NCloud::NAppManager
 		co_await fg_AllDone(Destroys).f_Timeout(mp_pThis->mp_Shutdown.f_ForceStopTimeLeft(), "Timed out destroying the instances of environments").f_Wrap()
 			> LogError.f_Warning("Failed to destroy the instances of environments")
 		;
+
+		// Retain the actor references so an operation that resumes after destruction gets an actor error instead of trying to use an empty
+		// handle.
+		if (mp_ColimaSystem)
+		{
+			co_await fg_TempCopy(mp_ColimaSystem).f_Destroy().f_Timeout(mp_pThis->mp_Shutdown.f_ForceStopTimeLeft(), "Timed out destroying the colima system").f_Wrap()
+				> LogError.f_Warning("Failed to destroy the colima system")
+			;
+		}
+
+#ifdef DPlatformFamily_macOS
+		if (mp_AppleContainerSystem)
+		{
+			co_await fg_TempCopy(mp_AppleContainerSystem).f_Destroy().f_Timeout(mp_pThis->mp_Shutdown.f_ForceStopTimeLeft(), "Timed out destroying the Apple container system").f_Wrap()
+				> LogError.f_Warning("Failed to destroy the Apple container system")
+			;
+		}
+#endif
 
 		co_return {};
 	}

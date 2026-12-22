@@ -41,8 +41,9 @@ namespace NMib::NCloud
 		uint64 m_MemoryLimitMB = 0;
 		fp64 m_CPULimit = 0.0;
 		bool m_bReadOnly = false;                                   /// A read-only root still has a writable /tmp tmpfs.
-		NContainer::TCMap<NStr::CStr, NStr::CStr> m_Mounts;         /// Maps host paths to container paths.
+		NContainer::TCMap<NStr::CStr, NStr::CStr> m_Mounts;         /// Maps host paths or runtime volume names to container paths.
 		NContainer::TCMap<NStr::CStr, NStr::CStr> m_ReadOnlyMounts; /// Maps host paths to read-only container paths.
+		bool m_bAppleContainer = false;                             /// Selects the Apple runtime's read-only bind-mount syntax.
 		NContainer::TCVector<NStr::CStr> m_ExtraArguments;
 		NContainer::TCMap<NStr::CStr, NStr::CStr> m_AddHosts;       /// Maps host names to addresses, including runtime aliases such as host-gateway.
 		NContainer::TCVector<NStr::CStr> m_PassEnvironment;         /// NAME forwards a client environment variable. NAME=value sets it explicitly.
@@ -52,8 +53,10 @@ namespace NMib::NCloud
 	};
 
 	NContainer::TCVector<NStr::CStr> fg_AppManager_BuildContainerRunArguments(CAppManagerContainerLaunch const &_Launch);
+	bool fg_AppManager_ContainerErrorReportsMissing(NStr::CStr const &_RuntimeExecutable, NStr::CStr const &_ErrorOutput);
+	bool fg_AppManager_ContainerVolumeErrorReportsMissing(NStr::CStr const &_RuntimeExecutable, NStr::CStr const &_ErrorOutput);
+	NStr::CStr fg_AppManager_BuildAppleContainerApiServerPlist(NStr::CStr const &_ApiServer, NStr::CStr const &_AppRoot, NStr::CStr const &_InstallRoot);
 	constexpr ch8 const *gc_pContainerOwnerLabel = "malterlib.appmanager.owner";
-	bool fg_AppManager_ContainerErrorReportsMissing(NStr::CStr const &_ErrorOutput);
 	NStr::CStr fg_AppManager_EnvironmentContainerName(NStr::CStr const &_TransformedEnvironmentName);
 	NStr::CStr fg_AppManager_DataDeleteContainerName(NStr::CStr const &_TransformedEnvironmentName);
 
@@ -123,6 +126,16 @@ namespace NMib::NCloud
 	bool fg_AppManager_HasLinkedParent(NStr::CStr const &_Directory, NStr::CStr const &_File);
 	NStr::CStr fg_AppManager_FoldFileName(NStr::CStr const &_File);
 	bool fg_AppManager_IsInPrivateDirectory(NStr::CStr const &_File);
+#ifndef DPlatformFamily_Windows
+	auto fg_AppManager_DeleteEnvironmentFiles
+		(
+			NStr::CStr const &_StorageDirectory
+			, NContainer::TCSet<NStr::CStr> const &_KeptEntries
+			, NFunction::TCFunctionNoAlloc<void ()> const &_fCheckAbort
+		)
+		-> bool
+	;
+#endif
 	void fg_AppManager_DeleteApplicationFile(NStr::CStr const &_Directory, NStr::CStr const &_File);
 	void fg_AppManager_CreateApplicationDirectory(NStr::CStr const &_Directory, NStr::CStr const &_RelativeDirectory);
 	void fg_AppManager_SetApplicationDirectoryOwners

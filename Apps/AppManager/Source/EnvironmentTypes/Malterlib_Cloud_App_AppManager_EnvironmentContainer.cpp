@@ -29,6 +29,14 @@ namespace NMib::NCloud::NAppManager
 			)
 		;
 
+		// Refuse an Apple named volume for any parent application because the volume lives outside the parent's directory.
+		if (mp_ContainerOptions.m_Data.m_Storage == EContainerDataStorage::mc_NamedVolume && !mp_Options.m_Config.m_Settings.m_ParentApplication.f_IsEmpty())
+			co_return DMibErrorInstance("Environments with a parent application need the Colima container runtime on this host");
+
+		// Each source has one target, so such a mount would replace the one for the application data
+		if (mp_Options.m_Config.m_Settings.m_ContainerExtraMounts.f_FindEqual(mp_ContainerOptions.m_Data.f_MountSource()))
+			co_return DMibErrorInstance("The extra mounts cannot contain '{}', which holds the application data of the environment"_f << mp_ContainerOptions.m_Data.f_MountSource());
+
 		mp_AgentAddress = _Agent.m_Address;
 
 		{
@@ -93,6 +101,7 @@ namespace NMib::NCloud::NAppManager
 			mp_State.m_ContainerFingerprint = Fingerprint;
 
 			mp_ClientArguments = fg_AppManager_BuildContainerRunArguments(Launch);
+			mp_bCreatesContainer = true;
 		}
 
 		// Record only the mount sources supplied by AppManager. Extra runtime arguments can add mounts that it does not track.
@@ -117,6 +126,16 @@ namespace NMib::NCloud::NAppManager
 		Launch.m_RequestTicketMagic = mp_State.m_ContainerRequestTicketMagic;
 
 		co_return co_await mp_AgentProcess.f_Launch(fg_Move(Launch), mp_AgentAddress);
+	}
+
+	TCFuture<CEnvironmentAgentSetup> CContainerEnvironmentActor::f_SetupAgent()
+	{
+		auto Setup = co_await CEnvironmentActor::f_SetupAgent();
+
+		if (mp_bCreatesContainer && mp_ContainerOptions.m_Container.m_Runtime.f_IsAppleContainer())
+			Setup.m_ConnectTimeout = 600.0;
+
+		co_return fg_Move(Setup);
 	}
 
 	// Stop through the runtime first and let the attached client exit. Terminate it only if it remains after the wait.
@@ -170,6 +189,7 @@ namespace NMib::NCloud::NAppManager
 	CAppManagerContainerLaunch CContainerEnvironmentActor::fp_BuildLaunch(CEnvironmentAgentParams const &_Agent) const
 	{
 		auto &Settings = mp_Options.m_Config.m_Settings;
+		bool bAppleContainer = mp_ContainerOptions.m_Container.m_Runtime.f_IsAppleContainer();
 
 		CStr AgentRoot = gc_pContainerAgentRoot;
 		CStr StateRoot = CStr(gc_pContainerDataRoot) / "Agent";
@@ -193,10 +213,12 @@ namespace NMib::NCloud::NAppManager
 		Launch.m_Executable = AgentRoot / "Current" / CFile::fs_GetFile(_Agent.m_Executable);
 		Launch.m_Parameters = {"--daemon-run-standalone", "--log-to-stderr"};
 
-		// An empty network setting uses the runtime default, which other containers can share. The agent connects over a mounted Unix socket.
+		// An empty network setting uses the runtime default, which other containers can share. The agent connects over a mounted Unix
+		// socket or the runtime VM's network.
 		Launch.m_Network = Settings.m_ContainerNetwork;
 
 		Launch.m_ReadOnlyMounts[mp_ContainerOptions.m_AgentDirectory] = AgentRoot;
+		Launch.m_bAppleContainer = bAppleContainer;
 
 		Launch.m_Mounts[mp_ContainerOptions.m_Data.f_MountSource()] = gc_pContainerDataRoot;
 
@@ -208,7 +230,7 @@ namespace NMib::NCloud::NAppManager
 		for (auto &Mount : Settings.m_ContainerExtraMounts)
 			Launch.m_Mounts[Settings.m_ContainerExtraMounts.fs_GetKey(Mount)] = Mount;
 
-		if (auto &Host = mp_ContainerOptions.m_LocalHost; Launch.m_Network != "host" && !Host.f_IsEmpty() && !Host.f_StartsWith("UNIX("))
+		if (auto &Host = mp_ContainerOptions.m_LocalHost; Launch.m_Network != "host" && !bAppleContainer && !Host.f_IsEmpty() && !Host.f_StartsWith("UNIX("))
 			Launch.m_AddHosts[Host] = "host-gateway";
 
 		// Keep agent identity in its deployment settings. Other processes in the container can inherit the launch environment.

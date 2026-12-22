@@ -68,6 +68,25 @@ namespace NMib::NCloud::NAppManager
 		CEnvironmentSettings NewSettings;
 		NewSettings.f_ApplySettings(_ChangedSettings, _Settings);
 
+		co_await (f_CheckApplicationDirectoryOwners(NewSettings.m_ParentApplication) % Auditor);
+
+		// Check access to already running and starting Colima environments before adding shares that can require their restart.
+		if (CContainerRuntime::fs_UsesColimaSystem(NewSettings))
+		{
+			auto CheckedNames = f_RunningColimaEnvironmentNames(_Name);
+
+			co_await f_CheckEnvironmentRestartAccess(CheckedNames, "Restart environments to share the directories of a colima environment in AppManager", _CallingHostInfo);
+
+			for (auto &RunningName : f_RunningColimaEnvironmentNames(_Name))
+			{
+				if (CheckedNames.f_Contains(RunningName) < 0)
+				{
+					Auditor.f_Error(fg_Format("Colima environment '{}' is now running or starting and needs a restart access check", RunningName));
+					co_return DMibErrorInstance("An additional Colima environment needs a restart access check. Add the environment again.");
+				}
+			}
+		}
+
 		if (m_Environments.f_FindEqual(_Name))
 			co_return Auditor.f_Exception(fg_Format("Environment '{}' already exists", _Name));
 

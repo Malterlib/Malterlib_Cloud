@@ -374,7 +374,7 @@ namespace NMib::NCloud::NAppManager
 				continue;
 			}
 
-			// Defer updates that would start an environment before its settings batch has finished stopping the other environments.
+			// Defer updates that would start a Colima environment before its settings batch has finished stopping the other environments.
 			if (!pApplication->m_Settings.m_LaunchEnvironment.f_IsEmpty())
 			{
 				auto *pEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(pApplication->m_Settings.m_LaunchEnvironment);

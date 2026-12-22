@@ -90,7 +90,11 @@ namespace NMib::NCloud::NAppManager
 	// The host's virtio forwarder delivers VM connections to this Unix-domain socket.
 	bool CAppManagerActor::CEnvironmentManager::fp_EnvironmentUsesAgentSocket(CEnvironment const &_Environment)
 	{
-		return _Environment.m_Settings.f_Traits().m_bRunsInGuest;
+		auto Traits = _Environment.m_Settings.f_Traits();
+		if (Traits.m_bHasContainer)
+			return f_GetContainerRuntime(_Environment).f_UsesAgentSocket();
+
+		return Traits.m_bRunsInGuest;
 	}
 
 	CAppManagerEnvironmentSocketDirectory CAppManagerActor::CEnvironmentManager::fp_GetEnvironmentAgentSocketDirectory(CEnvironment const &_Environment)
@@ -114,7 +118,7 @@ namespace NMib::NCloud::NAppManager
 	{
 #ifndef DPlatformFamily_Linux
 		if (_pEnvironment->m_Settings.f_Traits().m_bHasContainer)
-			co_return DMibErrorInstance("Docker environments need a Linux host.");
+			co_return DMibErrorInstance("Docker environments need a Linux host. On macOS, use the AppleContainer or Colima container runtime.");
 #endif
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
@@ -145,31 +149,197 @@ namespace NMib::NCloud::NAppManager
 		co_return Address.m_URL;
 	}
 
+	TCFuture<CStr> CAppManagerActor::CEnvironmentManager::fp_FindHostAddressForContainers(TCSharedPointer<CEnvironment> _pEnvironment)
+	{
+		CContainerRuntime Runtime = f_GetContainerRuntime(*_pEnvironment);
+
+		if (Runtime.m_bColimaSystem)
+			co_return "192.168.5.2";
+
+		CStr Network = _pEnvironment->m_Settings.m_ContainerNetwork;
+		if (Network.f_IsEmpty())
+			Network = "default";
+
+		// Inspect the network by name. Container creation uses the original setting with its attachment options.
+		if (aint iOptions = Network.f_Find(","); iOptions >= 0)
+			Network = Network.f_Left(iOptions);
+
+		auto Launch = Runtime.f_Command(fg_CreateVector<CStr>("network", "inspect", Network), "AppleContainer/NetworkInspect");
+		Launch.m_SimpleFlags = CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode;
+
+		auto Result = co_await mp_pThis->mp_Shutdown.f_Launcher()(&CProcessLauncherActor::f_LaunchShortCommand, fg_Move(Launch), CProcessLauncherActor::mc_ShortCommandTimeout).f_Wrap();
+		if (!Result)
+			co_return DMibErrorInstance("Failed to inspect container network '{}': {}"_f << Network << Result.f_GetExceptionStr());
+
+		CStr HostAddress;
+		{
+			auto CaptureScope = co_await (g_CaptureExceptions % "Failed to parse the container network inspect output");
+
+			CJsonOrdered Json = CJsonOrdered::fs_FromString(Result->f_GetStdOut());
+			if (Json.f_IsArray())
+			{
+				for (auto &Item : Json.f_Array())
+				{
+					if (auto *pStatus = Item.f_GetMember("status"))
+					{
+						if (auto *pGateway = pStatus->f_GetMember("ipv4Gateway"))
+							HostAddress = pGateway->f_AsString();
+					}
+
+					break;
+				}
+			}
+		}
+
+		if (HostAddress.f_IsEmpty())
+			co_return DMibErrorInstance("Container network '{}' has no reported IPv4 gateway"_f << Network);
+
+		co_return HostAddress;
+	}
+
 	TCFuture<NWeb::NHTTP::CUrl> CAppManagerActor::CEnvironmentManager::f_EnsureEnvironmentListen(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
 		if (!_pEnvironment->m_Settings.f_Traits().m_bRunsInGuest)
 			co_return mp_pThis->mp_State.m_LocalAddress;
 
-		co_return co_await fp_EnsureAgentSocketListen(_pEnvironment);
+		if (fp_EnvironmentUsesAgentSocket(*_pEnvironment))
+			co_return co_await fp_EnsureAgentSocketListen(_pEnvironment);
+
+		CStr HostAddress = co_await fp_FindHostAddressForContainers(_pEnvironment);
+
+		for (aint Attempt = 0;; ++Attempt)
+		{
+			bool bNewPort = false;
+			if (!_pEnvironment->m_ListenPort)
+			{
+				bNewPort = true;
+
+				CStr Random = fg_RandomID();
+				uint32 Seed = 0;
+				ch8 const *pRandom = Random.f_GetStr();
+				for (umint iChar = 0; iChar < Random.f_GetLen(); ++iChar)
+					Seed = Seed * 31 + uint32(uint8(pRandom[iChar]));
+
+				_pEnvironment->m_ListenPort = 20000 + Seed % 40000;
+			}
+
+			// Bind the wildcard address so a persisted listen can restore before the shared network is ready. Advertise the address the
+			// guest can reach.
+			NWeb::NHTTP::CUrl ListenUrl;
+			if (!ListenUrl.f_Decode("wss://0.0.0.0:{}/"_f << _pEnvironment->m_ListenPort))
+				co_return DMibErrorInstance("Could not construct the environment's listen address");
+
+			NWeb::NHTTP::CUrl AgentUrl;
+			if (!AgentUrl.f_Decode("wss://{}:{}/"_f << HostAddress << _pEnvironment->m_ListenPort))
+				co_return DMibErrorInstance("Failed to create the environment agent address for host '{}'"_f << HostAddress);
+
+			// Reuse a port already held by an environment listen. A listen on an otherwise unused port may belong to another service, so
+			// choose a different port.
+			bool bEnvironmentPort = !bNewPort;
+			for (auto &pEnvironment : m_Environments)
+			{
+				if (pEnvironment != _pEnvironment && pEnvironment->m_ListenPort == _pEnvironment->m_ListenPort)
+					bEnvironmentPort = true;
+			}
+
+			CDistributedActorTrustManager_Address DirectAddress;
+			DirectAddress.m_URL = AgentUrl;
+
+			CDistributedActorTrustManager_Address Address;
+			Address.m_URL = ListenUrl;
+
+			bool bHasDirectListen = co_await mp_pThis->mp_State.m_TrustManager(&CDistributedActorTrustManager::f_HasListen, DirectAddress);
+			bool bHasListen = co_await mp_pThis->mp_State.m_TrustManager(&CDistributedActorTrustManager::f_HasListen, Address);
+
+			if (!bEnvironmentPort && (bHasDirectListen || bHasListen))
+			{
+				_pEnvironment->m_ListenPort = 0;
+
+				if (Attempt == 2)
+					co_return DMibErrorInstance("Failed to find a free port for the environment listen: '{}' is used by another listen"_f << ListenUrl.f_Encode());
+
+				continue;
+			}
+
+			// Remove the old direct listen so restart cannot restore it alongside the replacement.
+			if (bHasDirectListen)
+				co_await mp_pThis->mp_State.m_TrustManager(&CDistributedActorTrustManager::f_RemoveListen, DirectAddress);
+
+			if (bHasListen)
+				co_return AgentUrl;
+
+			if (_pEnvironment->m_bDeleted)
+				co_return DMibErrorInstance("Environment '{}' was removed"_f << _pEnvironment->m_Name);
+
+			auto AddResult = co_await mp_pThis->mp_State.m_TrustManager(&CDistributedActorTrustManager::f_AddListen, Address, 0).f_Wrap();
+			if (AddResult)
+			{
+				DMibLogWithCategory
+					(
+						Malterlib/Cloud/AppManager
+						, Info
+						, "Added listen '{}' for environment '{}' reached through '{}'"
+						, ListenUrl.f_Encode()
+						, _pEnvironment->m_Name
+						, AgentUrl.f_Encode()
+					)
+				;
+
+				co_await fp_UpdateEnvironmentJson(_pEnvironment).f_Wrap() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to save environment listen state");
+
+				co_return AgentUrl;
+			}
+
+			if (Attempt == 2)
+				co_return DMibErrorInstance("Failed to add environment listen '{}': {}"_f << ListenUrl.f_Encode() << AddResult.f_GetExceptionStr());
+
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Failed to add environment listen '{}', trying another port: {}", ListenUrl.f_Encode(), AddResult.f_GetExceptionStr());
+
+			// The trust manager's listen check cannot detect a port held by another process.
+			_pEnvironment->m_ListenPort = 0;
+		}
 	}
 
 	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_RemoveEnvironmentListen(TCSharedPointer<CEnvironment> _pEnvironment)
 	{
-		if (!fp_EnvironmentUsesAgentSocket(*_pEnvironment))
-			co_return {};
+		TCVector<CStr> ListenUrls;
 
-		CStr ListenUrl = "wss://[UNIX(666):{}]/"_f << fp_GetEnvironmentAgentSocketPath(*_pEnvironment);
+		// Keep the shared wildcard listen until the last environment using its port is removed.
+		if (_pEnvironment->m_ListenPort)
+		{
+			bool bShared = false;
+			for (auto &pEnvironment : m_Environments)
+			{
+				if (pEnvironment != _pEnvironment && pEnvironment->m_ListenPort == _pEnvironment->m_ListenPort)
+					bShared = true;
+			}
 
-		CDistributedActorTrustManager_Address Address;
-		if (!Address.m_URL.f_Decode(ListenUrl))
-			co_return DMibErrorInstance("Failed to decode the environment listen address '{}'"_f << ListenUrl);
+			if (!bShared)
+				ListenUrls.f_Insert("wss://0.0.0.0:{}/"_f << _pEnvironment->m_ListenPort);
+		}
 
-		if (!co_await mp_pThis->mp_State.m_TrustManager(&CDistributedActorTrustManager::f_HasListen, Address))
-			co_return {};
+		if (fp_EnvironmentUsesAgentSocket(*_pEnvironment))
+		{
+			ListenUrls.f_Insert
+				(
+					CDistributedAppActor_Settings::fs_GetLocalSocketURL("UNIX(666):{}"_f << fp_GetEnvironmentAgentSocketPath(*_pEnvironment), ELocalSocketFlag::mc_None).f_Encode()
+				)
+			;
+		}
 
-		co_await (mp_pThis->mp_State.m_TrustManager(&CDistributedActorTrustManager::f_RemoveListen, Address) % "Failed to remove the environment listen");
+		for (auto &ListenUrl : ListenUrls)
+		{
+			CDistributedActorTrustManager_Address Address;
+			if (!Address.m_URL.f_Decode(ListenUrl))
+				co_return DMibErrorInstance("Failed to decode the environment listen address '{}'"_f << ListenUrl);
 
-		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Removed listen '{}' of environment '{}'", ListenUrl, _pEnvironment->m_Name);
+			if (!co_await mp_pThis->mp_State.m_TrustManager(&CDistributedActorTrustManager::f_HasListen, Address))
+				continue;
+
+			co_await (mp_pThis->mp_State.m_TrustManager(&CDistributedActorTrustManager::f_RemoveListen, Address) % "Failed to remove the environment listen");
+
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Removed listen '{}' of environment '{}'", ListenUrl, _pEnvironment->m_Name);
+		}
 
 		co_return {};
 	}

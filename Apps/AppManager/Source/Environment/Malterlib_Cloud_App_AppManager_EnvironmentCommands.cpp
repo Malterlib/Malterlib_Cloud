@@ -148,8 +148,7 @@ namespace NMib::NCloud::NAppManager
 			co_return 1;
 		}
 
-		TCVector<CStr> Parts;
-		Parts.f_Insert(mp_pEnvironmentManager->f_GetContainerRuntime().m_Executable);
+		TCVector<CStr> Parts = mp_pEnvironmentManager->f_GetContainerRuntime(*pEnvironment).f_ShellCommandPrefix();
 		Parts.f_Insert("exec");
 		Parts.f_Insert("--interactive");
 		Parts.f_Insert("--tty");
@@ -169,6 +168,143 @@ namespace NMib::NCloud::NAppManager
 		co_await _pCommandLine->f_StdOut("{}\n"_f << Command);
 
 		co_return 0;
+	}
+
+	TCFuture<uint32> CAppManagerActor::fp_CommandLine_ColimaSettings(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
+	{
+		auto CallingHostInfo = fg_GetCallingHostInfo();
+		auto Auditor = f_Auditor({}, CallingHostInfo);
+
+		NContainer::TCMap<NStr::CStr, NContainer::TCVector<CPermissionQuery>> Permissions;
+
+		Permissions["Command"] = {{"AppManager/CommandAll", "AppManager/Command/ColimaSettings"}};
+
+		NContainer::TCMap<NStr::CStr, bool> HasPermissions = co_await
+			(
+				mp_Permissions.f_HasPermissions("Change colima settings in AppManager", Permissions, CallingHostInfo) % "Permission denied changing colima settings" % Auditor
+			)
+		;
+
+		if (!HasPermissions["Command"])
+			co_return Auditor.f_AccessDenied("(Colima settings, command)", Permissions["Command"]);
+
+		int64 nCPUs = _Params["CPUCount"].f_Integer();
+		int64 MemoryMB = _Params["MemoryMB"].f_Integer();
+		int64 DiskGB = _Params["DiskGB"].f_Integer();
+
+		auto fApplyGivenValues = [=](CColimaSizing &o_Sizing)
+			{
+				if (nCPUs >= 0)
+					o_Sizing.m_CPUCount = uint32(nCPUs);
+				if (MemoryMB >= 0)
+					o_Sizing.m_MemoryMB = uint64(MemoryMB);
+				if (DiskGB >= 0)
+					o_Sizing.m_DiskGB = uint64(DiskGB);
+			}
+		;
+
+		if (uint64 CurrentDiskGB = mp_pEnvironmentManager->m_ColimaSizing.m_DiskGB; DiskGB > 0 && uint64(DiskGB) < CurrentDiskGB)
+			co_return Auditor.f_Exception(fg_Format("The requested disk size is below the configured Colima disk size of {} GiB", CurrentDiskGB));
+
+		CColimaSizing Sizing = mp_pEnvironmentManager->m_ColimaSizing;
+		fApplyGivenValues(Sizing);
+
+		bool bChanged = Sizing != mp_pEnvironmentManager->m_ColimaSizing;
+
+		TCVector<TCSharedPointer<CEnvironment>> RestartEnvironments;
+		if (bChanged)
+		{
+			TCVector<CStr> RestartNames;
+			for (auto &pEnvironment : mp_pEnvironmentManager->m_Environments)
+			{
+				if (!mp_pEnvironmentManager->f_UsesColimaSystem(pEnvironment))
+					continue;
+
+				if (!pEnvironment->f_IsStarted() && !pEnvironment->m_bStarting)
+					continue;
+
+				RestartEnvironments.f_Insert(fg_TempCopy(pEnvironment));
+				RestartNames.f_Insert(pEnvironment->m_Name);
+			}
+
+			co_await mp_pEnvironmentManager->f_CheckEnvironmentRestartAccess(RestartNames, "Restart environments to apply colima settings in AppManager", CallingHostInfo);
+
+			for (auto &RunningName : mp_pEnvironmentManager->f_RunningColimaEnvironmentNames({}))
+			{
+				if (RestartNames.f_Contains(RunningName) < 0)
+				{
+					Auditor.f_Error(fg_Format("Colima environment '{}' is now running or starting and needs a restart access check", RunningName));
+					co_return DMibErrorInstance("An additional Colima environment needs a restart access check. Change the settings again.");
+				}
+			}
+
+			for (auto &pEnvironment : RestartEnvironments)
+			{
+				auto *pCurrentEnvironment = mp_pEnvironmentManager->m_Environments.f_FindEqual(pEnvironment->m_Name);
+				if (!pCurrentEnvironment || *pCurrentEnvironment != pEnvironment)
+					co_return Auditor.f_Exception(fg_Format("Colima environment '{}' was removed while access was checked. Change the settings again.", pEnvironment->m_Name));
+			}
+
+			// A replacement after a pull can apply VM settings before the batch has stopped its environments. Refuse that overlap.
+			for (auto &pEnvironment : mp_pEnvironmentManager->m_Environments)
+			{
+				if (mp_pEnvironmentManager->f_UsesColimaSystem(pEnvironment) && pEnvironment->m_bReplacingContainerAfterPull)
+				{
+					Auditor.f_Error(fg_Format("Environment '{}' is being replaced after a pull", pEnvironment->m_Name));
+					co_return DMibErrorInstance("A Colima container is being replaced after an image pull. Retry after replacement.");
+				}
+			}
+
+			// Refuse a concurrent settings change because an active batch already owns restoration of the environments it stops.
+			if (mp_pEnvironmentManager->m_nColimaSettingsBatches)
+				co_return Auditor.f_Exception("Colima settings are already being applied. Retry after this settings change finishes.");
+
+			// Apply changes to the current sizing after permissions are checked so unrelated concurrent edits are preserved.
+			fApplyGivenValues(mp_pEnvironmentManager->m_ColimaSizing);
+			Sizing = mp_pEnvironmentManager->m_ColimaSizing;
+		}
+
+		COnScopeExitShared SettingsBatch;
+		if (bChanged)
+			SettingsBatch = mp_pEnvironmentManager->f_BeginColimaSettingsBatch();
+
+		auto fFormatValue = [](uint64 _Value) -> CStr
+			{
+				if (!_Value)
+					return "default";
+
+				return CStr::fs_ToStr(_Value);
+			}
+		;
+
+		CStr Output = "CPU count: {}\n"
+			"Memory MiB: {}\n"
+			"Disk GiB: {}\n"_f
+			<< fFormatValue(Sizing.m_CPUCount)
+			<< fFormatValue(Sizing.m_MemoryMB)
+			<< fFormatValue(Sizing.m_DiskGB)
+		;
+
+		if (!bChanged)
+		{
+			co_await _pCommandLine->f_StdOut(Output);
+			co_return 0;
+		}
+
+		{
+			auto &ColimaJson = mp_State.m_StateDatabase.m_Data["ColimaSettings"];
+			ColimaJson["CPUCount"] = int64(Sizing.m_CPUCount);
+			ColimaJson["MemoryMB"] = int64(Sizing.m_MemoryMB);
+			ColimaJson["DiskGB"] = int64(Sizing.m_DiskGB);
+		}
+
+		co_await (mp_State.m_StateDatabase.f_Save() % "Failed to save state" % Auditor);
+		Auditor.f_Info("Changed the settings of the Colima VM");
+
+		// Continue applying the saved settings even if progress reporting loses its client.
+		bool bConnected = co_await fp_CommandLineProgress(_pCommandLine, true, Output, false);
+
+		co_return co_await mp_pEnvironmentManager->f_RestartEnvironmentsForSettings(fg_Move(RestartEnvironments), _pCommandLine, bConnected);
 	}
 
 	TCFuture<uint32> CAppManagerActor::fp_CommandLine_EnumEnvironments(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
@@ -204,9 +340,12 @@ namespace NMib::NCloud::NAppManager
 			if (Environment.m_Type == CAppManagerInterface::EEnvironmentType_Container)
 			{
 				fAddProperty(Settings, "Image", Environment.m_ContainerImage);
+				fAddProperty(Settings, "Runtime", Environment.m_ContainerRuntime);
 				fAddProperty(Settings, "Network", Environment.m_ContainerNetwork);
 				if (Environment.m_bContainerReadOnly)
 					fAddProperty(Settings, "Read only", Environment.m_bContainerReadOnly);
+				if (Environment.m_ContainerRuntime == "Colima" && Environment.m_VMDataDiskGB != 0)
+					fAddProperty(Settings, "Initial data disk GiB", Environment.m_VMDataDiskGB);
 				if (bVerbose)
 				{
 					fAddProperty(Settings, "Extra mounts", "{}"_f << Environment.m_ContainerExtraMounts);

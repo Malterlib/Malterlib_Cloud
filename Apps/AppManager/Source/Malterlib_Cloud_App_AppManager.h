@@ -28,6 +28,8 @@
 #include "Environment/Malterlib_Cloud_App_AppManager_Environment.h"
 #include "Environment/Malterlib_Cloud_App_AppManager_EnvironmentLease.h"
 #include "Environment/Malterlib_Cloud_App_AppManager_EnvironmentSettings.h"
+#include "EnvironmentTypes/Malterlib_Cloud_App_AppManager_AppleContainerSystem.h"
+#include "EnvironmentTypes/Malterlib_Cloud_App_AppManager_ColimaSystem.h"
 #include "EnvironmentTypes/Malterlib_Cloud_App_AppManager_EnvironmentContainer.h"
 
 namespace NMib::NCloud::NAppManager
@@ -982,6 +984,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<uint32> fp_CommandLine_StopEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_RestartEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_EnvironmentBash(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
+		TCFuture<uint32> fp_CommandLine_ColimaSettings(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_PullEnvironment(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		TCFuture<uint32> fp_CommandLine_CreateVMImage(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine);
 		CStr fp_GetVMImageBaseDirectory(CStr const &_ParentApplication, CStr &o_Error);

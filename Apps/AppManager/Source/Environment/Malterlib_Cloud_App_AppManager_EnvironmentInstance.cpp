@@ -37,9 +37,9 @@ namespace NMib::NCloud::NAppManager
 		return Config;
 	}
 
-	// Starts the environment in an actor of its own, and returns once its agent is connected. An aborted start leaves an instance that it launched to
-	// the stop, removal or shutdown that aborted it.
-	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_StartEnvironmentInstance(TCSharedPointer<CEnvironment> _pEnvironment)
+	// Start the instance on its own actor and wait for its agent to connect. Retain the container runtime lease through the caller's
+	// startup cleanup. If another operation aborts a launched instance, that operation handles teardown.
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_StartEnvironmentInstance(TCSharedPointer<CEnvironment> _pEnvironment, TCSharedPointer<CActorSubscription> _pContainerSystemUse)
 	{
 		auto CheckDestroy = co_await mp_pThis->f_CheckDestroyedOnResume();
 
@@ -48,7 +48,7 @@ namespace NMib::NCloud::NAppManager
 		// Request a stop of the tracked instance before deploying new agent files.
 		co_await fp_StopEnvironmentInstance(_pEnvironment, false);
 
-		auto PrepareResult = co_await fp_PrepareEnvironmentInstance(_pEnvironment).f_Wrap();
+		auto PrepareResult = co_await fp_PrepareEnvironmentInstance(_pEnvironment, _pContainerSystemUse).f_Wrap();
 		if (!PrepareResult)
 		{
 			bool bAborted = !!fp_CheckEnvironmentStartAborted(*_pEnvironment);
@@ -151,7 +151,7 @@ namespace NMib::NCloud::NAppManager
 		co_return fg_Move(PrepareResult);
 	}
 
-	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_PrepareEnvironmentInstance(TCSharedPointer<CEnvironment> _pEnvironment)
+	TCFuture<void> CAppManagerActor::CEnvironmentManager::fp_PrepareEnvironmentInstance(TCSharedPointer<CEnvironment> _pEnvironment, TCSharedPointer<CActorSubscription> _pContainerSystemUse)
 	{
 		auto CheckAborted = co_await fg_OnResume
 			(
@@ -168,6 +168,9 @@ namespace NMib::NCloud::NAppManager
 		// Skip this reset for VMs because their agents can reuse an installed launch ID. Registration can still match a recorded agent host ID.
 		if (!_pEnvironment->m_Settings.f_Traits().m_bAgentKeepsLaunchID)
 			_pEnvironment->m_LaunchID = {};
+
+		if (_pEnvironment->m_Settings.f_Traits().m_bHasContainer)
+			*_pContainerSystemUse = co_await fp_EnsureContainerSystem(_pEnvironment);
 
 		if (_pEnvironment->m_Settings.f_Traits().m_bRunsInGuest)
 		{
