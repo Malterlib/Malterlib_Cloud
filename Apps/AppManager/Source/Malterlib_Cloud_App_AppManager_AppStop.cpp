@@ -45,20 +45,7 @@ namespace NMib::NCloud::NAppManager
 			co_await fg_AllDone(Destroys).f_Wrap() > LogError.f_Warning("Failed to destroy change notification subscriptions");
 		}
 
-		{
-			TCFutureVector<void> Destroys;
-
-			for (auto &Subscription : mp_UpdateNotificationSubscriptions)
-			{
-				if (Subscription.m_fOnUpdate)
-					fg_Move(Subscription.m_fOnUpdate).f_Destroy() > Destroys;
-
-				fg_Move(Subscription.m_Sequencer).f_Destroy() > Destroys;
-			}
-			mp_UpdateNotificationSubscriptions.f_Clear();
-
-			co_await fg_AllDone(Destroys).f_Wrap() > LogError.f_Warning("Failed to destroy update notification subscriptions");
-		}
+		co_await mp_pUpdateNotifier->f_DestroySubscriptions();
 
 		{
 			TCFutureVector<void> Destroys;
@@ -105,6 +92,7 @@ namespace NMib::NCloud::NAppManager
 
 		co_await mp_pHostMonitor->f_Destroy();
 
+		mp_pUpdateNotifier->f_DestroySequencer();
 		co_await fg_Move(mp_EncryptionSensorReporterSequencer).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy encryption sensor reporter sequencer");
 		co_await fg_Move(mp_EncryptionSensorReporter.m_fReportReadings).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy encryption sensor reporter");
 

@@ -789,6 +789,8 @@ namespace NMib::NCloud
 		if (State.m_Options & EOption_DisableEncryptionStatusSensors)
 			Params.f_Insert("--encryption-status-sensors=false");
 
+		Params.f_Insert(State.m_ExtraAppManagerParams);
+
 		return Params;
 	}
 

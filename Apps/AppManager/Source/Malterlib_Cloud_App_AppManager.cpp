@@ -81,6 +81,7 @@ namespace NMib::NCloud::NAppManager
 		: CDistributedAppActor(CDistributedAppActor_Settings("AppManager").f_AuditCategory("Malterlib/Cloud/AppManager"))
 		, mp_pHostMonitor(fg_Construct(this))
 		, mp_pRebootPrevention(fg_Construct(this))
+		, mp_pUpdateNotifier(fg_Construct(this))
 	{
 		mp_InitialStartupResultFuture = mp_InitialStartupResult.f_Future();
 	}
@@ -300,6 +301,14 @@ namespace NMib::NCloud::NAppManager
 		mp_pHostMonitor->f_ReadIntervals(_Params);
 
 		mp_AutoUpdateDelay = _Params["AutoUpdateDelay"].f_Float();
+		mp_pUpdateNotifier->m_Timeout = _Params["UpdateNotificationTimeout"].f_Float();
+
+		if (mp_pUpdateNotifier->m_Timeout.f_IsInvalid() || mp_pUpdateNotifier->m_Timeout < 0.001)
+		{
+			CExceptionPointer pException = DMibErrorInstance("--update-notification-timeout must be at least 0.001 seconds");
+			fp_InitialStartupFailed(pException);
+			co_return pException;
+		}
 
 		mp_KnownPlatforms[DMalterlibCloudPlatform];
 

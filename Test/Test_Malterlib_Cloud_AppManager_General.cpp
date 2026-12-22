@@ -158,6 +158,102 @@ TCFuture<bool> CAppManager_General_Tests::CUpdateNotificationsState::f_Wait()
 	co_return !Result;
 }
 
+namespace
+{
+	struct CHeldSubscriber
+	{
+		CHeldSubscriber(TCSharedPointer<CTestStateChanges> const &_pChanges);
+
+		TCVector<CAppManagerInterface::CUpdateNotification> m_Notifications;
+		TCPromise<void> m_Release;
+		NTime::CStopwatch m_HeldStopwatch;
+		TCSharedPointer<CTestStateChanges> m_pChanges;
+		umint m_nHandling = 0;
+		umint m_nMaxHandling = 0;
+		bool m_bHold = true;
+		bool m_bHeld = false;
+	};
+
+	CHeldSubscriber::CHeldSubscriber(TCSharedPointer<CTestStateChanges> const &_pChanges)
+		: m_pChanges(_pChanges)
+	{
+	}
+
+	auto fg_HeldSubscriberCallback(TCSharedPointer<CHeldSubscriber> const &_pHeld)
+	{
+		return g_ActorFunctor / [_pHeld](CAppManagerInterface::CUpdateNotification _Notification) -> TCFuture<void>
+			{
+				++_pHeld->m_nHandling;
+				_pHeld->m_nMaxHandling = fg_Max(_pHeld->m_nMaxHandling, _pHeld->m_nHandling);
+
+				bool bHold = _pHeld->m_bHold && _Notification.m_Application == "TestApp";
+				if (bHold)
+				{
+					_pHeld->m_bHold = false;
+					_pHeld->m_bHeld = true;
+					_pHeld->m_HeldStopwatch.f_Start();
+				}
+
+				_pHeld->m_Notifications.f_Insert(fg_Move(_Notification));
+				_pHeld->m_pChanges->f_Changed();
+
+				if (bHold)
+					co_await _pHeld->m_Release.f_Future();
+
+				--_pHeld->m_nHandling;
+
+				co_return {};
+			}
+		;
+	}
+
+	void fg_ReleaseHeldSubscriber(TCSharedPointer<CHeldSubscriber> const &_pHeld)
+	{
+		if (!_pHeld->m_Release.f_IsSet())
+			_pHeld->m_Release.f_SetResult();
+	}
+
+	TCVector<uint64> fg_UpdateSequences(TCVector<CAppManagerInterface::CUpdateNotification> const &_Notifications, CVersionManager::CVersionID const &_VersionID)
+	{
+		TCVector<uint64> Sequences;
+		for (auto &Notification : _Notifications)
+		{
+			if (Notification.m_Application == "TestApp" && Notification.m_VersionID.m_VersionID == _VersionID)
+				Sequences.f_Insert(Notification.m_UniqueSequence);
+		}
+		return Sequences;
+	}
+
+	bool fg_UpdateFinished(TCVector<CAppManagerInterface::CUpdateNotification> const &_Notifications, CVersionManager::CVersionID const &_VersionID)
+	{
+		for (auto &Notification : _Notifications)
+		{
+			if
+			(
+				Notification.m_Application == "TestApp"
+				&& Notification.m_VersionID.m_VersionID == _VersionID
+				&& !Notification.m_bCoordinateWait
+				&& Notification.m_Stage == CAppManagerInterface::EUpdateStage_Finished
+			)
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	bool fg_SequenceAfter(TCVector<CAppManagerInterface::CUpdateNotification> const &_Notifications, CVersionManager::CVersionID const &_VersionID, uint64 _Sequence)
+	{
+		for (auto &Sequence : fg_UpdateSequences(_Notifications, _VersionID))
+		{
+			if (Sequence > _Sequence)
+				return true;
+		}
+		return false;
+	}
+}
+
 void CAppManager_General_Tests::f_DoTests()
 {
 	DMibTestSuite("Upgrades") -> TCFuture<void>
@@ -1279,6 +1375,517 @@ void CAppManager_General_Tests::f_DoTests()
 			GeneratedPasswords["OtherUser"] = GeneratedPassword;
 			DMibExpect(fg_AppManager_UpdateRunAsUserPassword("User", true, {}, {}, GeneratedPasswords), ==, CStrSecure());
 		}
+	};
+
+	DMibTestSuite("Update Notifications In Order") -> TCFuture<void>
+	{
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper("AppManagerNotificationOrderTests", Options, gs_Timeout);
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		fp64 UpdateNotificationTimeout = 0.25;
+		AppManagerTestHelper.m_pState->m_ExtraAppManagerParams.f_Insert("--update-notification-timeout={}"_f << UpdateNotificationTimeout);
+
+		co_await AppManagerTestHelper.f_Setup(1);
+
+		auto &State = *AppManagerTestHelper.m_pState;
+		auto &AppManagerInfo = *State.m_AppManagerInfos.f_FindAny();
+
+		TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+
+		TCSharedPointer<CHeldSubscriber> pNonWaiting = fg_Construct(pChanges);
+		TCSharedPointer<CHeldSubscriber> pWaiting = fg_Construct(pChanges);
+		auto ReleaseHeld = g_OnScopeExit / [pNonWaiting, pWaiting]
+			{
+				fg_ReleaseHeldSubscriber(pNonWaiting);
+				fg_ReleaseHeldSubscriber(pWaiting);
+			}
+		;
+
+		TCActorSubscriptionWithID<> NonWaitingSubscription = co_await AppManagerInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_SubscribeUpdateNotifications)
+			(
+				CAppManagerInterface::CSubscribeUpdateNotifications
+				{
+					.m_fOnNotification = fg_HeldSubscriberCallback(pNonWaiting)
+					, .m_bWaitForNotification = false
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out subscribing to update notifications")
+		;
+		auto DestroyNonWaitingSubscription = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					auto ToDestroy = fg_Move(NonWaitingSubscription);
+					co_await ToDestroy->f_Destroy();
+					co_return {};
+				}
+			)
+		;
+
+		TCActorSubscriptionWithID<> WaitingSubscription = co_await AppManagerInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_SubscribeUpdateNotifications)
+			(
+				CAppManagerInterface::CSubscribeUpdateNotifications
+				{
+					.m_fOnNotification = fg_HeldSubscriberCallback(pWaiting)
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out subscribing to update notifications")
+		;
+		auto DestroyWaitingSubscription = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					auto ToDestroy = fg_Move(WaitingSubscription);
+					co_await ToDestroy->f_Destroy();
+					co_return {};
+				}
+			)
+		;
+
+		// Use the callback that returns promptly to observe stage changes independently of the held callbacks.
+		TCSharedPointer<TCVector<CAppManagerInterface::CUpdateNotification>> pObserverNotifications = fg_Construct();
+		TCActorSubscriptionWithID<> ObserverSubscription = co_await AppManagerInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_SubscribeUpdateNotifications)
+			(
+				CAppManagerInterface::CSubscribeUpdateNotifications
+				{
+					.m_fOnNotification = g_ActorFunctor / [pObserverNotifications, pChanges](CAppManagerInterface::CUpdateNotification _Notification) -> TCFuture<void>
+					{
+						pObserverNotifications->f_Insert(fg_Move(_Notification));
+						pChanges->f_Changed();
+						co_return {};
+					}
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out subscribing to update notifications")
+		;
+		auto DestroyObserverSubscription = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					auto ToDestroy = fg_Move(ObserverSubscription);
+					co_await ToDestroy->f_Destroy();
+					co_return {};
+				}
+			)
+		;
+
+		struct CSelfUnsubscribingSubscriber
+		{
+			TCActorSubscriptionWithID<> m_Subscription;
+			CStr m_Error;
+			bool m_bUnsubscribing = false;
+			bool m_bUnsubscribed = false;
+		};
+
+		TCSharedPointer<CSelfUnsubscribingSubscriber> pSelfUnsubscribing = fg_Construct();
+
+		pSelfUnsubscribing->m_Subscription = co_await AppManagerInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_SubscribeUpdateNotifications)
+			(
+				CAppManagerInterface::CSubscribeUpdateNotifications
+				{
+					.m_fOnNotification = g_ActorFunctor / [pSelfUnsubscribing, pChanges](CAppManagerInterface::CUpdateNotification _Notification) -> TCFuture<void>
+					{
+						// Copy the callback state before suspension because unsubscription destroys the functor.
+						auto pState = pSelfUnsubscribing;
+						auto pStateChanges = pChanges;
+						if (pState->m_bUnsubscribing || _Notification.m_Application != "TestApp")
+							co_return {};
+
+						pState->m_bUnsubscribing = true;
+						auto ToDestroy = fg_Move(pState->m_Subscription);
+
+						auto Result = co_await ToDestroy->f_Destroy().f_Timeout(30.0, "Timed out unsubscribing from the callback").f_Wrap();
+						if (!Result)
+							pState->m_Error = Result.f_GetExceptionStr();
+						pState->m_bUnsubscribed = true;
+						pStateChanges->f_Changed();
+
+						co_return {};
+					}
+					, .m_bWaitForNotification = false
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out subscribing to update notifications")
+		;
+		auto DestroySelfUnsubscribingSubscription = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					auto ToDestroy = fg_Move(pSelfUnsubscribing->m_Subscription);
+					if (ToDestroy)
+						co_await ToDestroy->f_Destroy();
+					co_return {};
+				}
+			)
+		;
+
+		auto &PackageInfo = State.m_PackageInfo;
+		++PackageInfo.m_VersionID.m_VersionID.m_Revision;
+		co_await
+			(
+				g_Dispatch / [=, VersionManagerHelper = State.m_VersionManagerHelper, VersionManager = State.m_VersionManager, TestAppArchive = State.m_TestAppArchive]() -> TCFuture<void>
+				{
+					co_await VersionManagerHelper.f_Upload(VersionManager, "TestApp", PackageInfo.m_VersionID, PackageInfo.m_VersionInfo, TestAppArchive);
+					co_return {};
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out uploading test app")
+		;
+		auto VersionID = PackageInfo.m_VersionID.m_VersionID;
+
+		{
+			DMibTestPath("Update deadline");
+
+			co_await pChanges->f_WaitFor
+				(
+					"the held callbacks"
+					, gs_Timeout
+					, [&]
+					{
+						return pNonWaiting->m_bHeld && pWaiting->m_bHeld;
+					}
+				)
+			;
+
+			DMibAssert(pWaiting->m_Notifications.f_GetLen(), ==, 1);
+			auto HeldNotification = pWaiting->m_Notifications[0];
+			uint64 HeldSequence = HeldNotification.m_UniqueSequence;
+
+			TCOptional<fp64> NextStageTime;
+			co_await pChanges->f_WaitFor
+				(
+					"the update to move on without the held subscriber"
+					, gs_Timeout
+					, [&]
+					{
+						for (auto &Notification : *pObserverNotifications)
+						{
+							if
+							(
+								Notification.m_Application == "TestApp"
+								&& Notification.m_VersionID.m_VersionID == VersionID
+								&& Notification.m_UniqueSequence > HeldSequence
+								&& Notification.m_Stage != HeldNotification.m_Stage
+							)
+							{
+								NextStageTime = Notification.m_UpdateTime;
+								return true;
+							}
+						}
+						return false;
+					}
+				)
+			;
+			DMibAssertTrue(NextStageTime);
+			DMibExpect(*NextStageTime - HeldNotification.m_UpdateTime, >=, UpdateNotificationTimeout * 0.9);
+
+			umint nHeldNotifications = pWaiting->m_Notifications.f_GetLen();
+			DMibExpect(nHeldNotifications, ==, 1);
+		}
+		{
+			DMibTestPath("One at a time");
+
+			co_await pChanges->f_WaitFor
+				(
+					"the update to finish while the callbacks are held"
+					, gs_Timeout
+					, [&]
+					{
+						return fg_UpdateFinished(*pObserverNotifications, VersionID);
+					}
+				)
+			;
+
+			DMibExpect(pNonWaiting->m_Notifications.f_GetLen(), ==, 1);
+			DMibExpect(pNonWaiting->m_nMaxHandling, ==, 1);
+			DMibExpect(pWaiting->m_Notifications.f_GetLen(), ==, 1);
+			DMibExpect(pWaiting->m_nMaxHandling, ==, 1);
+		}
+		{
+			DMibTestPath("In sequence order");
+
+			fg_ReleaseHeldSubscriber(pNonWaiting);
+			fg_ReleaseHeldSubscriber(pWaiting);
+
+			auto ObserverSequences = fg_UpdateSequences(*pObserverNotifications, VersionID);
+			co_await pChanges->f_WaitFor
+				(
+					"the held subscribers to get the notifications"
+					, gs_Timeout
+					, [&]
+					{
+						return fg_UpdateSequences(pNonWaiting->m_Notifications, VersionID).f_GetLen() >= ObserverSequences.f_GetLen()
+							&& fg_UpdateSequences(pWaiting->m_Notifications, VersionID).f_GetLen() >= ObserverSequences.f_GetLen()
+						;
+					}
+				)
+			;
+
+			for (auto &pHeld : TCVector<TCSharedPointer<CHeldSubscriber>>{pNonWaiting, pWaiting})
+			{
+				DMibTestPath(pHeld == pWaiting ? "Waiting" : "Not waiting");
+
+				DMibExpect(fg_UpdateSequences(pHeld->m_Notifications, VersionID), ==, ObserverSequences);
+				DMibExpect(pHeld->m_nMaxHandling, ==, 1);
+
+				bool bIncreasing = true;
+				for (umint iNotification = 1; iNotification < pHeld->m_Notifications.f_GetLen(); ++iNotification)
+				{
+					if (pHeld->m_Notifications[iNotification].m_UniqueSequence <= pHeld->m_Notifications[iNotification - 1].m_UniqueSequence)
+						bIncreasing = false;
+				}
+				DMibExpectTrue(bIncreasing);
+			}
+		}
+		{
+			DMibTestPath("Unsubscribe from a callback");
+
+			co_await pChanges->f_WaitFor
+				(
+					"the subscriber to unsubscribe from its callback"
+					, gs_Timeout
+					, [&]
+					{
+						return pSelfUnsubscribing->m_bUnsubscribed;
+					}
+				)
+			;
+			DMibExpect(pSelfUnsubscribing->m_Error, ==, CStr());
+		}
+
+		co_return {};
+	};
+
+	DMibTestSuite("Update Notifications Of Held Subscribers") -> TCFuture<void>
+	{
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper("AppManagerHeldNotificationTests", Options, gs_Timeout);
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		co_await AppManagerTestHelper.f_Setup(1);
+
+		auto &State = *AppManagerTestHelper.m_pState;
+		auto &AppManagerInfo = *State.m_AppManagerInfos.f_FindAny();
+
+		TCSharedPointer<CTestStateChanges> pChanges = fg_Construct();
+
+		TCSharedPointer<TCVector<CAppManagerInterface::CUpdateNotification>> pObserverNotifications = fg_Construct();
+		TCActorSubscriptionWithID<> ObserverSubscription = co_await AppManagerInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_SubscribeUpdateNotifications)
+			(
+				CAppManagerInterface::CSubscribeUpdateNotifications
+				{
+					.m_fOnNotification = g_ActorFunctor / [pObserverNotifications, pChanges](CAppManagerInterface::CUpdateNotification _Notification) -> TCFuture<void>
+					{
+						pObserverNotifications->f_Insert(fg_Move(_Notification));
+						pChanges->f_Changed();
+						co_return {};
+					}
+				}
+			)
+			.f_Timeout(gs_Timeout, "Timed out subscribing to update notifications")
+		;
+		auto DestroyObserverSubscription = co_await fg_AsyncDestroy
+			(
+				[&]() -> TCFuture<void>
+				{
+					auto ToDestroy = fg_Move(ObserverSubscription);
+					if (ToDestroy)
+						co_await ToDestroy->f_Destroy();
+					co_return {};
+				}
+			)
+		;
+
+		auto fUploadVersion = [&]() -> TCUnsafeFuture<CVersionManager::CVersionID>
+			{
+				auto &PackageInfo = State.m_PackageInfo;
+				++PackageInfo.m_VersionID.m_VersionID.m_Revision;
+				co_await
+					(
+						g_Dispatch / [=, VersionManagerHelper = State.m_VersionManagerHelper, VersionManager = State.m_VersionManager, TestAppArchive = State.m_TestAppArchive]
+						() -> TCFuture<void>
+						{
+							co_await VersionManagerHelper.f_Upload(VersionManager, "TestApp", PackageInfo.m_VersionID, PackageInfo.m_VersionInfo, TestAppArchive);
+							co_return {};
+						}
+					)
+					.f_Timeout(gs_Timeout, "Timed out uploading test app")
+				;
+
+				co_return PackageInfo.m_VersionID.m_VersionID;
+			}
+		;
+
+		{
+			DMibTestPath("Held subscriber that doesn't wait");
+
+			TCSharedPointer<CHeldSubscriber> pNonWaiting = fg_Construct(pChanges);
+			auto ReleaseNonWaiting = g_OnScopeExit / [pNonWaiting]
+				{
+					fg_ReleaseHeldSubscriber(pNonWaiting);
+				}
+			;
+
+			TCActorSubscriptionWithID<> NonWaitingSubscription = co_await AppManagerInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_SubscribeUpdateNotifications)
+				(
+					CAppManagerInterface::CSubscribeUpdateNotifications
+					{
+						.m_fOnNotification = fg_HeldSubscriberCallback(pNonWaiting)
+						, .m_bWaitForNotification = false
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out subscribing to update notifications")
+			;
+			auto DestroyNonWaitingSubscription = co_await fg_AsyncDestroy
+				(
+					[&]() -> TCFuture<void>
+					{
+						auto ToDestroy = fg_Move(NonWaitingSubscription);
+						co_await ToDestroy->f_Destroy();
+						co_return {};
+					}
+				)
+			;
+
+			auto HeldVersionID = co_await fUploadVersion();
+
+			co_await pChanges->f_WaitFor
+				(
+					"the held callback"
+					, gs_Timeout
+					, [&]
+					{
+						return pNonWaiting->m_bHeld;
+					}
+				)
+			;
+
+			uint64 HeldSequence = pNonWaiting->m_Notifications.f_GetLast().m_UniqueSequence;
+			co_await pChanges->f_WaitFor
+				(
+					"the update to move on without the held subscriber"
+					, gs_Timeout
+					, [&]
+					{
+						return fg_SequenceAfter(*pObserverNotifications, HeldVersionID, HeldSequence);
+					}
+				)
+			;
+			DMibExpect(pNonWaiting->m_HeldStopwatch.f_GetTime(), <, 30.0);
+
+			fg_ReleaseHeldSubscriber(pNonWaiting);
+
+			co_await pChanges->f_WaitFor
+				(
+					"the update to finish"
+					, gs_Timeout
+					, [&]
+					{
+						return fg_UpdateFinished(*pObserverNotifications, HeldVersionID);
+					}
+				)
+			;
+		}
+		{
+			DMibTestPath("Unsubscribe while a callback is held");
+
+			TCSharedPointer<CHeldSubscriber> pUnsubscribing = fg_Construct(pChanges);
+			auto ReleaseUnsubscribing = g_OnScopeExit / [pUnsubscribing]
+				{
+					fg_ReleaseHeldSubscriber(pUnsubscribing);
+				}
+			;
+
+			TCActorSubscriptionWithID<> UnsubscribingSubscription = co_await AppManagerInfo.m_Interface.f_CallActor(&CAppManagerInterface::f_SubscribeUpdateNotifications)
+				(
+					CAppManagerInterface::CSubscribeUpdateNotifications
+					{
+						.m_fOnNotification = fg_HeldSubscriberCallback(pUnsubscribing)
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out subscribing to update notifications")
+			;
+			auto DestroyUnsubscribingSubscription = co_await fg_AsyncDestroy
+				(
+					[&]() -> TCFuture<void>
+					{
+						auto ToDestroy = fg_Move(UnsubscribingSubscription);
+						if (ToDestroy)
+							co_await ToDestroy->f_Destroy();
+						co_return {};
+					}
+				)
+			;
+
+			auto HeldVersionID = co_await fUploadVersion();
+
+			co_await pChanges->f_WaitFor
+				(
+					"the held callback"
+					, gs_Timeout
+					, [&]
+					{
+						return pUnsubscribing->m_bHeld;
+					}
+				)
+			;
+
+			{
+				auto ToDestroy = fg_Move(UnsubscribingSubscription);
+				co_await ToDestroy->f_Destroy().f_Timeout(gs_Timeout, "Timed out unsubscribing while the callback is held");
+			}
+
+			uint64 HeldSequence = pUnsubscribing->m_Notifications.f_GetLast().m_UniqueSequence;
+			co_await pChanges->f_WaitFor
+				(
+					"the update to move on without the unsubscribed subscriber"
+					, gs_Timeout
+					, [&]
+					{
+						return fg_SequenceAfter(*pObserverNotifications, HeldVersionID, HeldSequence);
+					}
+				)
+			;
+			DMibExpect(pUnsubscribing->m_HeldStopwatch.f_GetTime(), <, 30.0);
+
+			fg_ReleaseHeldSubscriber(pUnsubscribing);
+
+			co_await pChanges->f_WaitFor
+				(
+					"the update to finish"
+					, gs_Timeout
+					, [&]
+					{
+						return fg_UpdateFinished(*pObserverNotifications, HeldVersionID);
+					}
+				)
+			;
+
+			DMibExpect(pUnsubscribing->m_Notifications.f_GetLen(), ==, 1);
+		}
+
+		co_return {};
 	};
 }
 

@@ -45,6 +45,19 @@ namespace NMib::NCloud::NAppManager
 		o_CommandLine.f_RegisterGlobalOptions
 			(
 				{
+					"UpdateNotificationTimeout?"_o=
+					{
+						"Names"_o= _o["--update-notification-timeout"]
+						, "Default"_o= fp64(mc_DefaultUpdateNotificationTimeout)
+						, "Description"_o= "Maximum wait in seconds for each notification sent to a subscriber that requests a wait. Minimum 0.001."
+					}
+				}
+			)
+		;
+
+		o_CommandLine.f_RegisterGlobalOptions
+			(
+				{
 					"HostMonitorInterval?"_o=
 					{
 						"Names"_o= _o["--host-monitor-interval"]

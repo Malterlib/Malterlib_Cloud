@@ -2,16 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "Malterlib_Cloud_App_AppManager.h"
-#include "Malterlib_Cloud_App_AppManager_Database.h"
-
-#include <Mib/Cryptography/RandomID>
-#include <Mib/Concurrency/ActorSubscription>
-#include <Mib/Concurrency/LogError>
 
 namespace NMib::NCloud::NAppManager
 {
-	using namespace NAppManagerDatabase;
-
 	auto CAppManagerActor::CAppManagerInterfaceImplementation::f_SubscribeUpdateNotifications(CSubscribeUpdateNotifications _Params)
 		-> NConcurrency::TCFuture<NConcurrency::TCActorSubscriptionWithID<>>
 	{
@@ -29,174 +22,7 @@ namespace NMib::NCloud::NAppManager
 		if (!bHasPermission)
 			co_return Auditor.f_AccessDenied("(Subscribe to update notifications)", Permissions);
 
-		CStr SubscriptionID = fg_RandomID(pThis->mp_UpdateNotificationSubscriptions);
-		auto &Subscription = pThis->mp_UpdateNotificationSubscriptions[SubscriptionID];
-		Subscription.m_fOnUpdate = fg_Move(_Params.m_fOnNotification);
-		Subscription.m_bWaitForResult = _Params.m_bWaitForNotification;
-		Subscription.m_CallingHostInfo = CallingHostInfo;
-
-		Auditor.f_Info(fg_Format("Subscribe to update notifications '{}'", SubscriptionID));
-
-		if (_Params.m_LastSeenUniqueSequence != TCLimitsInt<uint64>::mc_Max)
-		{
-			pThis->fp_SendMissedUpdateNotifications(SubscriptionID, _Params.m_LastSeenUniqueSequence) > [pThis, SubscriptionID](TCAsyncResult<void> &&_Result)
-				{
-					if (!_Result)
-						_Result > fg_LogError("UpdateNotifications", "Send missed update notification failed");
-
-					auto pSubscription = pThis->mp_UpdateNotificationSubscriptions.f_FindEqual(SubscriptionID);
-					if (pSubscription)
-						pSubscription->m_bInitialFinished = true;
-				}
-			;
-		}
-		else
-			Subscription.m_bInitialFinished = true;
-
-		co_return
-			(
-				g_ActorSubscription / [pThis, SubscriptionID, Auditor]() -> TCFuture<void>
-				{
-					Auditor.f_Info(fg_Format("Unsubscribe from update notifications '{}'", SubscriptionID));
-
-					auto pUpdateNotificationSubscriptions = pThis->mp_UpdateNotificationSubscriptions.f_FindEqual(SubscriptionID);
-					if (!pUpdateNotificationSubscriptions)
-						co_return {};
-
-					TCFutureVector<void> Destroys;
-					fg_Move(pUpdateNotificationSubscriptions->m_fOnUpdate).f_Destroy() > Destroys;
-					fg_Move(pUpdateNotificationSubscriptions->m_Sequencer).f_Destroy() > Destroys;
-
-					pThis->mp_UpdateNotificationSubscriptions.f_Remove(SubscriptionID);
-
-					co_await fg_AllDone(Destroys).f_Wrap() > fg_LogError("UpdateNotifications", "Failed to destroy subscription");
-
-					co_return {};
-				}
-			)
-		;
-	}
-
-	TCFuture<void> CAppManagerActor::fp_SendMissedUpdateNotifications(CStr _SubscriptionID, uint64 _LastSeenNotification)
-	{
-		CUpdateNotificationSubscription *pSubscription = nullptr;
-		auto OnResume = co_await fg_OnResume
-			(
-				[&]() -> CExceptionPointer
-				{
-					pSubscription = mp_UpdateNotificationSubscriptions.f_FindEqual(_SubscriptionID);
-					if (!pSubscription)
-						return DMibErrorInstance("Subscription removed");
-					return {};
-				}
-			)
-		;
-
-		auto SequenceSubscription = co_await pSubscription->m_Sequencer.f_Sequence();
-
-		{
-			auto ReadTransaction = co_await mp_DatabaseActor(&CDatabaseActor::f_OpenTransactionRead);
-
-			auto NotificationsToSend = co_await fg_Move(ReadTransaction).f_BlockingDispatch
-				(
-					[_LastSeenNotification](CDatabaseActor::CTransactionRead &&_ReadTransaction)
-					{
-						auto iNotification = _ReadTransaction.m_Transaction.f_ReadCursor(CUpdateNotificationKey::mc_Prefix);
-						iNotification.f_FindLowerBound(CUpdateNotificationKey::mc_Prefix, _LastSeenNotification);
-
-						TCVector<CAppManagerInterface::CUpdateNotification> Return;
-						for (; iNotification; ++iNotification)
-						{
-							auto Key = iNotification.f_Key<CUpdateNotificationKey>();
-							if (Key.m_UniqueSequence <= _LastSeenNotification)
-								continue;
-
-							Return.f_Insert(fg_Move(iNotification.f_Value<CUpdateNotificationValue>().m_Notification));
-						}
-
-						return Return;
-					}
-					, "Error reading notification data from database"
-				)
-			;
-
-			for (auto &Notification : NotificationsToSend)
-				co_await fp_SendUpdateNotification(_SubscriptionID, Notification, false);
-		}
-
-		co_return {};
-	}
-
-	TCFuture<void> CAppManagerActor::fp_SendUpdateNotification(CStr _SubscriptionID, CAppManagerInterface::CUpdateNotification _Notification, bool _bSequence)
-	{
-		TCFuture<void> OnUpdateFuture;
-		{
-			CUpdateNotificationSubscription *pSubscription = nullptr;
-
-			auto OnResume = co_await fg_OnResume
-				(
-					[&]() -> CExceptionPointer
-					{
-						pSubscription = mp_UpdateNotificationSubscriptions.f_FindEqual(_SubscriptionID);
-						if (!pSubscription)
-							return DMibErrorInstance("Subscription removed");
-						return {};
-					}
-				)
-			;
-
-			CActorSubscription SequenceSubscription;
-			if (_bSequence && !pSubscription->m_bInitialFinished)
-				SequenceSubscription = co_await pSubscription->m_Sequencer.f_Sequence();
-
-			CStr AppPermission = fg_Format("AppManager/App/{}", _Notification.m_Application);
-
-			bool bHasPermission = co_await mp_Permissions.f_HasPermission("AppManager Update Event", {"AppManager/AppAll", AppPermission}, pSubscription->m_CallingHostInfo).f_Timeout
-				(
-					60.0
-					, "Timed out waiting for permission in OnUpdate callback to {}"_f << pSubscription->m_CallingHostInfo.f_GetRealHostID()
-				)
-			;
-
-			if (!bHasPermission)
-				co_return {};
-
-			OnUpdateFuture = pSubscription->m_fOnUpdate(fg_Move(_Notification)).f_Timeout
-				(
-					60.0
-					, "Timed out waiting for OnUpdate callback to {}"_f << pSubscription->m_CallingHostInfo.f_GetRealHostID()
-				)
-			;
-		}
-
-		co_await fg_Move(OnUpdateFuture);
-
-		co_return {};
-	}
-
-	TCFuture<void> CAppManagerActor::fp_SendUpdateNotifications(CAppManagerInterface::CUpdateNotification _Notification)
-	{
-		_Notification.m_UniqueSequence = co_await fp_StoreUpdateNotification(_Notification);
-
-		TCFutureVector<void> OnUpdateResultsVector;
-
-		CStr AppPermission = fg_Format("AppManager/App/{}", _Notification.m_Application);
-
-		for (auto &Subscription : mp_UpdateNotificationSubscriptions)
-		{
-			auto Future = fp_SendUpdateNotification(mp_UpdateNotificationSubscriptions.fs_GetKey(Subscription), _Notification, true);
-			if (Subscription.m_bWaitForResult)
-				fg_Move(Future) > OnUpdateResultsVector;
-			else
-				fg_Move(Future) > fg_LogWarning("UpdateNotifications", "Send non-waiting update notification failed");
-		}
-
-		auto Result = co_await fg_AllDone(OnUpdateResultsVector).f_Wrap();
-
-		if (!Result)
-			DMibLogWithCategory(Malterlib/Cloud/AppManager, Warning, "Failed to send update notification: {}", Result.f_GetExceptionStr());
-
-		co_return {};
+		co_return pThis->mp_pUpdateNotifier->f_Subscribe(fg_Move(_Params), CallingHostInfo, Auditor);
 	}
 
 	TCFuture<void> CAppManagerActor::fp_OnUpdateEvent(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, EUpdateStage _Stage, NStr::CStr _Message)
@@ -273,7 +99,7 @@ namespace NMib::NCloud::NAppManager
 
 		// Send the self-update result with its own update ID even when another operation owns the displayed stage.
 		Notification.m_bCoordinateWait = false;
-		co_await fp_SendUpdateNotifications(Notification);
+		co_await mp_pUpdateNotifier->f_Send(Notification);
 		bOtherUpdateRunning = _pState->m_bPendingSelfUpdate && fp_IsOtherUpdateRunning(*_pState);
 
 		if (fp_IsRemovedSelfUpdateSource(*_pState))
@@ -481,7 +307,7 @@ namespace NMib::NCloud::NAppManager
 
 		if (Stage == EUpdateStage::EUpdateStage_SyncStart)
 		{
-			co_await fp_SendUpdateNotifications(_Notification);
+			co_await mp_pUpdateNotifier->f_Send(_Notification);
 			co_await fp_Coordination_WaitForOurAppsTurnToUpdate(_pState);
 		}
 
@@ -493,7 +319,7 @@ namespace NMib::NCloud::NAppManager
 			{
 				if (Stage == EUpdateStage::EUpdateStage_None)
 				{
-					co_await fp_SendUpdateNotifications(_Notification);
+					co_await mp_pUpdateNotifier->f_Send(_Notification);
 					co_await fp_Coordination_WaitForAllToReachWantUpdateStage
 						(
 							_pState
@@ -506,7 +332,7 @@ namespace NMib::NCloud::NAppManager
 				}
 				else if (Stage == EUpdateStage::EUpdateStage_StopOldApp)
 				{
-					co_await fp_SendUpdateNotifications(_Notification);
+					co_await mp_pUpdateNotifier->f_Send(_Notification);
 					if (UpdateType == EDistributedAppUpdateType_OneAtATime)
 						co_await fp_Coordination_OneAtATime_WaitForOurTurnToUpdate(_pState);
 					else

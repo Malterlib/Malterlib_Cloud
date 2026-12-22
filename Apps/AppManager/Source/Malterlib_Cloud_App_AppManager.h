@@ -31,6 +31,7 @@ namespace NMib::NCloud::NAppManager
 		~CAppManagerActor();
 
 		static constexpr double mc_DefaultAutoUpdateDelay = 15.0;
+		static constexpr double mc_DefaultUpdateNotificationTimeout = 60.0;
 
 	private:
 		using EUpdateStage = CAppManagerInterface::EUpdateStage;
@@ -154,6 +155,7 @@ namespace NMib::NCloud::NAppManager
 
 		struct CHostMonitorController;
 		struct CRebootPreventionTracker;
+		struct CUpdateNotifier;
 
 		struct CApplication
 		{
@@ -390,15 +392,6 @@ namespace NMib::NCloud::NAppManager
 			auto f_SubscribeChangeNotifications(CSubscribeChangeNotifications _Params) -> NConcurrency::TCFuture<NConcurrency::TCActorSubscriptionWithID<>> override;
 
 			DMibDelegatedActorImplementation(CAppManagerActor);
-		};
-
-		struct CUpdateNotificationSubscription
-		{
-			TCActorFunctor<NConcurrency::TCFuture<void> (CAppManagerInterface::CUpdateNotification _Notification)> m_fOnUpdate;
-			CCallingHostInfo m_CallingHostInfo;
-			CSequencer m_Sequencer{"AppManagerActor UpdateNotificationSubscription {}"_f << TCMap<CStr, CUpdateNotificationSubscription>::fs_GetKey(*this)};
-			bool m_bInitialFinished = false;
-			bool m_bWaitForResult = true;
 		};
 
 		struct CChangeNotificationSubscription
@@ -961,11 +954,6 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_PublishAppManagerInterface();
 
 		TCFuture<void> fp_OnUpdateEvent(TCSharedPointerSupportWeak<CUpdateApplicationState> _pState, EUpdateStage _Stage, NStr::CStr _Message);
-
-		TCFuture<void> fp_SendUpdateNotifications(CAppManagerInterface::CUpdateNotification _Notification);
-		TCFuture<void> fp_SendMissedUpdateNotifications(CStr _SubscriptionID, uint64 _LastSeenNotification);
-		TCFuture<void> fp_SendUpdateNotification(CStr _SubscriptionID, CAppManagerInterface::CUpdateNotification _Notification, bool _bSequence);
-
 		bool fp_IsOtherUpdateRunning(CUpdateApplicationState const &_State);
 		bool fp_IsRemovedSelfUpdateSource(CUpdateApplicationState const &_State);
 		bool fp_RecordSupersededSelfUpdateFinished(CUpdateApplicationState const &_State, EUpdateStage _Stage, CInstalledVersion const &_Installed);
@@ -1072,6 +1060,7 @@ namespace NMib::NCloud::NAppManager
 		TCMap<CStr, TCSharedPointer<CApplication>> mp_Applications;
 		TCUniquePointer<CHostMonitorController> mp_pHostMonitor;
 		TCUniquePointer<CRebootPreventionTracker> mp_pRebootPrevention;
+		TCUniquePointer<CUpdateNotifier> mp_pUpdateNotifier;
 		TCTrustedActorSubscription<CKeyManager> mp_KeyManagerSubscription;
 		TCTrustedActorSubscription<CVersionManager> mp_VersionManagerSubscription;
 		TCTrustedActorSubscription<CCloudManager> mp_CloudManagerSubscription;
@@ -1112,7 +1101,6 @@ namespace NMib::NCloud::NAppManager
 
 		CTrustedPermissionSubscription mp_Permissions;
 
-		TCMap<CStr, CUpdateNotificationSubscription> mp_UpdateNotificationSubscriptions;
 		TCTrustedActorSubscription<CAppManagerCoordinationInterface> mp_RemoteAppManagers;
 
 		TCMap<CStr, CChangeNotificationSubscription> mp_ChangeNotificationSubscriptions;
@@ -1154,4 +1142,5 @@ namespace NMib::NCloud::NAppManager
 
 #include "Malterlib_Cloud_App_AppManager_HostMonitor.h"
 #include "Malterlib_Cloud_App_AppManager_RebootPrevention.h"
+#include "Malterlib_Cloud_App_AppManager_UpdateNotifier.h"
 #include "Malterlib_Cloud_App_AppManager.hpp"

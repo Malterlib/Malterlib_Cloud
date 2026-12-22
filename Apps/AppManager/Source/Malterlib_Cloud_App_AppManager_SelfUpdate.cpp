@@ -29,14 +29,22 @@ namespace NMib::NCloud::NAppManager
 
 		TCAsyncResult<bool> UpdateResult = co_await
 			(
-				g_Dispatch(BlockingActorCheckout) / [SourceDir = _pApplication->f_GetDirectory(), AutoUpdateDelay = mp_AutoUpdateDelay]() -> bool
+				g_Dispatch(BlockingActorCheckout)
+				/ [SourceDir = _pApplication->f_GetDirectory(), AutoUpdateDelay = mp_AutoUpdateDelay, UpdateNotificationTimeout = mp_pUpdateNotifier->m_Timeout]() -> bool
 				{
 					CStr ProgramDir = CFile::fs_GetProgramDirectory();
 					CStr ProgramPath = CFile::fs_GetProgramPath();
 
 					CFile::CFindFilesOptions FindFilesOptions(SourceDir / "*", true);
 					FindFilesOptions.m_AttribMask = EFileAttrib_File;
-					FindFilesOptions.m_ExcludePatterns = {SourceDir / "TempVersion", SourceDir / "TempVersionDownload", SourceDir / ".tmp", SourceDir / ".home"};
+					FindFilesOptions.m_ExcludePatterns =
+						{
+							SourceDir / "TempVersion"
+							, SourceDir / "TempVersionDownload"
+							, SourceDir / ".tmp"
+							, SourceDir / ".home"
+						}
+					;
 
 					auto Files = CFile::fs_FindFiles(FindFilesOptions);
 
@@ -104,6 +112,11 @@ namespace NMib::NCloud::NAppManager
 
 					if (AutoUpdateDelay != mc_DefaultAutoUpdateDelay && (bDaemonDebug || bDaemonStandalone))
 						ExtraLaunchParams.f_Insert("--auto-update-delay={}"_f << AutoUpdateDelay);
+
+					// Pass the testing and debugging timeouts only in standalone or daemon debug mode. A service restart uses its service
+					// configuration and can launch an older build that lacks these options.
+					if (UpdateNotificationTimeout != mc_DefaultUpdateNotificationTimeout && (bDaemonDebug || bDaemonStandalone))
+						ExtraLaunchParams.f_Insert("--update-notification-timeout={}"_f << UpdateNotificationTimeout);
 
 					if (!ExtraLaunchParams.f_IsEmpty())
 						Params.m_Environment["ExtraLaunchParams"] = CProcessLaunchParams::fs_GetParamsBash(ExtraLaunchParams);
