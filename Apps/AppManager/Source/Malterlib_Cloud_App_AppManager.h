@@ -151,6 +151,8 @@ namespace NMib::NCloud::NAppManager
 			bool m_bLaunchInProcess = false;
 		};
 
+		struct CHostMonitorController;
+
 		struct CApplication
 		{
 			CApplication(CStr const &_Name, CAppManagerActor *_pThis);
@@ -686,8 +688,6 @@ namespace NMib::NCloud::NAppManager
 
 		TCFuture<void> fp_InitSensor();
 		TCFuture<void> fp_InitLog();
-		TCFuture<void> fp_InitHostMonitor();
-		NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> fp_HostMonitorRebootNeededFunctor(NEncoding::CEJsonSorted const &_AutoUpdateConfig);
 
 		TCFuture<void> fp_StartApp(NEncoding::CEJsonSorted const _Params) override;
 		TCFuture<void> fp_StopApp() override;
@@ -1039,6 +1039,7 @@ namespace NMib::NCloud::NAppManager
 #endif
 
 		TCMap<CStr, TCSharedPointer<CApplication>> mp_Applications;
+		TCUniquePointer<CHostMonitorController> mp_pHostMonitor;
 		TCTrustedActorSubscription<CKeyManager> mp_KeyManagerSubscription;
 		TCTrustedActorSubscription<CVersionManager> mp_VersionManagerSubscription;
 		TCTrustedActorSubscription<CCloudManager> mp_CloudManagerSubscription;
@@ -1105,22 +1106,11 @@ namespace NMib::NCloud::NAppManager
 		TCActor<CDistributedAppLogStoreLocal> mp_LogStore;
 		TCDistributedActorInstance<CDistributedAppLogReporterImplementation> mp_LogReporterInterface;
 
-		fp64 mp_HostMonitorInterval = CHostMonitor::mc_DefaultHostMonitorInterval;
-		fp64 mp_HostMonitorPatchInterval = CHostMonitor::mc_DefaultHostMonitorPatchInterval;
-		fp64 mp_HostMonitorMemoryInterval = CHostMonitor::mc_DefaultHostMonitorMemoryInterval;
-
-		TCActor<CHostMonitor> mp_HostMonitor;
-		CActorSubscription mp_MainDirectoryMonitorSubscription;
-		CActorSubscription mp_MainConfigFileMonitorSubscription;
-		CStr mp_OsName;
-
 		CDistributedAppSensorReporter::CSensorReporter mp_EncryptionSensorReporter;
 		CSequencer mp_EncryptionSensorReporterSequencer{"EncryptionSensorReporter"};
 		TCOptional<CDistributedAppSensorReporter::CStatus> mp_LastEncryptionReporterSensorStatus;
 
-		CActorSubscription mp_RebootScheduleTimerSubscrption;
 		bool mp_bRebooting = false;
-		bool mp_bRebootScheduled = false;
 
 		CStr mp_LastPreventRebootDescription;
 		TCMap<CDistributedAppSensorReporter::CSensorInfoKey, CSensorRebootWatch> mp_SensorRebootPreventionWatch;
@@ -1130,4 +1120,5 @@ namespace NMib::NCloud::NAppManager
 	CStr fg_ConcatOutput(CStr const &_StdOut, CStr const &_StdErr);
 }
 
+#include "Malterlib_Cloud_App_AppManager_HostMonitor.h"
 #include "Malterlib_Cloud_App_AppManager.hpp"

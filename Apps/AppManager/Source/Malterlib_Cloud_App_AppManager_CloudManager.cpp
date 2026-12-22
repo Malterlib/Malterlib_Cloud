@@ -107,7 +107,7 @@ namespace NMib::NCloud::NAppManager
 		if (_CloudManager->f_InterfaceVersion() >= ECloudManagerProtocolVersion_SupportExpectedOsVersions)
 		{
 			CCloudManager::CSubscribeExpectedOsVersions SubscribeParams;
-			SubscribeParams.m_OsName = mp_OsName;
+			SubscribeParams.m_OsName = mp_pHostMonitor->f_OsName();
 			SubscribeParams.m_fVersionRangeChanged = g_ActorFunctor / [this, CloudManagerWeak = _CloudManager.f_Weak()](CCloudManager::CExpectedVersions _Versions) -> TCFuture<void>
 				{
 					auto pCloudManagerState = mp_CloudManagers.f_FindEqual(CloudManagerWeak);
@@ -132,7 +132,7 @@ namespace NMib::NCloud::NAppManager
 											Malterlib/Cloud/AppManager
 											, Warning
 											, "Cloud managers have conflicting expected OS version for '{} {}'. '{}' != '{}'"
-											, mp_OsName
+											, mp_pHostMonitor->f_OsName()
 											, CurrentVersion
 											, *pOldVersion
 											, Version
@@ -145,9 +145,9 @@ namespace NMib::NCloud::NAppManager
 						}
 					}
 
-					if (mp_HostMonitor)
+					if (mp_pHostMonitor->f_Monitor())
 					{
-						co_await mp_HostMonitor(&CHostMonitor::f_SetExpectedOsVersions, fg_Move(AllExpectedVersions)).f_Wrap()
+						co_await mp_pHostMonitor->f_Monitor()(&CHostMonitor::f_SetExpectedOsVersions, fg_Move(AllExpectedVersions)).f_Wrap()
 							> fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to update expected OS versions in host monitor")
 						;
 					}

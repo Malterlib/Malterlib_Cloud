@@ -103,14 +103,7 @@ namespace NMib::NCloud::NAppManager
 		co_await mp_VersionManagerSubscription.f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy version manager interface subscription");
 		co_await mp_CloudManagerSubscription.f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy cloud manager interface subscription");
 
-		if (mp_MainDirectoryMonitorSubscription)
-			co_await fg_Exchange(mp_MainDirectoryMonitorSubscription, nullptr)->f_Destroy();
-
-		if (mp_MainConfigFileMonitorSubscription)
-			co_await fg_Exchange(mp_MainConfigFileMonitorSubscription, nullptr)->f_Destroy();
-
-		if (mp_HostMonitor)
-			co_await fg_Move(mp_HostMonitor).f_Destroy();
+		co_await mp_pHostMonitor->f_Destroy();
 
 		co_await fg_Move(mp_EncryptionSensorReporterSequencer).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy encryption sensor reporter sequencer");
 		co_await fg_Move(mp_EncryptionSensorReporter.m_fReportReadings).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy encryption sensor reporter");
@@ -122,8 +115,10 @@ namespace NMib::NCloud::NAppManager
 	{
 		CLogError LogError("Malterlib/Cloud/AppManager");
 
-		if (mp_RebootScheduleTimerSubscrption)
-			co_await fg_Exchange(mp_RebootScheduleTimerSubscrption, nullptr)->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy reboot timer subscription");
+		// The host patching ends with its package manager runs.
+		mp_pHostMonitor->f_EndPatching();
+
+		co_await mp_pHostMonitor->f_CancelScheduledReboot();
 
 		co_await fp_PauseReporting().f_Wrap() > LogError.f_Warning("Failed to pause reporting at shutdown");
 
@@ -166,8 +161,10 @@ namespace NMib::NCloud::NAppManager
 	{
 		CLogError LogError("Malterlib/Cloud/AppManager");
 
-		if (mp_RebootScheduleTimerSubscrption)
-			co_await fg_Exchange(mp_RebootScheduleTimerSubscrption, nullptr)->f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy reboot timer subscription");
+		co_await mp_pHostMonitor->f_CancelScheduledReboot();
+
+		// A direct actor destroy can bypass the patch cancellation requested during normal shutdown.
+		mp_pHostMonitor->f_EndPatching();
 
 		co_await fg_Move(mp_ChangeNotificationsPermissionsChangedSequencer).f_Destroy().f_Wrap() > LogError.f_Warning("Failed to destroy sequencer");
 

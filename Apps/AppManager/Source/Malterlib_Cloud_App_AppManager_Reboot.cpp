@@ -43,6 +43,10 @@ namespace NMib::NCloud::NAppManager
 		if (mp_bRebooting)
 			co_return ERebootResult::mc_AlreadyScheduled;
 
+		// Check after waiting for reboot prevention. Once AppManager dispatches the reboot command, shutdown cannot cancel it.
+		if (mp_State.m_bStoppingApp)
+			co_return DMibErrorInstance("The AppManager is shutting down");
+
 		mp_bRebooting = true;
 
 		auto BlockingActorCheckout = fg_BlockingActor();

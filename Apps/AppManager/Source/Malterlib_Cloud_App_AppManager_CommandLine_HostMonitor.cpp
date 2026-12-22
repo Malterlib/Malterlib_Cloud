@@ -93,14 +93,14 @@ namespace NMib::NCloud::NAppManager
 
 	TCFuture<uint32> CAppManagerActor::fp_CommandLine_HostMonitorConfigList(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
 	{
-		if (!mp_HostMonitor)
+		if (!mp_pHostMonitor->f_Monitor())
 			co_return DMibErrorInstance("Host monitor not yet initialized");
 
 		auto OnResume = co_await fg_OnResume
 			(
 				[&]() -> CExceptionPointer
 				{
-					if (!mp_HostMonitor)
+					if (!mp_pHostMonitor->f_Monitor())
 						return DMibErrorInstance("Host monitor destroyed");
 					return {};
 				}
@@ -114,7 +114,7 @@ namespace NMib::NCloud::NAppManager
 
 		TableRenderer.f_AddHeadings(&Columns);
 
-		auto ConfigFiles = co_await mp_HostMonitor(&CHostMonitor::f_EnumConfigFiles);
+		auto ConfigFiles = co_await mp_pHostMonitor->f_Monitor()(&CHostMonitor::f_EnumConfigFiles);
 
 		for (auto &FileName : ConfigFiles)
 			TableRenderer.f_AddRow(FileName);
@@ -126,14 +126,14 @@ namespace NMib::NCloud::NAppManager
 
 	TCFuture<uint32> CAppManagerActor::fp_CommandLine_HostMonitorConfigVersionList(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
 	{
-		if (!mp_HostMonitor)
+		if (!mp_pHostMonitor->f_Monitor())
 			co_return DMibErrorInstance("Host monitor not yet initialized");
 
 		auto OnResume = co_await fg_OnResume
 			(
 				[&]() -> CExceptionPointer
 				{
-					if (!mp_HostMonitor)
+					if (!mp_pHostMonitor->f_Monitor())
 						return DMibErrorInstance("Host monitor destroyed");
 					return {};
 				}
@@ -164,13 +164,13 @@ namespace NMib::NCloud::NAppManager
 			ConfigFiles[pValue->f_String()];
 		}
 		else
-			ConfigFiles = co_await mp_HostMonitor(&CHostMonitor::f_EnumConfigFiles);
+			ConfigFiles = co_await mp_pHostMonitor->f_Monitor()(&CHostMonitor::f_EnumConfigFiles);
 
 		bool bAnyNoExists = false;
 		bool bHasParseError = false;
 		for (auto &FileName : ConfigFiles)
 		{
-			auto Versions = co_await mp_HostMonitor(&CHostMonitor::f_EnumConfigFileVersions, FileName);
+			auto Versions = co_await mp_pHostMonitor->f_Monitor()(&CHostMonitor::f_EnumConfigFileVersions, FileName);
 			for (auto &Version : Versions)
 			{
 				auto &VersionKey = Versions.fs_GetKey(Version);
@@ -212,7 +212,7 @@ namespace NMib::NCloud::NAppManager
 
 	TCFuture<uint32> CAppManagerActor::fp_CommandLine_HostMonitorConfigContentsGet(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
 	{
-		if (!mp_HostMonitor)
+		if (!mp_pHostMonitor->f_Monitor())
 			co_return DMibErrorInstance("Host monitor not yet initialized");
 
 		NHostMonitor::CConfigFileVersionKey Key;
@@ -222,7 +222,7 @@ namespace NMib::NCloud::NAppManager
 		else
 			Key.m_Sequence = TCLimitsInt<uint64>::mc_Max;
 
-		auto Contents = co_await mp_HostMonitor(&CHostMonitor::f_GetConfigFileContents, Key);
+		auto Contents = co_await mp_pHostMonitor->f_Monitor()(&CHostMonitor::f_GetConfigFileContents, Key);
 
 		co_await _pCommandLine->f_StdOutBinary(Contents.m_Raw);
 

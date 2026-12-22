@@ -79,6 +79,7 @@ namespace NMib::NCloud::NAppManager
 
 	CAppManagerActor::CAppManagerActor()
 		: CDistributedAppActor(CDistributedAppActor_Settings("AppManager").f_AuditCategory("Malterlib/Cloud/AppManager"))
+		, mp_pHostMonitor(fg_Construct(this))
 	{
 		mp_InitialStartupResultFuture = mp_InitialStartupResult.f_Future();
 	}
@@ -248,7 +249,12 @@ namespace NMib::NCloud::NAppManager
 
 		co_await fp_InitSensor();
 		co_await fp_InitLog();
-		co_await fp_InitHostMonitor();
+
+		CEJsonSorted AutoUpdateConfig;
+		if (auto pAutoUpdate = mp_State.m_ConfigDatabase.m_Data.f_GetMember("AutoUpdate", EJsonType_Object))
+			AutoUpdateConfig = CEJsonSorted::fs_FromCompatible(*pAutoUpdate);
+
+		co_await mp_pHostMonitor->f_Start(fg_Move(AutoUpdateConfig));
 
 		co_await fp_ReadState();
 
@@ -285,67 +291,10 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		mp_bLogLaunchesToStdErr = _Params["LogLaunchesToStdErr"].f_Boolean();
-		if (auto pValue = _Params.f_GetMember("HostMonitorInterval"))
-			mp_HostMonitorInterval = pValue->f_Float();
-		else
-			mp_HostMonitorInterval = mp_State.m_ConfigDatabase.m_Data.f_GetMemberValue("HostMonitorInterval", mp_HostMonitorInterval).f_Float();
-
-		DMibFastCheck(!mp_HostMonitorInterval.f_IsInvalid());
-		if (mp_HostMonitorInterval != 0.0 && mp_HostMonitorInterval < CHostMonitor::mc_MinimumHostMonitorInterval)
-		{
-			DMibLogWithCategory
-				(
-					Malterlib/Cloud/AppManager
-					, Warning
-					, "Limited HostMonitorInterval to {} seconds as this is the lowest supported"
-					, CHostMonitor::mc_MinimumHostMonitorInterval
-					, mp_HostMonitorInterval
-				)
-			;
-			mp_HostMonitorInterval = CHostMonitor::mc_MinimumHostMonitorInterval;
-		}
-
-		if (auto pValue = _Params.f_GetMember("HostMonitorPatchInterval"))
-			mp_HostMonitorPatchInterval = pValue->f_Float();
-		else
-			mp_HostMonitorPatchInterval = mp_State.m_ConfigDatabase.m_Data.f_GetMemberValue("HostMonitorPatchInterval", mp_HostMonitorPatchInterval).f_Float();
-
 		mp_bEnableApplicationStatusSensors = _Params["EnableApplicationStatusSensors"].f_Boolean();
 		mp_bEnableEncryptionStatusSensors = _Params["EnableEncryptionStatusSensors"].f_Boolean();
 
-		DMibFastCheck(!mp_HostMonitorPatchInterval.f_IsInvalid());
-		if (mp_HostMonitorPatchInterval != 0.0 && mp_HostMonitorPatchInterval < CHostMonitor::mc_MinimumHostMonitorPatchInterval)
-		{
-			DMibLogWithCategory
-				(
-					Malterlib/Cloud/AppManager
-					, Warning
-					, "Limited HostMonitorPatchInterval to {} seconds as this is the lowest supported"
-					, CHostMonitor::mc_MinimumHostMonitorPatchInterval
-					, mp_HostMonitorPatchInterval
-				)
-			;
-			mp_HostMonitorPatchInterval = CHostMonitor::mc_MinimumHostMonitorPatchInterval;
-		}
-
-		if (auto pValue = _Params.f_GetMember("HostMonitorMemoryInterval"))
-			mp_HostMonitorMemoryInterval = pValue->f_Float();
-		else
-			mp_HostMonitorMemoryInterval = mp_State.m_ConfigDatabase.m_Data.f_GetMemberValue("HostMonitorMemoryInterval", mp_HostMonitorMemoryInterval).f_Float();
-
-		if (mp_HostMonitorMemoryInterval != 0.0 && mp_HostMonitorMemoryInterval < CHostMonitor::mc_MinimumHostMonitorMemoryInterval)
-		{
-			DMibLogWithCategory
-				(
-					Malterlib/Cloud/AppManager
-					, Warning
-					, "Limited HostMonitorMemoryInterval to {} seconds as this is the lowest supported"
-					, CHostMonitor::mc_MinimumHostMonitorMemoryInterval
-					, mp_HostMonitorMemoryInterval
-				)
-			;
-			mp_HostMonitorMemoryInterval = CHostMonitor::mc_MinimumHostMonitorMemoryInterval;
-		}
+		mp_pHostMonitor->f_ReadIntervals(_Params);
 
 		mp_AutoUpdateDelay = _Params["AutoUpdateDelay"].f_Float();
 

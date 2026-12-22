@@ -133,7 +133,7 @@ namespace NMib::NCloud::NAppManager
 		auto pThis = m_pThis;
 		auto OnResume = co_await pThis->f_CheckDestroyedOnResume();
 
-		if (!pThis->mp_HostMonitor)
+		if (!pThis->mp_pHostMonitor->f_Monitor())
 			co_return {};
 
 		CCallingHostInfo CallingHostInfo = NConcurrency::fg_GetCallingHostInfo();
@@ -148,7 +148,7 @@ namespace NMib::NCloud::NAppManager
 			)
 		;
 
-		co_return co_await pThis->mp_HostMonitor(&CHostMonitor::f_MonitorConfigs, fg_Move(_ConfigFiles));
+		co_return co_await pThis->mp_pHostMonitor->f_Monitor()(&CHostMonitor::f_MonitorConfigs, fg_Move(_ConfigFiles));
 	}
 
 	TCFuture<TCDistributedActorInterfaceWithID<CDistributedAppSensorReporter>> CAppManagerActor::CDistributedAppInterfaceServerImplementation::f_GetSensorReporter()

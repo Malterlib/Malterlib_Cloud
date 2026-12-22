@@ -4,6 +4,7 @@
 #include "Malterlib_Cloud_App_AppManager.h"
 
 #include <Mib/Encoding/JsonShortcuts>
+#include <Mib/Concurrency/LogError>
 
 namespace NMib::NCloud::NAppManager
 {
@@ -50,48 +51,60 @@ namespace NMib::NCloud::NAppManager
 		}
 	}
 
-	NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> CAppManagerActor::fp_HostMonitorRebootNeededFunctor(NEncoding::CEJsonSorted const &_AutoUpdateConfig)
+	NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> ()> CAppManagerActor::CHostMonitorController::fp_RebootNeededFunctor(CEJsonSorted const &_AutoUpdateConfig)
 	{
-		return g_ActorFunctor / [this, RebootSchedule = fg_ParseRebootSchedule(_AutoUpdateConfig)]() -> TCFuture<void>
+		return g_ActorFunctor / [this, Schedule = fg_ParseRebootSchedule(_AutoUpdateConfig)]() -> TCFuture<void>
 			{
-				if (mp_bRebootScheduled)
-					co_return {};
-
-				mp_bRebootScheduled = true;
-
-				auto EarliestRebootTime = CTime::fs_NowUTC();
-
-				if (auto *pValue = mp_State.m_StateDatabase.m_Data.f_GetMember("LastHostMonitorReboot", EEJsonType_Date))
-				{
-					// Make sure we don't go into a reboot loop
-					if ((EarliestRebootTime - pValue->f_Date()).f_GetSecondsFraction() < 24_hours)
-						EarliestRebootTime += CTimeSpanConvert::fs_CreateHourSpan(24);
-				}
-
-				auto RebootTime = RebootSchedule.f_GetNextRebootTime(EarliestRebootTime);
-
-				fp64 RebootInSeconds = (RebootTime - CTime::fs_NowUTC()).f_GetSecondsFraction();
-
-				if (RebootInSeconds >= 0.001)
-				{
-					DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Reboot scheduled for {tc5}", RebootTime);
-
-					auto TimeoutAbortable = co_await fg_TimeoutAbortable(RebootInSeconds);
-
-					mp_RebootScheduleTimerSubscrption = fg_Move(TimeoutAbortable.m_Subscription);
-
-					co_await fg_Move(TimeoutAbortable.m_Future);
-				}
-				else
-					DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Rebooting at once");
-
-				mp_State.m_StateDatabase.m_Data["LastHostMonitorReboot"] = CTime::fs_NowUTC();
-				co_await (mp_State.m_StateDatabase.f_Save() % "Failed to save state database");
-
-				co_await fp_Reboot(false);
-
-				co_return {};
+				co_return co_await fp_OnRebootNeeded(Schedule);
 			}
 		;
+	}
+
+	TCFuture<void> CAppManagerActor::CHostMonitorController::fp_OnRebootNeeded(CHostMonitorRebootSchedule _Schedule)
+	{
+		if (mp_bRebootScheduled)
+			co_return {};
+
+		mp_bRebootScheduled = true;
+
+		auto EarliestRebootTime = CTime::fs_NowUTC();
+
+		if (auto *pValue = mp_pThis->mp_State.m_StateDatabase.m_Data.f_GetMember("LastHostMonitorReboot", EEJsonType_Date))
+		{
+			if ((EarliestRebootTime - pValue->f_Date()).f_GetSecondsFraction() < 24_hours)
+				EarliestRebootTime += CTimeSpanConvert::fs_CreateHourSpan(24);
+		}
+
+		auto RebootTime = _Schedule.f_GetNextRebootTime(EarliestRebootTime);
+
+		fp64 RebootInSeconds = (RebootTime - CTime::fs_NowUTC()).f_GetSecondsFraction();
+
+		if (RebootInSeconds >= 0.001)
+		{
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Automatic restart scheduled for {tc5}", RebootTime);
+
+			auto TimeoutAbortable = co_await fg_TimeoutAbortable(RebootInSeconds);
+
+			mp_RebootTimerSubscription = fg_Move(TimeoutAbortable.m_Subscription);
+
+			co_await fg_Move(TimeoutAbortable.m_Future);
+		}
+		else
+			DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Requesting an automatic restart now");
+
+		mp_pThis->mp_State.m_StateDatabase.m_Data["LastHostMonitorReboot"] = CTime::fs_NowUTC();
+		co_await (mp_pThis->mp_State.m_StateDatabase.f_Save() % "Failed to save state database");
+
+		co_await mp_pThis->fp_Reboot(false);
+
+		co_return {};
+	}
+
+	TCFuture<void> CAppManagerActor::CHostMonitorController::f_CancelScheduledReboot()
+	{
+		if (mp_RebootTimerSubscription)
+			co_await fg_Exchange(mp_RebootTimerSubscription, nullptr)->f_Destroy().f_Wrap() > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to cancel the automatic restart timer");
+
+		co_return {};
 	}
 }
