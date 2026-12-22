@@ -11,6 +11,10 @@ namespace NMib::NCloud::NAppManager
 {
 	auto CAppManagerActor::fp_ApplicationFromHostID(CStr const &_HostID) -> TCSharedPointer<CApplication>
 	{
+		// An empty host ID would match applications that have never connected.
+		if (_HostID.f_IsEmpty())
+			return nullptr;
+
 		for (auto &pApplication : mp_Applications)
 		{
 			auto &Application = *pApplication;
@@ -23,6 +27,10 @@ namespace NMib::NCloud::NAppManager
 
 	auto CAppManagerActor::fp_ApplicationFromLaunchID(CStr const &_LaunchID) -> TCSharedPointer<CApplication>
 	{
+		// An empty launch ID would match applications that have never launched.
+		if (_LaunchID.f_IsEmpty())
+			return nullptr;
+
 		for (auto &pApplication : mp_Applications)
 		{
 			auto &Application = *pApplication;
@@ -43,6 +51,15 @@ namespace NMib::NCloud::NAppManager
 	{
 		if (!_ClientInterface)
 			co_return DMibErrorInstance("Invalid client interface");
+
+		switch (_RegisterInfo.m_UpdateType)
+		{
+		case EDistributedAppUpdateType_Independent:
+		case EDistributedAppUpdateType_OneAtATime:
+		case EDistributedAppUpdateType_AllAtOnce:
+			break;
+		default: co_return DMibErrorInstance("Unknown update type in application registration");
+		}
 
 		auto pThis = m_pThis;
 		auto OnResume = co_await pThis->f_CheckDestroyedOnResume();
