@@ -186,6 +186,7 @@ namespace NMib::NCloud::NPrivate
 		TCDistributedActorInterface<CBackupManagerBackup> mp_Backup;
 		TCSet<CStr> mp_InitialBackupPendingAdded;
 		TCSet<CStr> mp_InitialBackupPending;
+		TCSet<CStr> mp_FilesToSendAgain; // After a failed transfer, until the next change of the file is processed
 
 		TCMap<CStr, CPendingBackupFile> mp_PendingFiles;
 		DMibListLinkDS_List(CPendingBackupFile, m_Link) mp_PendingFilesQueue;

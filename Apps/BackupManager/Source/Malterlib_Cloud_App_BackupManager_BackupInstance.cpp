@@ -6,6 +6,8 @@
 #include "Malterlib_Cloud_App_BackupManager_BackupInstance.h"
 #include "Malterlib_Cloud_App_BackupManager_BackupInstance_Internal.h"
 
+#include <Mib/Core/OnScopeExitCatch>
+
 namespace NMib::NCloud::NBackupManager
 {
 	CBackupInstance::CInternal::CInternal
@@ -171,10 +173,20 @@ namespace NMib::NCloud::NBackupManager
 							{
 								if (File.m_Digest && CFile::fs_GetFileChecksum_SHA256(SourceFileName, &ChecksumState) == *File.m_Digest)
 								{
+									// The rsync that follows a failed copy would need more space with an incomplete file
+									auto CleanupCopy = g_OnScopeExitCatch / [&]
+										{
+											if (CFile::fs_FileExists(FileName))
+												CFile::fs_DeleteFile(FileName);
+										}
+									;
+
 									CFile OutFile;
 									OutFile.f_Open(FileName, EFileOpen_Write | EFileOpen_ShareAll, EFileAttrib_UserRead | EFileAttrib_UserWrite);
 									ChecksumState.m_pFile->f_SetPosition(0);
 									CFile::fs_CopyFileRaw(*ChecksumState.m_pFile, OutFile);
+									OutFile.f_Close(); // The destructor would hide an error when writing the last data
+									CleanupCopy.f_Clear();
 									continue;
 								}
 							}
@@ -210,7 +222,9 @@ namespace NMib::NCloud::NBackupManager
 					DMibLogWithCategory(Mib/Cloud/BackupManager, Info, "Hardlink file optimization failed: {}", _Exception);
 				}
 
-				BackupResult.m_FilesNotUpToDate[File.f_GetFileName()] = ChecksumState.m_Hash.f_GetDigest();
+				// There is no usable working copy. Clients of older versions don't send a file a second time when they get the digest that it has, which
+				// for an empty file is also that of no data
+				BackupResult.m_FilesNotUpToDate[File.f_GetFileName()] = CHashDigest_SHA256{};
 				continue;
 			}
 
@@ -254,6 +268,24 @@ namespace NMib::NCloud::NBackupManager
 		co_return {};
 	}
 
+	// The client only sends a file again after a hash mismatch, so that is also what it gets when the file could not be written or published, for
+	// example because the disk is full. Other errors, such as that of a failed initial commit, don't go away when the file is sent again.
+	CExceptionPointer CBackupInstance::CInternal::fs_WriteError(CExceptionPointer const &_pException, CStr const &_File)
+	{
+		CExceptionPointer pResult = _pException;
+		NException::fg_VisitException<CExceptionFile>
+			(
+				_pException
+				, [&](CExceptionFile const &_Exception)
+				{
+					pResult = DMibErrorInstanceBackupManagerHashMismatch("Failed to write '{}': {}"_f << _File << _Exception).f_ExceptionPointer();
+				}
+			)
+		;
+
+		return pResult;
+	}
+
 	TCFuture<void> CBackupInstance::CInternal::f_CommitFile(CStr _File, CBackupManagerBackup::CManifestFile _ManifestFile)
 	{
 #if defined DMibContractConfigure_CheckEnabled
@@ -278,7 +310,11 @@ namespace NMib::NCloud::NBackupManager
 		if (!m_bInitialBackupFinished)
 			co_return {};
 
-		co_return co_await m_BackupSource(&CBackupSource::f_Commit, m_ID, _File, fg_Move(ManifestChange));
+		auto Result = co_await m_BackupSource(&CBackupSource::f_Commit, m_ID, _File, fg_Move(ManifestChange)).f_Wrap();
+		if (!Result)
+			co_return fs_WriteError(Result.f_GetException(), _File);
+
+		co_return {};
 	}
 
 	auto CBackupInstance::f_InitialBackupFinished(EInitialBackupFinishedFlag _FinishedFlags) -> TCFuture<CInitialBackupFinishedResult>

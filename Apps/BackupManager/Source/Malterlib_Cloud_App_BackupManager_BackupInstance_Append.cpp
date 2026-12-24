@@ -44,7 +44,7 @@ namespace NMib::NCloud::NBackupManager
 
 		CManifestChange_Change ManifestChange;
 
-		co_await
+		auto AppendResult = co_await
 			(
 				[&]() -> TCUnsafeFuture<void> // Safe here bacuse we don't suspend
 				{
@@ -61,6 +61,11 @@ namespace NMib::NCloud::NBackupManager
 						CFile::fs_CreateDirectory(CFile::fs_GetPath(FileName));
 						State.m_File.f_Open(FileName, EFileOpen_Read | EFileOpen_Write | EFileOpen_DontTruncate | EFileOpen_ShareAll | EFileOpen_NoLocalCache);
 
+						// The digest below covers only the length of the manifest entry, so it does not notice data after that. Reading a shorter file would end
+						// in an error that the client does not answer by synchronizing the whole file again.
+						if (uint64(State.m_File.f_GetLength()) != ManifestFile.m_Length)
+							co_return DMibErrorInstanceBackupManagerHashMismatch("The length of the file does not match its manifest entry");
+
 						CFileIoTempBuffer Buffer;
 
 						for (uint64 ToDigest = ManifestFile.m_Length; ToDigest;)
@@ -76,7 +81,7 @@ namespace NMib::NCloud::NBackupManager
 						if (ManifestFile.m_Digest && State.m_Hash.f_GetDigest() != *ManifestFile.m_Digest)
 						{
 							fDigestFailed();
-							DMibErrorInstanceBackupManagerHashMismatch("Manifest digest does not match digest on file");
+							co_return DMibErrorInstanceBackupManagerHashMismatch("Manifest digest does not match digest on file");
 						}
 
 						pAppendState = &(Internal.m_AppendStates[_FileName] = fg_Move(State));
@@ -87,18 +92,14 @@ namespace NMib::NCloud::NBackupManager
 					if (AppendState.m_File.f_GetPosition() != _Data.m_Position)
 						DError("Trying to append data to non-consecutive file position");
 
-					ManifestFile = _Data.m_ManifestFile;
-
-					auto OldState = AppendState.m_Hash;
 					AppendState.m_Hash.f_AddData(_Data.m_Data.f_GetArray(), _Data.m_Data.f_GetLen());
 
 					auto NewDigest = AppendState.m_Hash.f_GetDigest();
 
 					if (_Data.m_ManifestFile.m_Digest && NewDigest != *_Data.m_ManifestFile.m_Digest)
 					{
-						AppendState.m_Hash = OldState;
 						fDigestFailed();
-						DMibErrorInstanceBackupManagerHashMismatch("Sent data results in a digest that does not match");
+						co_return DMibErrorInstanceBackupManagerHashMismatch("Sent data results in a digest that does not match");
 					}
 
 					AppendState.m_File.f_SetPosition(_Data.m_Position);
@@ -123,14 +124,22 @@ namespace NMib::NCloud::NBackupManager
 				}
 				()
 			)
+			.f_Wrap()
 		;
+		if (!AppendResult)
+		{
+			fDigestFailed();
+			co_return Internal.fs_WriteError(AppendResult.f_GetException(), _FileName);
+		}
 
 		Internal.m_Manifest.m_Files[_FileName] = _Data.m_ManifestFile;
 
 		if (!Internal.m_bInitialBackupFinished)
 			co_return {};
 
-		co_await Internal.m_BackupSource(&CBackupSource::f_CommitAppend, Internal.m_ID, _FileName, _Data.m_Position, fg_Move(_Data.m_Data), ManifestChange);
+		auto CommitResult = co_await Internal.m_BackupSource(&CBackupSource::f_CommitAppend, Internal.m_ID, _FileName, _Data.m_Position, fg_Move(_Data.m_Data), ManifestChange).f_Wrap();
+		if (!CommitResult)
+			co_return Internal.fs_WriteError(CommitResult.f_GetException(), _FileName);
 
 		co_return {};
 	}

@@ -86,6 +86,7 @@ namespace NMib::NCloud::NBackupManager
 			)
 			-> TCFuture<TCActorSubscriptionWithID<>>
 		;
+		static CExceptionPointer fs_WriteError(CExceptionPointer const &_pException, CStr const &_File);
 		TCFuture<void> f_CommitFile(CStr _File, CBackupManagerBackup::CManifestFile _ManifestFile);
 		TCFuture<void> f_CommitManifestChange(CStr _FileName, CManifestChange _Change, CStr _Description);
 

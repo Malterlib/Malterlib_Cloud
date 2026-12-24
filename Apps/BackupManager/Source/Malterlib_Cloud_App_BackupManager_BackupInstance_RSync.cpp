@@ -409,7 +409,7 @@ namespace NMib::NCloud::NBackupManager
 		CStr TempFileName = fg_Format("{}.{}.tmp", FileName, fg_FastRandomID());
 		CStr RSyncID;
 
-		co_return co_await Internal.f_StartRSyncShared
+		auto Result = co_await Internal.f_StartRSyncShared
 			(
 				fg_Move(_fRunProtocol)
 				, FileName
@@ -430,6 +430,11 @@ namespace NMib::NCloud::NBackupManager
 				, _ManifestFile.m_Digest
 				, ProtocolVersion
 			)
+			.f_Wrap()
 		;
+		if (!Result)
+			co_return Internal.fs_WriteError(Result.f_GetException(), _FileName);
+
+		co_return fg_Move(*Result);
 	}
 }

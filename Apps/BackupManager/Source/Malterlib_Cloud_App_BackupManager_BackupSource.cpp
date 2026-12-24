@@ -6,6 +6,7 @@
 
 #include <Mib/Concurrency/ActorSubscription>
 #include <Mib/Concurrency/LogError>
+#include <Mib/Core/OnScopeExitCatch>
 
 namespace NMib::NCloud::NBackupManager
 {
@@ -190,15 +191,27 @@ namespace NMib::NCloud::NBackupManager
 	void CBackupSource::fp_SaveManifest()
 	{
 		CStr ManifestFileName = "{}/Manifest.bin"_f << mp_Directory;
-		CStr TempFileName = "{}/TempFile"_f << mp_Directory;
+
+		// A manifest that could not be saved would take the space that sending a file again needs. On Windows a failed replacement can remove the
+		// old manifest, and then the complete new one stays
+		bool bComplete = false;
+		auto Cleanup = g_OnScopeExitCatch / [&]
+			{
+				if (CFile::fs_FileExists(ManifestFileName + ".tmp") && (!bComplete || CFile::fs_FileExists(ManifestFileName)))
+					CFile::fs_DeleteFile(ManifestFileName + ".tmp");
+			}
+		;
 
 		{
 			TCBinaryStreamFile<> Stream;
 			Stream.f_Open(ManifestFileName + ".tmp", EFileOpen_Write | EFileOpen_ShareAll, EFileAttrib_UserRead | EFileAttrib_UserWrite);
 			mp_CurrentManifest.f_Stream(fg_FeedStream(Stream), CDirectoryManifest::EManifestStreamVersion_Current);
+			Stream.f_Close(); // The destructor would hide an error when writing the last data, and the good manifest would be replaced
 		}
 
+		bComplete = true;
 		CFile::fs_AtomicReplaceFile(ManifestFileName + ".tmp", ManifestFileName);
+		Cleanup.f_Clear();
 	}
 
 	void CBackupSource::fp_CleanupOldBackups()
@@ -238,6 +251,7 @@ namespace NMib::NCloud::NBackupManager
 
 		mp_CurrentBackupID = _BackupID;
 		mp_CurrentManifest = fg_Move(_Manifest);
+		mp_UnsentFiles.f_Clear();
 
 		CFile::fs_CreateDirectory(mp_Directory);
 
@@ -415,9 +429,17 @@ namespace NMib::NCloud::NBackupManager
 				if (_File.m_Flags & EDirectoryManifestSyncFlag_Append)
 				{
 					// TODO: Replace with duplicate functionality
-					CFile::fs_CopyFile(SourceFile, TempFileName);
-					SourceFile = TempFileName;
+					CStr WorkingFile = fg_Exchange(SourceFile, TempFileName);
+					CFile::fs_CopyFile(WorkingFile, TempFileName);
 				}
+			}
+		;
+
+		// A copy that could not be published would take the space that sending the file again needs
+		auto CleanupTempFile = g_OnScopeExitCatch / [&]
+			{
+				if (SourceFile == TempFileName && CFile::fs_FileExists(TempFileName))
+					CFile::fs_DeleteFile(TempFileName);
 			}
 		;
 
@@ -491,9 +513,9 @@ namespace NMib::NCloud::NBackupManager
 
 					auto &SpecificChange = Change.f_Get<CBackupInstance::EManifestChange_Change>();
 
+					// The file has no entry when publishing it for the first time failed
 					auto pOriginalManifestFile = mp_CurrentManifest.m_Files.f_FindEqual(_File);
-					if (!pOriginalManifestFile)
-						co_return DMibErrorInstance("Could not find original manifest file '{}' for change operation"_f << _File);
+					bool bOriginalIsFile = pOriginalManifestFile && pOriginalManifestFile->f_IsFile() && !mp_UnsentFiles.f_FindEqual(_File);
 
 					if (SpecificChange.m_ManifestFile.f_IsFile())
 					{
@@ -501,25 +523,21 @@ namespace NMib::NCloud::NBackupManager
 
 						fp_CloseFiles(DestinationFile);
 
-						if (pOriginalManifestFile->f_IsFile())
-						{
-							if (!CFile::fs_FileExists(DestinationFile))
-								co_return DMibErrorInstance("Destination file '{}' does not exist for change operation"_f << DestinationFile);
+						if (mp_UnsentFiles.f_FindEqual(_File))
+							fs_DeleteEmptyDirectories(DestinationFile);
+						else if (!bOriginalIsFile && CFile::fs_FileExists(DestinationFile, EFileAttrib_Directory))
+							CFile::fs_DeleteDirectoryRecursive(DestinationFile);
 
+						// A failed publication can leave the file incomplete, or missing on Windows
+						if (CFile::fs_FileExists(DestinationFile))
 							CFile::fs_AtomicReplaceFile(SourceFile, DestinationFile);
-						}
 						else
 						{
-							if (CFile::fs_FileExists(DestinationFile, EFileAttrib_Directory))
-								CFile::fs_DeleteDirectoryRecursive(DestinationFile);
-							else if (CFile::fs_FileExists(DestinationFile))
-								co_return DMibErrorInstance("Destination file '{}' exists when it shouldn't for change operation"_f << DestinationFile);
-
 							CFile::fs_CreateDirectory(CFile::fs_GetPath(DestinationFile));
 							CFile::fs_RenameFile(SourceFile, DestinationFile);
 						}
 					}
-					else if (pOriginalManifestFile->f_IsFile())
+					else if (bOriginalIsFile)
 					{
 						if (!CFile::fs_FileExists(DestinationFile))
 							co_return DMibErrorInstance("Destination file '{}' does not exist for change operation"_f << DestinationFile);
@@ -530,6 +548,7 @@ namespace NMib::NCloud::NBackupManager
 						CheckDeleteDirectories[CFile::fs_GetPath(DestinationFile)];
 					}
 
+					mp_UnsentFiles.f_Remove(_File);
 					CBackupManagerBackup::fs_ApplyManifestChange(mp_CurrentManifest, _File, Change);
 					break;
 				}
@@ -539,7 +558,7 @@ namespace NMib::NCloud::NBackupManager
 					if (!pOriginalManifestFile)
 						co_return DMibErrorInstance("Could not find original manifest file '{}' for remove operation"_f << _File);
 
-					if (pOriginalManifestFile->f_IsFile())
+					if (pOriginalManifestFile->f_IsFile() && !mp_UnsentFiles.f_Remove(_File))
 					{
 						if (!CFile::fs_FileExists(DestinationFile))
 							co_return DMibErrorInstance("Source file '{}' does not exists for remove operation"_f << DestinationFile);
@@ -566,9 +585,11 @@ namespace NMib::NCloud::NBackupManager
 					if (!pOriginalManifestFile)
 						co_return DMibErrorInstance("Could not find original manifest file '{}' for rename operation"_f << SpecificChange.m_FromFileName);
 
+					bool bUnsent = mp_UnsentFiles.f_FindEqual(SpecificChange.m_FromFileName);
+
 					if (SpecificChange.m_ManifestFile.f_IsFile())
 					{
-						if (pOriginalManifestFile->f_IsFile())
+						if (pOriginalManifestFile->f_IsFile() && !bUnsent)
 						{
 							if (!CFile::fs_FileExists(OriginalFile))
 								co_return DMibErrorInstance("Source file '{}' does not exist for rename operation"_f << OriginalFile);
@@ -576,24 +597,18 @@ namespace NMib::NCloud::NBackupManager
 							fp_CloseFiles(OriginalFile);
 							fp_CloseFiles(DestinationFile);
 
+							fs_DeleteEmptyDirectories(DestinationFile);
+
 							CFile::fs_CreateDirectoryForFile(DestinationFile);
-							CFile::fs_AtomicReplaceFile(SourceFile, DestinationFile);
-							CFile::fs_DeleteFile(OriginalFile);
+							CFile::fs_AtomicReplaceFile(OriginalFile, DestinationFile);
 
 							CheckDeleteDirectories[CFile::fs_GetPath(OriginalFile)];
 							DMibCloudBackupManagerDebugOut("*** Rename {} -> {}\n", SpecificChange.m_FromFileName, _File);
 						}
 						else
-						{
-							if (auto pOld = mp_CurrentManifest.m_Files.f_FindEqual(SpecificChange.m_FromFileName))
-							{
-								auto Old = *pOld;
-								mp_CurrentManifest.m_Files.f_Remove(SpecificChange.m_FromFileName);
-								mp_CurrentManifest.m_Files[_File] = fg_Move(Old);
-							}
-						}
+							bUnsent = true;
 					}
-					else if (pOriginalManifestFile->f_IsFile())
+					else if (pOriginalManifestFile->f_IsFile() && !bUnsent)
 					{
 						DMibCloudBackupManagerDebugOut("*** Rename {} -> {} (DELTED)\n", SpecificChange.m_FromFileName, _File);
 
@@ -605,6 +620,13 @@ namespace NMib::NCloud::NBackupManager
 					}
 					else
 						DMibCloudBackupManagerDebugOut("*** Rename {} -> {} (NONE FILES)\n", SpecificChange.m_FromFileName, _File);
+
+					mp_UnsentFiles.f_Remove(SpecificChange.m_FromFileName);
+					if (bUnsent && SpecificChange.m_ManifestFile.f_IsFile())
+						mp_UnsentFiles[_File];
+					else
+						mp_UnsentFiles.f_Remove(_File);
+
 					CBackupManagerBackup::fs_ApplyManifestChange(mp_CurrentManifest, _File, Change);
 					break;
 				}
@@ -617,6 +639,21 @@ namespace NMib::NCloud::NBackupManager
 
 			co_return {};
 		}
+	}
+
+	// Throws when there are files in the directory, since they still belong to the backup
+	void CBackupSource::fs_DeleteEmptyDirectories(CStr const &_Directory)
+	{
+		if (!CFile::fs_FileExists(_Directory, EFileAttrib_Directory))
+			return;
+
+		CFile::CFindFilesOptions Options{_Directory / "*", true};
+		Options.m_AttribMask = EFileAttrib_Directory | EFileAttrib_FindDirectoryLast;
+
+		for (auto &Directory : CFile::fs_FindFiles(Options))
+			CFile::fs_DeleteDirectory(Directory.m_Path);
+
+		CFile::fs_DeleteDirectory(_Directory);
 	}
 
 	void CBackupSource::fp_CloseFiles(CStr const &_FileName)
@@ -652,25 +689,6 @@ namespace NMib::NCloud::NBackupManager
 		{
 			auto CaptureScope = co_await g_CaptureExceptions;
 
-			auto OriginalExceptions = NException::fg_UncaughtExceptions();
-			auto Cleanup = g_OnScopeExit / [&]
-				{
-					bool bInException = NException::fg_UncaughtExceptions() != OriginalExceptions;
-
-					try
-					{
-						fp_SaveManifest();
-					}
-					catch (NException::CException const &_Exception)
-					{
-						[[maybe_unused]] auto &Exception = _Exception;
-						DMibLogWithCategory(Mib/Cloud/BackupManager, Error, "Failed to save manifest after append commit: {}", Exception);
-						if (!bInException)
-							throw;
-					}
-				}
-			;
-
 			switch (_ManifestChange.f_GetTypeID())
 			{
 			case CBackupInstance::EManifestChange_Change:
@@ -681,12 +699,20 @@ namespace NMib::NCloud::NBackupManager
 						co_return DMibErrorInstance("Manifest file '{}' is not a file in append operation"_f << _File);
 
 					if (!CFile::fs_FileExists(DestinationFile))
-						co_return DMibErrorInstance("Destination file '{}' does not exist for append operation"_f << DestinationFile);
+					{
+						fp_CloseFiles(DestinationFile); // An open file keeps its space, which sending the file again can need
+						co_return DMibErrorInstanceBackupManagerHashMismatch("The latest backup of the file is missing");
+					}
 
 					auto &File = Backup.m_AppendFiles[DestinationFile];
 
 					if (!File.f_IsValid())
 						File.f_Open(DestinationFile, EFileOpen_Write | EFileOpen_ShareAll | EFileOpen_DontTruncate | EFileOpen_NoLocalCache);
+
+					// A failed write leaves this file behind the one that the backup instance appends to, for example when the disk is full. The client
+					// answers this error by synchronizing the whole file again, which replaces this file.
+					if (uint64(File.f_GetLength()) != _Position)
+						co_return DMibErrorInstanceBackupManagerHashMismatch("The latest backup of the file does not end where the data starts");
 
 					File.f_SetPosition(_Position);
 					File.f_Write(_Data.f_GetArray(), _Data.f_GetLen());
@@ -694,6 +720,7 @@ namespace NMib::NCloud::NBackupManager
 
 					DMibCloudBackupManagerDebugOut("*** Append {}\n", _File);
 					CBackupManagerBackup::fs_ApplyManifestChange(mp_CurrentManifest, _File, _ManifestChange);
+					fp_SaveManifest();
 
 					break;
 				}

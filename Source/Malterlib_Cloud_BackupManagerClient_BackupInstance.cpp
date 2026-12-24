@@ -159,6 +159,7 @@ namespace NMib::NCloud::NPrivate
 	{
 		DMibCloudBackupManagerDebugOut("Hash mismatch: {}\n", _PendingFile.f_GetFileName());
 		_PendingFile.m_bFinished = false;
+		mp_FilesToSendAgain[_pRunningState->m_FileName];
 		if (auto pAppendState = mp_AppendFileState.f_FindEqual(_pRunningState->m_FileName))
 			pAppendState->m_bDirty = true;
 
@@ -170,6 +171,7 @@ namespace NMib::NCloud::NPrivate
 	void CBackupManagerClient_Instance::fp_ReportRetry(TCSharedPointerSupportWeak<CRunningSyncState> const &_pRunningState)
 	{
 		DMibCloudBackupManagerDebugOut("Retry: {}\n", _pRunningState->m_FileName);
+		mp_FilesToSendAgain[_pRunningState->m_FileName];
 		if (auto pAppendState = mp_AppendFileState.f_FindEqual(_pRunningState->m_FileName))
 			pAppendState->m_bDirty = true;
 
@@ -204,16 +206,23 @@ namespace NMib::NCloud::NPrivate
 		auto SyncSequence = _SyncSequence;
 		auto pRunningState = _pRunningState;
 
+		TCPromiseFuturePair<void> StartReplied;
+
 		mp_Backup.f_CallActor(&CBackupManagerBackup::f_StartRSync)
 			(
 				RunningState.m_FileName
 				, CBackupManagerBackup::CManifestFile{_PendingFile.m_ManifestFile}
 				, g_ActorFunctor
 				(
-					g_ActorSubscription / [this, pRunningState, FileName, SyncFlags = _PendingFile.m_ManifestFile.m_Flags]() -> TCFuture<void>
+					g_ActorSubscription / [this, pRunningState, FileName, SyncSequence, SyncFlags = _PendingFile.m_ManifestFile.m_Flags, StartRepliedFuture = fg_Move(StartReplied.m_Future)]
+					() mutable -> TCFuture<void>
 					{
+						// The transfer can end before the reply with the subscription that publishes the file
+						co_await fg_Move(StartRepliedFuture);
+
+						// The next attempt to send the file can have started already
 						auto *pPendingFile = mp_PendingFiles.f_FindEqual(FileName);
-						if (!pPendingFile)
+						if (!pPendingFile || pPendingFile->m_SyncSequence != SyncSequence)
 						{
 							DMibCloudBackupManagerDebugOut("Missing pending file: {}\n", FileName);
 							pRunningState->m_OnScopeExit.f_Clear();
@@ -228,7 +237,7 @@ namespace NMib::NCloud::NPrivate
 						else
 							DestroyResult.f_SetResult();
 
-						if (auto *pPendingFile = mp_PendingFiles.f_FindEqual(FileName); pPendingFile && !pRunningState->m_bEndedByDestroy)
+						if (auto *pPendingFile = mp_PendingFiles.f_FindEqual(FileName); pPendingFile && pPendingFile->m_SyncSequence == SyncSequence && !pRunningState->m_bEndedByDestroy)
 						{
 							if (!DestroyResult)
 							{
@@ -339,8 +348,14 @@ namespace NMib::NCloud::NPrivate
 					co_return fg_Move(ToSendToClient);
 				}
 			)
-			> [this, FileName, SyncSequence, pRunningState](TCAsyncResult<TCActorSubscriptionWithID<>> &&_Subscription)
+			> [this, FileName, SyncSequence, pRunningState, StartReplied = fg_Move(StartReplied.m_Promise)](TCAsyncResult<TCActorSubscriptionWithID<>> &&_Subscription)
 			{
+				auto SetReplied = g_OnScopeExit / [&]
+					{
+						StartReplied.f_SetResult();
+					}
+				;
+
 				auto *pPendingFile = mp_PendingFiles.f_FindEqual(FileName);
 				if (!pPendingFile || pPendingFile->m_SyncSequence != SyncSequence)
 					return;
@@ -349,7 +364,10 @@ namespace NMib::NCloud::NPrivate
 				{
 					DMibCloudBackupManagerDebugOut("RSync start failed: {}\n", FileName);
 					fp_ReportBackupError(fg_Format("Failed to start rsync: {}", _Subscription.f_GetExceptionStr()), false);
-					pRunningState->m_OnScopeExit.f_Clear();
+					if (_Subscription.f_HasExceptionType<CExceptionBackupManagerHashMismatch>())
+						fp_ReportRetry(pRunningState);
+					else
+						pRunningState->m_OnScopeExit.f_Clear();
 					return;
 				}
 
@@ -738,12 +756,16 @@ namespace NMib::NCloud::NPrivate
 		}
 
 		TCPromiseFuturePair<void> Promise;
+		TCPromiseFuturePair<void> StartReplied;
 		auto Subscription = co_await mp_Backup.f_CallActor(&CBackupManagerBackup::f_StartManifestRSync)
 			(
 				g_ActorFunctor
 				(
-					g_ActorSubscription / [Promise = fg_Move(Promise.m_Promise), this]() -> TCFuture<void>
+					g_ActorSubscription / [Promise = fg_Move(Promise.m_Promise), StartRepliedFuture = fg_Move(StartReplied.m_Future), this]() mutable -> TCFuture<void>
 					{
+						// The transfer can end before the reply with the subscription that commits the manifest
+						co_await fg_Move(StartRepliedFuture);
+
 						if (!mp_pManifestSyncState)
 							co_return {};
 
@@ -805,13 +827,16 @@ namespace NMib::NCloud::NPrivate
 			.f_Wrap()
 		;
 
+		if (Subscription && mp_pManifestSyncState)
+			mp_pManifestSyncState->m_RSyncSubscription = fg_Move(*Subscription);
+
+		StartReplied.m_Promise.f_SetResult();
+
 		if (!Subscription)
 			co_return DMibErrorInstance(fg_Format("Manifest start rsync failed: ", Subscription.f_GetExceptionStr()));
 
 		if (!mp_pManifestSyncState)
 			co_return {};
-
-		mp_pManifestSyncState->m_RSyncSubscription = fg_Move(*Subscription);
 
 		co_await fg_Move(Promise.m_Future);
 
@@ -1003,10 +1028,27 @@ namespace NMib::NCloud::NPrivate
 						return;
 					}
 
+					// If sending the file fails once more, it is marked again
+					bool bSendAgain = mp_FilesToSendAgain.f_Remove(_FileName);
+					mp_FilesToSendAgain.f_Remove(SourceFile);
+
 					auto *pManifestFile = mp_Manifest.m_Files.f_FindEqual(SourceFile);
 					bool bFile;
 
-					NCryptography::CHashDigest_SHA256 NewRenameDigest;
+					TCOptional<NCryptography::CHashDigest_SHA256> NewRenameDigest;
+					bool bCloseFile = bDirty; // Another file can have replaced this one
+
+					if (ManifestChange.f_GetTypeID() == CBackupManagerBackup::EManifestChange_Rename || ManifestChange.f_GetTypeID() == CBackupManagerBackup::EManifestChange_Remove)
+					{
+						bCloseFile = true;
+
+						// BackupManager doesn't know a file that was never sent
+						if (!pManifestFile)
+							mp_InitialBackupPending.f_Remove(SourceFile);
+					}
+
+					if (pManifestFile && bCloseFile)
+						mp_AppendFileCache.f_Remove(pManifestFile->m_OriginalPath);
 
 					if (!pManifestFile)
 					{
@@ -1052,15 +1094,20 @@ namespace NMib::NCloud::NPrivate
 						if (ManifestChange.f_GetTypeID() == CBackupManagerBackup::EManifestChange_Rename)
 						{
 							auto &RenameChange = ManifestChange.f_Get<CBackupManagerBackup::EManifestChange_Rename>();
-							if (RenameChange.m_ManifestFile.m_Digest)
-								NewRenameDigest = *RenameChange.m_ManifestFile.m_Digest;
+							NewRenameDigest = RenameChange.m_ManifestFile.m_Digest;
 							RenameChange.m_ManifestFile.m_Digest = pManifestFile->m_Digest;
 						}
 					}
 
-					if (!CBackupManagerBackup::fs_PretendApplyManifestChange(mp_Manifest, _FileName, ManifestChange))
+					// A failed transfer can leave another version of the file on the server than the one in the manifest
+					if (!CBackupManagerBackup::fs_PretendApplyManifestChange(mp_Manifest, _FileName, ManifestChange) && !(bFile && bSendAgain))
 					{
 						DMibCloudBackupManagerDebugOut("NOT CHANGED: {} ({})\n", SourceFile, _FileName);
+
+						// A file that was not sent can have taken the place of this link or directory for a while
+						if (!bFile)
+							mp_InitialBackupPending.f_Remove(_FileName);
+
 						ChangePromise.f_SetResult();
 						return;
 					}
@@ -1124,6 +1171,11 @@ namespace NMib::NCloud::NPrivate
 									return;
 								}
 
+								// BackupManager no longer waits for the content of these files
+								mp_InitialBackupPending.f_Remove(SourceFile);
+								if (!bFile)
+									mp_InitialBackupPending.f_Remove(_FileName);
+
 								switch (ManifestChange.f_GetTypeID())
 								{
 								case CBackupManagerBackup::EManifestChange_Remove:
@@ -1147,6 +1199,8 @@ namespace NMib::NCloud::NPrivate
 									{
 										auto &Change = ManifestChange.f_Get<CBackupManagerBackup::EManifestChange_Rename>();
 										mp_PendingFiles.f_Remove(Change.m_FromFileName);
+										mp_AppendFileState.f_Remove(Change.m_FromFileName);
+										mp_AppendFileState.f_Remove(_FileName);
 										if (bFile)
 										{
 											CBackupManagerClient::CFileTransferStats Stats;
@@ -1158,9 +1212,10 @@ namespace NMib::NCloud::NPrivate
 											fp_FileFinished(Change.m_FromFileName);
 
 											CBackupManagerBackup::fs_ApplyManifestChange(mp_Manifest, _FileName, ManifestChange);
-											if (Change.m_ManifestFile.m_Digest && *Change.m_ManifestFile.m_Digest == NewRenameDigest)
+											if (NewRenameDigest && Change.m_ManifestFile.m_Digest && *Change.m_ManifestFile.m_Digest == *NewRenameDigest)
 											{
 												DMibCloudBackupManagerDebugOut("Rename MATCH digest: {} -> {}\n", SourceFile, _FileName);
+												fp_FileFinished(_FileName);
 												ChangePromise.f_SetResult();
 												return;
 											}
@@ -1206,7 +1261,7 @@ namespace NMib::NCloud::NPrivate
 		if (_ManifestChange.f_GetTypeID() != CBackupManagerBackup::EManifestChange_Remove)
 		{
 			auto &File = CBackupManagerBackup::fs_ManifestFileFromChange(_ManifestChange);
-			DMibCheck(!File.f_IsFile() || !(File.m_Flags & EDirectoryManifestSyncFlag_Append) || (File.m_Digest && *File.m_Digest == _ChecksumState.m_DigestState.f_GetDigest()));
+			DMibCheck(!File.f_IsFile() || !(File.m_Flags & EDirectoryManifestSyncFlag_Append) || !File.m_Digest || *File.m_Digest == _ChecksumState.m_DigestState.f_GetDigest());
 		}
 #endif
 		TCPromiseFuturePair<void> Promise;

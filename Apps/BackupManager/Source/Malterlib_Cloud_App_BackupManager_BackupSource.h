@@ -34,6 +34,8 @@ namespace NMib::NCloud::NBackupManager
 		TCFuture<void> f_Commit(CStr _BackupID, CStr _File, CBackupManagerBackup::CManifestChange _ManifestChange);
 		TCFuture<void> f_CommitAppend(CStr _BackupID, CStr _File, uint64 _Position, CIOByteVector _Data, CBackupManagerBackup::CManifestChange _ManifestChange);
 
+		static void fs_DeleteEmptyDirectories(CStr const &_Directory);
+
 	private:
 		struct CCheckedOutState
 		{
@@ -55,6 +57,7 @@ namespace NMib::NCloud::NBackupManager
 		void fp_CleanupOldBackups();
 
 		CDirectoryManifest mp_CurrentManifest;
+		TCSet<CStr> mp_UnsentFiles; // Files that replaced a renamed link and that the client has not sent yet
 		CStr mp_CurrentBackupID;
 		CStr mp_LatestBackupID;
 

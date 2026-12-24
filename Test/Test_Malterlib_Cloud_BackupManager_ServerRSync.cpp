@@ -109,7 +109,14 @@ namespace
 				}
 			;
 
-			auto fStartRSyncOn = [&](TCActor<CBackupInstance> const &_BackupInstance, CStr const &_FileName, CStr const &_SourcePath, TCSharedPointer<CRSyncSender> const &_pSender)
+			auto fStartRSyncOn = [&]
+				(
+					TCActor<CBackupInstance> const &_BackupInstance
+					, CStr const &_FileName
+					, CStr const &_SourcePath
+					, TCSharedPointer<CRSyncSender> const &_pSender
+					, EDirectoryManifestSyncFlag _SyncFlags = EDirectoryManifestSyncFlag_None
+				)
 				-> TCFuture<TCActorSubscriptionWithID<>>
 				{
 					_pSender->m_File.f_Open(_SourcePath, EFileOpen_Read | EFileOpen_ShareAll);
@@ -118,6 +125,7 @@ namespace
 					CBackupManagerBackup::CManifestFile ManifestFile;
 					ManifestFile.m_Attributes = EFileAttrib_File;
 					ManifestFile.m_OriginalPath = _FileName;
+					ManifestFile.m_Flags = _SyncFlags;
 					ManifestFile.m_Length = CFile::fs_GetFileSize(_SourcePath);
 					ManifestFile.m_Digest = CFile::fs_GetFileChecksum_SHA256(_SourcePath);
 
@@ -490,7 +498,7 @@ namespace
 
 				CStr CurrentPath = RootDirectory / "Backups/Test/Sync_TestID/Files/Appended.bin";
 
-				auto fAppend = [&](CStr const &_PreviousSource, CStr const &_NewSource) -> TCFuture<void>
+				auto fAppend = [&](CStr const &_PreviousSource, CStr const &_NewSource, bool _bCorruptData = false) -> TCFuture<void>
 					{
 						CByteVector Previous = CFile::fs_ReadFile(_PreviousSource);
 						CByteVector New = CFile::fs_ReadFile(_NewSource);
@@ -499,6 +507,8 @@ namespace
 						AppendData.m_FileName = "Appended.bin";
 						AppendData.m_Position = Previous.f_GetLen();
 						AppendData.m_Data.f_Insert(New.f_GetArray() + Previous.f_GetLen(), New.f_GetLen() - Previous.f_GetLen());
+						if (_bCorruptData)
+							AppendData.m_Data[0] ^= 1;
 						AppendData.m_PreviousDigest = CFile::fs_GetFileChecksum_SHA256(_PreviousSource);
 						AppendData.m_ManifestFile.m_Attributes = EFileAttrib_File;
 						AppendData.m_ManifestFile.m_OriginalPath = "Appended.bin";
@@ -533,6 +543,343 @@ namespace
 
 				co_await fAppend(ReplacementSource, SecondSource).f_Timeout(g_Timeout, "Timed out appending after the replacement");
 				DMibExpectTrue(CFile::fs_ReadFile(CurrentPath) == SecondAppended);
+
+				CByteVector ThirdAppended = fAppended(SecondAppended, "Third append");
+				CStr ThirdSource = RootDirectory / "AppendThird.bin";
+				CFile::fs_WriteFile(ThirdAppended, ThirdSource);
+
+				{
+					DMibTestPath("Corrupt Data");
+
+					auto Result = co_await fAppend(SecondSource, ThirdSource, true).f_Timeout(g_Timeout, "Timed out appending corrupt data").f_Wrap();
+					DMibExpectException(Result.f_Access(), DMibErrorInstanceBackupManagerHashMismatch("Sent data results in a digest that does not match"));
+					DMibExpectTrue(CFile::fs_ReadFile(CurrentPath) == SecondAppended);
+
+					// The refused append must also leave the manifest entry unchanged for the next append to be accepted.
+					co_await fAppend(SecondSource, ThirdSource).f_Timeout(g_Timeout, "Timed out appending after the refused data");
+					DMibExpectTrue(CFile::fs_ReadFile(CurrentPath) == ThirdAppended);
+				}
+
+				{
+					DMibTestPath("Changed Backup File");
+
+					CByteVector FourthAppended = fAppended(ThirdAppended, "Fourth append");
+					CStr FourthSource = RootDirectory / "AppendFourth.bin";
+					CFile::fs_WriteFile(FourthAppended, FourthSource);
+
+					// The refused append makes the server read and verify the file again at the next append.
+					auto CorruptResult = co_await fAppend(ThirdSource, FourthSource, true).f_Timeout(g_Timeout, "Timed out appending corrupt data").f_Wrap();
+					DMibExpectException(CorruptResult.f_Access(), DMibErrorInstanceBackupManagerHashMismatch("Sent data results in a digest that does not match"));
+
+					CByteVector ChangedFile = ThirdAppended;
+					ChangedFile[0] ^= 1;
+					CFile::fs_WriteFile(ChangedFile, CurrentPath);
+
+					auto Result = co_await fAppend(ThirdSource, FourthSource).f_Timeout(g_Timeout, "Timed out appending to the changed file").f_Wrap();
+					DMibExpectException(Result.f_Access(), DMibErrorInstanceBackupManagerHashMismatch("Manifest digest does not match digest on file"));
+					DMibExpectTrue(CFile::fs_ReadFile(CurrentPath) == ChangedFile);
+
+					CFile::fs_WriteFile(SecondAppended, CurrentPath);
+
+					auto ShortResult = co_await fAppend(ThirdSource, FourthSource).f_Timeout(g_Timeout, "Timed out appending to the short file").f_Wrap();
+					DMibExpectException(ShortResult.f_Access(), DMibErrorInstanceBackupManagerHashMismatch("The length of the file does not match its manifest entry"));
+					DMibExpectTrue(CFile::fs_ReadFile(CurrentPath) == SecondAppended);
+
+					CByteVector LongFile = fAppended(ThirdAppended, "Data after the end");
+					CFile::fs_WriteFile(LongFile, CurrentPath);
+
+					auto LongResult = co_await fAppend(ThirdSource, FourthSource).f_Timeout(g_Timeout, "Timed out appending to the long file").f_Wrap();
+					DMibExpectException(LongResult.f_Access(), DMibErrorInstanceBackupManagerHashMismatch("The length of the file does not match its manifest entry"));
+					DMibExpectTrue(CFile::fs_ReadFile(CurrentPath) == LongFile);
+				}
+			}
+
+			{
+				DMibTestPath("Append To Latest");
+
+				CStr SourceDirectory = RootDirectory / "LatestSource";
+				CStr BackupDirectory = RootDirectory / "LatestBackup";
+				CStr LatestPath = BackupDirectory / "Latest/Appended.bin";
+
+				auto fData = [](ch8 const *_pData) -> CByteVector
+					{
+						return CByteVector((uint8 const *)_pData, NStr::fg_StrLen(_pData));
+					}
+				;
+
+				auto fManifestFile = [](CByteVector const &_Data) -> CBackupManagerBackup::CManifestFile
+					{
+						CBackupManagerBackup::CManifestFile ManifestFile;
+						ManifestFile.m_Attributes = EFileAttrib_File;
+						ManifestFile.m_Flags = EDirectoryManifestSyncFlag_Append;
+						ManifestFile.m_OriginalPath = "Appended.bin";
+						ManifestFile.m_Length = _Data.f_GetLen();
+						ManifestFile.m_Digest = CHash_SHA256::fs_DigestFromData(_Data);
+						return ManifestFile;
+					}
+				;
+
+				CFile::fs_CreateDirectory(SourceDirectory);
+				CFile::fs_WriteFile(fData("One"), SourceDirectory / "Appended.bin");
+
+				TCActor<CBackupSource> BackupSource = fg_ConstructActor<CBackupSource>(fg_Construct("Backup source test"), BackupDirectory);
+				auto DestroyBackupSource = co_await fg_AsyncDestroy(BackupSource);
+
+				CDirectoryManifest Manifest;
+				Manifest.m_Files["Appended.bin"] = fManifestFile(fData("One"));
+
+				auto Commit = co_await BackupSource(&CBackupSource::f_InitialCommit, "TestID", SourceDirectory, Manifest, CBackupManagerBackup::EInitialBackupFinishedFlag_None)
+					.f_Timeout(g_Timeout, "Timed out committing the initial backup")
+				;
+
+				auto fAppend = [&](uint64 _Position, ch8 const *_pData, ch8 const *_pResult) -> TCFuture<void>
+					{
+						CIOByteVector Data;
+						Data.f_Insert((uint8 const *)_pData, NStr::fg_StrLen(_pData));
+
+						return BackupSource
+							(
+								&CBackupSource::f_CommitAppend
+								, "TestID"
+								, "Appended.bin"
+								, _Position
+								, fg_Move(Data)
+								, CBackupManagerBackup::CManifestChange_Change{fManifestFile(fData(_pResult))}
+							)
+						;
+					}
+				;
+
+				co_await fAppend(3, "Two", "OneTwo").f_Timeout(g_Timeout, "Timed out appending");
+				DMibExpectTrue(CFile::fs_ReadFile(LatestPath) == fData("OneTwo"));
+
+				{
+					DMibTestPath("Several Parts");
+
+					// The client sends the entry of the complete file with each part
+					co_await fAppend(6, "Th", "OneTwoThree").f_Timeout(g_Timeout, "Timed out appending the first part");
+					co_await fAppend(8, "ree", "OneTwoThree").f_Timeout(g_Timeout, "Timed out appending the second part");
+					DMibExpectTrue(CFile::fs_ReadFile(LatestPath) == fData("OneTwoThree"));
+				}
+
+				{
+					DMibTestPath("Missed Data");
+
+					// Appending would leave a hole in the file
+					auto Result = co_await fAppend(15, "Five", "OneTwoThreeFourFive").f_Timeout(g_Timeout, "Timed out appending after missing data").f_Wrap();
+					DMibExpectException(Result.f_Access(), DMibErrorInstanceBackupManagerHashMismatch("The latest backup of the file does not end where the data starts"));
+					DMibExpectTrue(CFile::fs_ReadFile(LatestPath) == fData("OneTwoThree"));
+				}
+
+				{
+					DMibTestPath("Short File");
+
+					CFile::fs_WriteFile(fData("OneT"), LatestPath);
+
+					auto Result = co_await fAppend(11, "Four", "OneTwoThreeFour").f_Timeout(g_Timeout, "Timed out appending to a short file").f_Wrap();
+					DMibExpectException(Result.f_Access(), DMibErrorInstanceBackupManagerHashMismatch("The latest backup of the file does not end where the data starts"));
+					DMibExpectTrue(CFile::fs_ReadFile(LatestPath) == fData("OneT"));
+				}
+
+				{
+					DMibTestPath("Missing File");
+
+					CFile::fs_DeleteFile(LatestPath);
+
+					auto Result = co_await fAppend(11, "Four", "OneTwoThreeFour").f_Timeout(g_Timeout, "Timed out appending to a missing file").f_Wrap();
+					DMibExpectException(Result.f_Access(), DMibErrorInstanceBackupManagerHashMismatch("The latest backup of the file is missing"));
+
+					// The working copy of a file that the client sent again
+					CFile::fs_WriteFile(fData("OneTwoThreeFour"), SourceDirectory / "Appended.bin");
+					co_await BackupSource(&CBackupSource::f_Commit, "TestID", "Appended.bin", CBackupManagerBackup::CManifestChange_Change{fManifestFile(fData("OneTwoThreeFour"))})
+						.f_Timeout(g_Timeout, "Timed out publishing the file again")
+					;
+					DMibExpectTrue(CFile::fs_ReadFile(LatestPath) == fData("OneTwoThreeFour"));
+				}
+
+				{
+					DMibTestPath("Change Of Unpublished File");
+
+					CFile::fs_WriteFile(fData("New"), SourceDirectory / "New.bin");
+
+					auto ManifestFile = fManifestFile(fData("New"));
+					ManifestFile.m_OriginalPath = "New.bin";
+					co_await BackupSource(&CBackupSource::f_Commit, "TestID", "New.bin", CBackupManagerBackup::CManifestChange_Change{ManifestFile})
+						.f_Timeout(g_Timeout, "Timed out committing the file")
+					;
+					DMibExpectTrue(CFile::fs_ReadFile(BackupDirectory / "Latest/New.bin") == fData("New"));
+				}
+
+				{
+					DMibTestPath("Rename");
+
+					CFile::fs_WriteFile(fData("Renamed"), SourceDirectory / "Old.bin");
+
+					auto ManifestFile = fManifestFile(fData("Renamed"));
+					ManifestFile.m_Flags = EDirectoryManifestSyncFlag_None;
+					ManifestFile.m_OriginalPath = "Old.bin";
+					co_await BackupSource(&CBackupSource::f_Commit, "TestID", "Old.bin", CBackupManagerBackup::CManifestChange_Add{fg_TempCopy(ManifestFile)})
+						.f_Timeout(g_Timeout, "Timed out committing the file")
+					;
+
+					// The directories of a removed directory can stay
+					CFile::fs_CreateDirectory(BackupDirectory / "Latest/Directory/Renamed.bin/Empty");
+
+					ManifestFile.m_OriginalPath = "Directory/Renamed.bin";
+					co_await BackupSource(&CBackupSource::f_Commit, "TestID", "Directory/Renamed.bin", CBackupManagerBackup::CManifestChange_Rename{fg_TempCopy(ManifestFile), "Old.bin"})
+						.f_Timeout(g_Timeout, "Timed out renaming the file")
+					;
+					DMibExpectTrue(CFile::fs_ReadFile(BackupDirectory / "Latest/Directory/Renamed.bin") == fData("Renamed"));
+					DMibExpectFalse(CFile::fs_FileExists(BackupDirectory / "Latest/Old.bin"));
+
+					{
+						DMibTestPath("Directory With Files");
+
+						ManifestFile.m_OriginalPath = "Directory";
+						auto Result = co_await BackupSource
+							(
+								&CBackupSource::f_Commit
+								, "TestID"
+								, "Directory"
+								, CBackupManagerBackup::CManifestChange_Rename{fg_TempCopy(ManifestFile), "New.bin"}
+							)
+							.f_Timeout(g_Timeout, "Timed out renaming the file to the name of a directory").f_Wrap()
+						;
+						DMibExpectFalse(Result);
+						DMibExpectTrue(CFile::fs_ReadFile(BackupDirectory / "Latest/Directory/Renamed.bin") == fData("Renamed"));
+						DMibExpectTrue(CFile::fs_ReadFile(BackupDirectory / "Latest/New.bin") == fData("New"));
+					}
+				}
+
+				{
+					DMibTestPath("File That Was Never Sent");
+
+					auto fCommit = [&](CStr const &_Description, CStr const &_File, CBackupManagerBackup::CManifestChange const &_Change) -> TCUnsafeFuture<void>
+						{
+							DMibTestPath(_Description);
+							auto Result = co_await BackupSource(&CBackupSource::f_Commit, "TestID", _File, _Change).f_Timeout(g_Timeout, "Timed out committing").f_Wrap();
+							DMibExpectNoException(Result.f_Access());
+							co_return {};
+						}
+					;
+
+					CBackupManagerBackup::CManifestFile Link;
+					Link.m_Attributes = EFileAttrib_Link;
+					Link.m_SymlinkData = "New.bin";
+
+					// A renamed link that the client sees as a file, because a file replaced it, until the file disappears
+					auto ManifestFile = fManifestFile(fData("Unsent"));
+					co_await fCommit("Add link", "Link", CBackupManagerBackup::CManifestChange_Add{fg_TempCopy(Link)});
+					co_await fCommit("Rename link", "Unsent.bin", CBackupManagerBackup::CManifestChange_Rename{fg_TempCopy(ManifestFile), "Link"});
+					co_await fCommit("Rename file", "Unsent/Renamed.bin", CBackupManagerBackup::CManifestChange_Rename{fg_TempCopy(ManifestFile), "Unsent.bin"});
+					co_await fCommit("Remove file", "Unsent/Renamed.bin", CBackupManagerBackup::CManifestChange_Remove{});
+
+					// The manifest has no entry for the file any longer
+					co_await fCommit("Add link again", "Unsent/Renamed.bin", CBackupManagerBackup::CManifestChange_Add{fg_TempCopy(Link)});
+				}
+
+				co_await Commit.m_Subscription->f_Destroy();
+			}
+
+			{
+				DMibTestPath("Failed Publication");
+
+				CStr LatestPath = RootDirectory / "Backups/Publish/Latest/File.bin";
+				CStr AppendedSource = RootDirectory / "PublishAppended.bin";
+
+				CByteVector Original = CFile::fs_ReadFile(SourcePath);
+				CByteVector Appended = Original;
+				Appended.f_Insert((uint8 const *)"Appended", 8);
+				CFile::fs_WriteFile(Appended, AppendedSource);
+
+				TCActor<CBackupSource> BackupSource = fg_ConstructActor<CBackupSource>(fg_Construct("Publish source test"), RootDirectory / "Backups/Publish");
+				auto DestroyBackupSource = co_await fg_AsyncDestroy(BackupSource);
+
+				TCActor<CBackupInstance> PublishInstance = fg_ConstructActor<CBackupInstance>
+					(
+						fg_Construct("Publish instance test")
+						, "Publish"
+						, CTime::fs_NowUTC()
+						, "PublishID"
+						, RootDirectory
+						, false
+						, BackupSource
+					)
+				;
+				auto DestroyPublishInstance = co_await fg_AsyncDestroy(PublishInstance);
+
+				auto fRSync = [&](CStr const &_SourcePath) -> TCUnsafeFuture<TCAsyncResult<void>>
+					{
+						TCSharedPointer<CRSyncSender> pSender = fg_Construct();
+						auto Subscription = co_await fStartRSyncOn(PublishInstance, "File.bin", _SourcePath, pSender, EDirectoryManifestSyncFlag_Append)
+							.f_Timeout(g_Timeout, "Timed out starting rsync")
+						;
+						co_await pSender->m_TransferEnded.f_Future().f_Timeout(g_Timeout, "Timed out waiting for the rsync to complete");
+						co_return co_await Subscription->f_Destroy().f_Wrap();
+					}
+				;
+
+				auto FirstResult = co_await fRSync(SourcePath);
+				DMibExpectNoException(FirstResult.f_Access());
+				co_await PublishInstance(&CBackupInstance::f_InitialBackupFinished, CBackupManagerBackup::EInitialBackupFinishedFlag_None)
+					.f_Timeout(g_Timeout, "Timed out finishing the initial backup")
+				;
+				DMibExpectTrue(CFile::fs_ReadFile(LatestPath) == Original);
+
+				// A directory in place of the published file makes publishing fail
+				CFile::fs_DeleteFile(LatestPath);
+				CFile::fs_CreateDirectory(LatestPath);
+
+				{
+					DMibTestPath("Append");
+
+					CBackupManagerBackup::CAppendData AppendData;
+					AppendData.m_FileName = "File.bin";
+					AppendData.m_Position = Original.f_GetLen();
+					AppendData.m_Data.f_Insert((uint8 const *)"Appended", 8);
+					AppendData.m_PreviousDigest = CFile::fs_GetFileChecksum_SHA256(SourcePath);
+					AppendData.m_ManifestFile.m_Attributes = EFileAttrib_File;
+					AppendData.m_ManifestFile.m_Flags = EDirectoryManifestSyncFlag_Append;
+					AppendData.m_ManifestFile.m_OriginalPath = "File.bin";
+					AppendData.m_ManifestFile.m_Length = Appended.f_GetLen();
+					AppendData.m_ManifestFile.m_Digest = CFile::fs_GetFileChecksum_SHA256(AppendedSource);
+
+					auto Result = co_await PublishInstance(&CBackupInstance::f_AppendData, "File.bin", fg_Move(AppendData)).f_Timeout(g_Timeout, "Timed out appending").f_Wrap();
+					DMibExpectTrue(Result.f_HasExceptionType<CExceptionBackupManagerHashMismatch>());
+					DMibExpectTrue(CFile::fs_ReadFile(RootDirectory / "Backups/Publish/Sync_PublishID/Files/File.bin") == Appended);
+				}
+
+				{
+					DMibTestPath("RSync");
+
+					auto Result = co_await fRSync(AppendedSource);
+					DMibExpectTrue(Result.f_HasExceptionType<CExceptionBackupManagerHashMismatch>());
+				}
+
+				CFile::fs_DeleteDirectory(LatestPath);
+				CFile::fs_WriteFile(Original, LatestPath);
+
+				auto LastResult = co_await fRSync(AppendedSource);
+				DMibExpectNoException(LastResult.f_Access());
+				DMibExpectTrue(CFile::fs_ReadFile(LatestPath) == Appended);
+
+				{
+					DMibTestPath("Rotated Log");
+
+					CStr WorkingDirectory = RootDirectory / "Backups/Publish/Sync_PublishID/Files";
+					DMibExpectTrue(CFile::fs_FileExists(WorkingDirectory / "File.bin"));
+
+					CBackupManagerBackup::CManifestFile ManifestFile;
+					ManifestFile.m_Attributes = EFileAttrib_File;
+					ManifestFile.m_OriginalPath = "File.bin.1";
+					ManifestFile.m_Length = Appended.f_GetLen();
+					ManifestFile.m_Digest = CFile::fs_GetFileChecksum_SHA256(AppendedSource);
+					co_await PublishInstance(&CBackupInstance::f_ManifestChange, "File.bin.1", CBackupManagerBackup::CManifestChange_Rename{fg_Move(ManifestFile), "File.bin"})
+						.f_Timeout(g_Timeout, "Timed out renaming the log")
+					;
+					DMibExpectTrue(CFile::fs_ReadFile(RootDirectory / "Backups/Publish/Latest/File.bin.1") == Appended);
+					DMibExpect(CFile::fs_FindFiles(WorkingDirectory / "*").f_GetLen(), ==, 0);
+				}
 			}
 
 			co_return {};

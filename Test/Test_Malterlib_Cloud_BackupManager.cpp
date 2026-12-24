@@ -234,6 +234,7 @@ template <CBackupManagerClient::ENotification tf_Notification>
 auto CBackupManager_Tests::CTestState::f_WaitForNotification(COtherNotifications &o_OtherNotifications)
 {
 	o_OtherNotifications.f_Clear();
+	NTime::CStopwatch Stopwatch{true};
 	while (true)
 	{
 		{
@@ -262,7 +263,7 @@ auto CBackupManager_Tests::CTestState::f_WaitForNotification(COtherNotifications
 		if constexpr (tf_Notification == CBackupManagerClient::ENotification_None)
 			return;
 
-		if (f_Wait(gs_Timeout / 2.0))
+		if (Stopwatch.f_GetTime() > gs_Timeout || f_Wait(gs_Timeout / 2.0))
 			DMibError("Timed out waiting for backup notification. Other notifications {vs}"_f << o_OtherNotifications.m_Notifications);
 	}
 }
@@ -577,23 +578,24 @@ TCSet<CStr> CBackupManager_Tests::CBackupClientHelper::f_GetManifestFiles(CDirec
 
 void CBackupManager_Tests::f_DoTests()
 {
-	// File change notifications are not working as expected on Windowms for now
+#ifndef DPlatformFamily_Windows
+	// File change notifications are not working as expected on Windows for now
 	DMibTestSuite("General")
 	{
 		fp_DoGeneralTests();
 	};
+#endif
 }
 
 void CBackupManager_Tests::fp_DoGeneralTests()
 {
-	return; // Buggy
-
 	CActorRunLoopTestHelper RunLoopHelper;
 
 	NContainer::TCMap<NStr::CStr, CPermissionRequirements> BackupManagerPermissionsForTest = {{"Backup/WriteSelf", {}}, {"Backup/ReadAll", {}}};
 
 	CStr ProgramDirectory = CFile::fs_GetProgramDirectory();
 	CStr RootDirectory = ProgramDirectory + "/BackupManagerTests";
+	fg_TestAddCleanupPath(RootDirectory);
 
 	CProcessLaunch::fs_KillProcessesInDirectory("*", {}, RootDirectory, 10.0);
 
@@ -603,7 +605,7 @@ void CBackupManager_Tests::fp_DoGeneralTests()
 	CFile::fs_CreateDirectory(RootDirectory);
 
 	CTrustManagerTestHelper TrustManagerState;
-	TCActor<CDistributedActorTrustManager> TrustManager = TrustManagerState.f_TrustManager("TestHelper");
+	TCActor<CDistributedActorTrustManager> TrustManager = TrustManagerState.f_TrustManager("TestHelper", {}, true, CActorDistributionCryptographySettings::fs_DefaultKeySetting());
 	auto CleanupTrustManager = g_OnScopeExit / [&]
 		{
 			TrustManager->f_BlockDestroy(RunLoopHelper.m_pRunLoop->f_ActorDestroyLoop());
@@ -859,6 +861,43 @@ void CBackupManager_Tests::fp_DoGeneralTests()
 			DMibExpect(BackupHelper.f_GetManifestFiles(Manifest, EFileAttrib_Link, EFileAttrib_None), ==, DefaultSymlinks);
 		}
 		{
+			DMibTestPath("Stop while files change");
+
+			TCVector<CStr> Files;
+			for (umint iFile = 0; iFile < 32; ++iFile)
+				Files.f_Insert("Changing{}"_f << iFile);
+
+			for (umint iStop = 0; iStop < 10; ++iStop)
+			{
+				DMibTestPath("{}"_f << iStop);
+
+				CBackupClientHelper BackupHelper{TestBackupDirectory, RunLoopHelper.m_pRunLoop};
+				BackupHelper.f_Start(TrustManager, Dependencies);
+
+				COtherNotifications Notifications;
+				DMibTestMark;
+				BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_Quiescent>(Notifications);
+				DMibTestMark;
+
+				for (auto &File : Files)
+					BackupHelper.f_CreateFile(File, 1024);
+
+				DMibTestMark;
+				BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_Unquiescent>(Notifications);
+			}
+
+			for (auto &File : Files)
+				CFile::fs_DeleteFile(TestBackupDirectory / File);
+
+			CBackupClientHelper BackupHelper{TestBackupDirectory, RunLoopHelper.m_pRunLoop};
+			BackupHelper.f_Start(TrustManager, Dependencies);
+
+			COtherNotifications Notifications;
+			DMibTestMark;
+			BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_Quiescent>(Notifications);
+			DMibExpectFalse(CFile::fs_FileExists(LatestDir / Files[0]));
+		}
+		{
 			DMibTestPath("Include wildcards");
 			CBackupClientHelper BackupHelper{TestBackupDirectory, RunLoopHelper.m_pRunLoop};
 
@@ -881,6 +920,36 @@ void CBackupManager_Tests::fp_DoGeneralTests()
 			DMibExpectTrue(CFile::fs_FileExists(LatestDir / "Dir1/File1"));
 			DMibExpectFalse(CFile::fs_FileExists(LatestDir / "Dir1/File2"));
 			DMibExpectTrue(CFile::fs_FileExists(LatestDir / "Dir2/File1"));
+		}
+		{
+			DMibTestPath("Recursive wildcards beside other wildcards");
+			CBackupClientHelper BackupHelper{TestBackupDirectory, RunLoopHelper.m_pRunLoop};
+
+			// The wildcards are watched in this order
+			auto &ManifestConfig = BackupHelper.m_BackupConfig.m_ManifestConfig;
+			ManifestConfig.m_IncludeWildcards = {{"*File1", {}}, {"Dir1/^File1", {}}, {"Dir2/^File1", {}}};
+
+			DMibTestMark;
+			BackupHelper.f_Start(TrustManager, Dependencies);
+			DMibTestMark;
+			BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_Quiescent>(InitNotifications);
+			DMibTestMark;
+
+			for (CStr File : {"File1", "Dir1/File1", "Dir2/File1"})
+			{
+				DMibTestPath(File);
+
+				BackupHelper.f_ModifyFile(File, 500);
+
+				COtherNotifications ActionNotifications;
+				DMibTestMark;
+				BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_FileFinished>(ActionNotifications);
+				DMibTestMark;
+				BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_Quiescent>(ActionNotifications);
+				DMibTestMark;
+
+				DMibExpectTrue(BackupHelper.f_FileIsSame(LatestDir, File));
+			}
 		}
 		{
 			DMibTestPath("Wildcard destinations");
@@ -936,6 +1005,45 @@ void CBackupManager_Tests::fp_DoGeneralTests()
 			DMibExpect(FileFinished.m_TransferStats.m_nSeconds, >, 0.0);
 
 			DMibExpectTrue(BackupHelper.f_FileIsSame(LatestDir, "OverrideDir2/File2", "Dir1/File2"));
+
+			// The wildcard of this file has no directory
+			BackupHelper.f_ModifyFile("File1", 500);
+
+			COtherNotifications RootNotifications;
+			DMibTestMark;
+			BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_FileFinished>(RootNotifications);
+			DMibTestMark;
+			BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_Quiescent>(RootNotifications);
+			DMibTestMark;
+
+			DMibExpectTrue(BackupHelper.f_FileIsSame(LatestDir, "OverrideDir/File1", "File1"));
+			DMibExpectFalse(CFile::fs_FileExists(LatestDir / "OverrideDir/ile1"));
+
+			{
+				DMibTestPath("Rename to a name that is not included");
+
+				BackupHelper.f_RenameFile("File1", "Other");
+
+				COtherNotifications RenameNotifications;
+				DMibTestMark;
+				auto FileFinished = BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_FileFinished>(RenameNotifications);
+				DMibTestMark;
+				BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_Quiescent>(RenameNotifications);
+				DMibTestMark;
+
+				DMibExpect(FileFinished.m_TransferStats.m_Type, ==, CBackupManagerClient::EFileTransferType_Delete);
+				DMibExpectFalse(CFile::fs_FileExists(LatestDir / "OverrideDir/File1"));
+
+				BackupHelper.f_RenameFile("Other", "File1");
+
+				DMibTestMark;
+				BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_FileFinished>(RenameNotifications);
+				DMibTestMark;
+				BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_Quiescent>(RenameNotifications);
+				DMibTestMark;
+
+				DMibExpectTrue(BackupHelper.f_FileIsSame(LatestDir, "OverrideDir/File1", "File1"));
+			}
 		}
 		{
 			DMibTestPath("Conflicting wildcard destinations");
@@ -1350,6 +1458,52 @@ void CBackupManager_Tests::fp_DoGeneralTests()
 				DMibExpectTrue(BackupHelper.f_FileIsSame(LatestDir, "Dir1/File2"));
 			}
 #endif
+			// The client can see the renames of a switch in several parts
+			auto fWaitForFiles = [&](TCSet<CStr> const &_Files, TCSet<CStr> const &_Symlinks) -> CDirectoryManifest
+				{
+					auto fIsBackedUp = [&](CDirectoryManifest const &_Manifest) -> bool
+						{
+							if (BackupHelper.f_GetManifestFiles(_Manifest, EFileAttrib_None, EFileAttrib_Link | EFileAttrib_Directory) != _Files)
+								return false;
+
+							if (BackupHelper.f_GetManifestFiles(_Manifest, EFileAttrib_Link, EFileAttrib_None) != _Symlinks)
+								return false;
+
+							for (auto &File : _Files)
+							{
+								if (!CFile::fs_FileExists(LatestDir / File, EFileAttrib_File) || !BackupHelper.f_FileIsSame(LatestDir, File))
+									return false;
+							}
+
+							return true;
+						}
+					;
+
+					NTime::CStopwatch Stopwatch{true};
+					COtherNotifications Notifications;
+					while (true)
+					{
+						DMibTestMark;
+						BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_Quiescent>(Notifications);
+
+						if (fIsBackedUp(BackupHelper.f_ReadManifest(ManifestPath)))
+							break;
+
+						if (Stopwatch.f_GetTime() > gs_Timeout)
+							DMibError("Timed out waiting for the backup of the renamed files. Notifications {vs}"_f << Notifications.m_Notifications);
+					}
+
+					// The notifications of the last part can still be on their way. They come before those of another change
+					BackupHelper.f_ModifyFile("Dir1/File2", 500);
+					DMibTestMark;
+					while (BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_FileFinished>(Notifications).m_FileName != "Dir1/File2")
+						;
+					DMibTestMark;
+					BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_Quiescent>(Notifications);
+
+					return BackupHelper.f_ReadManifest(ManifestPath);
+				}
+			;
 			{
 				DMibTestPath("Switch file symlink");
 
@@ -1357,32 +1511,6 @@ void CBackupManager_Tests::fp_DoGeneralTests()
 				BackupHelper.f_RenameFile("Dir1/Symlink1", "Dir1/File1");
 				BackupHelper.f_RenameFile("Dir1/Temp1", "Dir1/Symlink1");
 
-				COtherNotifications ActionNotifications;
-				COtherNotifications CleanupNotifications;
-
-				DMibTestMark;
-				auto FileFinished = BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_FileFinished>(ActionNotifications);
-				DMibTestMark;
-				if (FileFinished.m_TransferStats.m_Type == CBackupManagerClient::EFileTransferType_Delete)
-				{
-					DMibTestMark;
-					FileFinished = BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_FileFinished>(ActionNotifications);
-				}
-				DMibTestMark;
-				BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_Quiescent>(CleanupNotifications);
-				DMibTestMark;
-
-				DMibExpect(ActionNotifications.f_ClaimNotifications(CBackupManagerClient::ENotification_Unquiescent), >=, 1u);
-				DMibExpect(ActionNotifications.f_ClaimNotifications(CBackupManagerClient::ENotification_Quiescent), >=, 0u);
-				DMibExpect(ActionNotifications.f_UnclaimedNotificaions(), ==, None);
-				DMibExpect(CleanupNotifications.f_UnclaimedNotificaions(), ==, None);
-
-				DMibExpect(FileFinished.m_TransferStats.m_Type, ==, CBackupManagerClient::EFileTransferType_RSync);
-				DMibExpect(FileFinished.m_TransferStats.m_IncomingBytes, >, 0);
-				DMibExpect(FileFinished.m_TransferStats.m_OutgoingBytes, >, 0);
-				DMibExpect(FileFinished.m_TransferStats.m_nSeconds, >, 0.0);
-
-				auto Manifest = BackupHelper.f_ReadManifest(ManifestPath);
 				TCSet<CStr> SwitchedFiles = DefaultFiles;
 				TCSet<CStr> SwitchedSymlinks = DefaultSymlinks;
 
@@ -1395,6 +1523,7 @@ void CBackupManager_Tests::fp_DoGeneralTests()
 				SwitchedSymlinks["Dir1/File1"];
 				SwitchedFiles["Dir1/Symlink1"];
 
+				auto Manifest = fWaitForFiles(SwitchedFiles, SwitchedSymlinks);
 				DMibExpect(BackupHelper.f_GetManifestFiles(Manifest, EFileAttrib_None, EFileAttrib_Link | EFileAttrib_Directory), ==, SwitchedFiles);
 				DMibExpect(BackupHelper.f_GetManifestFiles(Manifest, EFileAttrib_Directory, EFileAttrib_Link), ==, TCSet<CStr>({"Dir1"}));
 				DMibExpect(BackupHelper.f_GetManifestFiles(Manifest, EFileAttrib_Link, EFileAttrib_None), ==, SwitchedSymlinks);
@@ -1409,37 +1538,12 @@ void CBackupManager_Tests::fp_DoGeneralTests()
 				BackupHelper.f_RenameFile("Dir1/Symlink1", "Dir1/File1");
 				BackupHelper.f_RenameFile("Dir1/Temp1", "Dir1/Symlink1");
 
-				COtherNotifications ActionNotifications;
-				COtherNotifications CleanupNotifications;
-
-				DMibTestMark;
-				auto FileFinished = BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_FileFinished>(ActionNotifications);
-				DMibTestMark;
-				if (FileFinished.m_TransferStats.m_Type == CBackupManagerClient::EFileTransferType_Delete)
-				{
-					DMibTestMark;
-					FileFinished = BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_FileFinished>(ActionNotifications);
-				}
-				DMibTestMark;
-				BackupHelper.f_WaitForNotification<CBackupManagerClient::ENotification_Quiescent>(CleanupNotifications);
-				DMibTestMark;
-
-				DMibExpect(ActionNotifications.f_ClaimNotifications(CBackupManagerClient::ENotification_Unquiescent), >=, 1u);
-				DMibExpect(ActionNotifications.f_ClaimNotifications(CBackupManagerClient::ENotification_Quiescent), >=, 0u);
-				DMibExpect(ActionNotifications.f_UnclaimedNotificaions(), ==, None);
-				DMibExpect(CleanupNotifications.f_UnclaimedNotificaions(), ==, None);
-
-				DMibExpect(FileFinished.m_TransferStats.m_Type, ==, CBackupManagerClient::EFileTransferType_RSync);
-				DMibExpect(FileFinished.m_TransferStats.m_IncomingBytes, >, 0);
-				DMibExpect(FileFinished.m_TransferStats.m_OutgoingBytes, >, 0);
-				DMibExpect(FileFinished.m_TransferStats.m_nSeconds, >, 0.0);
-
-				auto Manifest = BackupHelper.f_ReadManifest(ManifestPath);
 				TCSet<CStr> SwitchedFiles = DefaultFiles;
 
 				SwitchedFiles.f_Remove("Dir2/File1");
 				SwitchedFiles.f_Remove("File1");
 
+				auto Manifest = fWaitForFiles(SwitchedFiles, DefaultSymlinks);
 				DMibExpect(BackupHelper.f_GetManifestFiles(Manifest, EFileAttrib_None, EFileAttrib_Link | EFileAttrib_Directory), ==, SwitchedFiles);
 				DMibExpect(BackupHelper.f_GetManifestFiles(Manifest, EFileAttrib_Directory, EFileAttrib_Link), ==, TCSet<CStr>({"Dir1"}));
 				DMibExpect(BackupHelper.f_GetManifestFiles(Manifest, EFileAttrib_Link, EFileAttrib_None), ==, DefaultSymlinks);
@@ -1791,22 +1895,19 @@ void CBackupManager_Tests::fp_DoGeneralTests()
 			for (auto &Symlink : DefaultSymlinks)
 				Symlinks.f_Insert(Symlink);
 
-			umint nSymlinks = Symlinks.f_GetLen();
-			DMibAssert(nSymlinks, >, 0u);
+			DMibAssert(Symlinks.f_GetLen(), >, 0u);
 
-			umint nFiles = Files.f_GetLen();
-			DMibAssert(nFiles, >, 0u);
+			DMibAssert(Files.f_GetLen(), >, 0u);
 
 			umint iFileSequence = 3;
 
 			TCLinkedList<CStr> Directories = {"", "Dir1", "Dir2"};
 
-			umint nDirectories = Directories.f_GetLen();
-			DMibAssert(nDirectories, >, 0u);
+			DMibAssert(Directories.f_GetLen(), >, 0u);
 
 			auto fGetDirectory = [&]() -> CStr &
 				{
-					umint FileIndex = Random.f_GetValue(nDirectories);
+					umint FileIndex = Random.f_GetValue(Directories.f_GetLen());
 					auto iFile = Directories.f_GetIterator();
 					for (; FileIndex; --FileIndex)
 						++iFile;
@@ -1817,7 +1918,7 @@ void CBackupManager_Tests::fp_DoGeneralTests()
 
 			auto fGetFile = [&]() -> CStr &
 				{
-					umint FileIndex = Random.f_GetValue(nFiles);
+					umint FileIndex = Random.f_GetValue(Files.f_GetLen());
 					auto iFile = Files.f_GetIterator();
 					for (; FileIndex; --FileIndex)
 						++iFile;
@@ -1828,7 +1929,7 @@ void CBackupManager_Tests::fp_DoGeneralTests()
 
 			auto fGetSymlink = [&]() -> CStr &
 				{
-					umint FileIndex = Random.f_GetValue(nSymlinks);
+					umint FileIndex = Random.f_GetValue(Symlinks.f_GetLen());
 					auto iFile = Symlinks.f_GetIterator();
 					for (; FileIndex; --FileIndex)
 						++iFile;
@@ -1982,7 +2083,7 @@ void CBackupManager_Tests::fp_DoGeneralTests()
 				}
 			}
 
-			gs_Timeout = nRandomTests * gc_TimeoutMultiplier;
+			gs_Timeout = 60.0 * gc_TimeoutMultiplier;
 
 			COtherNotifications ActionNotifications;
 			DMibTestMark;

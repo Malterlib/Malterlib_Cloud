@@ -191,10 +191,20 @@ namespace NMib::NCloud::NBackupManager
 				{
 					try
 					{
+						// Removing a directory from the manifest leaves it here
+						if (Change.m_ManifestFile.f_IsFile())
+							CBackupSource::fs_DeleteEmptyDirectories(AbsoluteTo);
+
 						if (CFile::fs_FileExists(AbsoluteFrom))
 						{
-							CFile::fs_CreateDirectory(CFile::fs_GetPath(AbsoluteTo));
-							CFile::fs_AtomicReplaceFile(AbsoluteFrom, AbsoluteTo);
+							// Only a file that is appended to keeps its working copy after it is published
+							if (!Change.m_ManifestFile.f_IsFile() || (Internal.m_bInitialBackupFinished && !(Change.m_ManifestFile.m_Flags & EDirectoryManifestSyncFlag_Append)))
+								CFile::fs_DeleteFile(AbsoluteFrom);
+							else
+							{
+								CFile::fs_CreateDirectory(CFile::fs_GetPath(AbsoluteTo));
+								CFile::fs_AtomicReplaceFile(AbsoluteFrom, AbsoluteTo);
+							}
 						}
 					}
 					catch (CExceptionFile const &_Exception)

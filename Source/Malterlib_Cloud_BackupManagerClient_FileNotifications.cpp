@@ -82,25 +82,9 @@ namespace NMib::NCloud
 							while (!MissingPath.f_IsEmpty() && !CFile::fs_FileExists(MissingPath, EFileAttrib_Directory))
 								MissingPath = CFile::fs_GetPath(MissingPath);
 
-							if (!MissingPath.f_IsEmpty() && !PendingInfo.m_MissingPaths.f_FindEqual(MissingPath))
-							{
-								bool bFound = false;
-								for (auto &Path : PendingInfo.m_MissingPaths)
-								{
-									if (MissingPath.f_StartsWith(Path))
-									{
-										bFound = true;
-										break;
-									}
-									else if (Path.f_StartsWith(MissingPath))
-									{
-										PendingInfo.m_MissingPaths.f_Remove(Path);
-										break;
-									}
-								}
-								if (!bFound)
-									PendingInfo.m_MissingPaths[MissingPath];
-							}
+							// These directories are watched without those below them, so none covers another
+							if (!MissingPath.f_IsEmpty())
+								PendingInfo.m_MissingPaths[MissingPath];
 							PendingInfo.m_PendingPaths[Path];
 						}
 						return PendingInfo;
@@ -318,7 +302,7 @@ namespace NMib::NCloud
 				for (auto &OldPath : Paths)
 				{
 					auto &Directory = OldPath.f_GetPath();
-					if (Directory != _Path && Directory.f_StartsWith(Directory))
+					if (Directory.f_StartsWith(_Path + "/"))
 						ToRemove[Directory];
 				}
 				for (auto &Remove : ToRemove)
@@ -442,7 +426,7 @@ namespace NMib::NCloud
 
 			CStr DestinationFileName;
 			if (Destination)
-				DestinationFileName = CFile::fs_AppendPath(*Destination, _Path.f_Extract(WildcardPath.f_GetLen() + 1));
+				DestinationFileName = CFile::fs_AppendPath(*Destination, WildcardPath.f_IsEmpty() ? _Path : _Path.f_Extract(WildcardPath.f_GetLen() + 1));
 			else
 				DestinationFileName = _Path;
 
@@ -564,6 +548,7 @@ namespace NMib::NCloud
 			{
 				Notification.m_Notification = EFileChangeNotification_Removed;
 				Notification.m_Path = Notification.m_PathFrom;
+				OriginalPath = OriginalPathFrom;
 				RelativePath = RelativePathFrom;
 				RelativePathFrom.f_Clear();
 			}
