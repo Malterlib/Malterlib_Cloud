@@ -171,7 +171,7 @@ void CUpdateCompatibility_Tests::f_DoTests()
 
 		auto fInit = [&](CStr &_AppManager, CStr &_VersionManager, CStr &_KeyManager, CStr const &_UniqueName)
 			{
-				// NoZstdPackages identifies AppManagers whose bundled bsdtar cannot unpack zstd.
+				// NoZstdPackages identifies AppManagers that only unpack downloaded packages with the extension .tar.gz or .tar.
 				CPackageOptions AppManagerOptions(_AppManager);
 				CStr PackageExtension = AppManagerOptions.f_HasFeatureFlag("NoZstdPackages") ? ".tar.gz" : ".tar.zst";
 
@@ -645,7 +645,7 @@ void CUpdateCompatibility_Tests::fp_RunUpgradeTests(CStr const &_AppManagerPacka
 	CPackageOptions KeyManagerPackageOptions(_KeyManagerPackage);
 	CPackageOptions VersionManagerPackageOptions(_VersionManagerPackage);
 
-	// NoZstdPackages identifies AppManagers whose bundled bsdtar cannot unpack zstd.
+	// NoZstdPackages identifies AppManagers that only unpack downloaded packages with the extension .tar.gz or .tar.
 	CStr PackageExtension = AppManagerPackageOptions.f_HasFeatureFlag("NoZstdPackages") ? ".tar.gz" : ".tar.zst";
 
 	CStr BinaryDirectory = ProgramDirectory / "TestApps/VersionManager";
