@@ -13,6 +13,10 @@
 #include <Mib/Process/ProcessLaunchActor>
 #include <Mib/Test/Exception>
 
+#ifndef DPlatformFamily_Windows
+#	include <signal.h>
+#endif
+
 using namespace NMib;
 using namespace NMib::NConcurrency;
 using namespace NMib::NContainer;
@@ -42,6 +46,7 @@ namespace
 		static TCFuture<CProcessLaunchActor::CSimpleLaunchResult> fsp_Launch(CStr _Directory, TCVector<CStr> _Params);
 		static TCFuture<void> fsp_LaunchSuccessfully(CStr _Directory, TCVector<CStr> _Params);
 		static TCFuture<CDaemonServiceInfo> fsp_WaitForDaemon(CStr _Directory);
+		static TCFuture<bool> fsp_WaitForExit(umint _ProcessID);
 	};
 
 	TCFuture<CProcessLaunchActor::CSimpleLaunchResult> CDaemonService_Tests::fsp_Launch(CStr _Directory, TCVector<CStr> _Params)
@@ -82,6 +87,20 @@ namespace
 		}
 	}
 
+	// Windows reports a stopped service before its process is gone.
+	TCFuture<bool> CDaemonService_Tests::fsp_WaitForExit(umint _ProcessID)
+	{
+		for (NTime::CStopwatch Stopwatch{true}; NProcess::NPlatform::fg_Process_IsRunning(_ProcessID);)
+		{
+			if (Stopwatch.f_GetTime() > g_Timeout)
+				co_return false;
+
+			co_await fg_Timeout(0.01);
+		}
+
+		co_return true;
+	}
+
 	void CDaemonService_Tests::f_DoTests()
 	{
 		DMibTestSuite(CTestCategory("General") << CTestGroup("SuperUser")) -> TCFuture<void>
@@ -94,13 +113,17 @@ namespace
 			CStr Directory = ProgramDirectory / "DaemonServiceTests";
 			fg_TestAddCleanupPath(Directory);
 
-			// The same name each time lets a run remove the service that an aborted run left installed
+			// The same names each time let a run remove the services that an aborted run left installed. systemd refuses the sixth start of a
+			// service within ten seconds, so each part of the test has a service of its own
 			CStr DaemonName
 				= "MalterlibTestService_" + NCryptography::fg_GetHashedUuidString(ProgramDirectory, NCryptography::CUniversallyUniqueIdentifier("{3C1B7F0E-54B3-4E0B-9E1C-0F6B0F3C8D52}"))
 			;
+			CStr RunAsDaemonName = DaemonName + "_RunAs";
 
 #ifdef DPlatformFamily_Linux
-			fg_TestAddCleanupPath(CStr("/var/run") / DaemonName); // Removing a daemon leaves the directory of its pid file
+			// Removing a daemon leaves the directory of its pid file
+			fg_TestAddCleanupPath(CStr("/var/run/malterlib-daemon") / DaemonName);
+			fg_TestAddCleanupPath(CStr("/var/run/malterlib-daemon") / RunAsDaemonName);
 #endif
 
 			{
@@ -116,13 +139,19 @@ namespace
 				;
 			}
 
-			co_await fsp_LaunchSuccessfully(Directory, {"--daemon-remove", "--mode", "global", DaemonName});
+			for (auto &Name : {DaemonName, RunAsDaemonName})
+				co_await fsp_LaunchSuccessfully(Directory, {"--daemon-remove", "--mode", "global", Name});
 
-			auto RemoveDaemon = co_await fg_AsyncDestroy
+			auto RemoveDaemons = co_await fg_AsyncDestroy
 				(
 					[=]() -> TCFuture<void>
 					{
-						co_await fsp_LaunchSuccessfully(Directory, {"--daemon-remove", "--mode", "global", DaemonName}).f_Wrap() > fg_LogError("Test", "Failed to remove the test daemon");
+						// The frame outlives this function object
+						CStr RemoveDirectory = Directory;
+						TCVector<CStr> Names{DaemonName, RunAsDaemonName};
+
+						for (auto &Name : Names)
+							co_await fsp_LaunchSuccessfully(RemoveDirectory, {"--daemon-remove", "--mode", "global", Name}).f_Wrap() > fg_LogError("Test", "Failed to remove a test daemon");
 						co_return {};
 					}
 				)
@@ -131,7 +160,8 @@ namespace
 			auto fRemove = [&](umint _ProcessID) -> TCUnsafeFuture<void>
 				{
 					co_await fsp_LaunchSuccessfully(Directory, {"--daemon-remove"});
-					DMibExpectFalse(NProcess::NPlatform::fg_Process_IsRunning(_ProcessID));
+					bool bRemoved = co_await fsp_WaitForExit(_ProcessID);
+					DMibExpectTrue(bRemoved);
 
 					auto Exists = co_await fsp_Launch(Directory, {"--daemon-exists"});
 					DMibExpect(Exists.m_ExitCode, ==, 1u);
@@ -140,7 +170,6 @@ namespace
 				}
 			;
 
-			// systemd refuses the sixth start of a service within ten seconds
 			{
 				DMibTestPath("Default User");
 
@@ -156,19 +185,34 @@ namespace
 				DMibExpect(Updated.m_MaxShutdownTime, ==, 50.0);
 
 				co_await fsp_LaunchSuccessfully(Directory, {"--daemon-restart"});
-				DMibExpectFalse(NProcess::NPlatform::fg_Process_IsRunning(Added.m_ProcessID));
+				bool bRestarted = co_await fsp_WaitForExit(Added.m_ProcessID);
+				DMibExpectTrue(bRestarted);
 
 				auto Restarted = co_await fsp_WaitForDaemon(Directory);
 				DMibExpect(Restarted.m_ProcessID, !=, Added.m_ProcessID);
 				DMibExpect(Restarted.m_MaxShutdownTime, ==, 40.0);
 
 				co_await fsp_LaunchSuccessfully(Directory, {"--daemon-stop"});
-				DMibExpectFalse(NProcess::NPlatform::fg_Process_IsRunning(Restarted.m_ProcessID));
+				bool bStopped = co_await fsp_WaitForExit(Restarted.m_ProcessID);
+				DMibExpectTrue(bStopped);
 
 				co_await fsp_LaunchSuccessfully(Directory, {"--daemon-start"});
 
 				auto Started = co_await fsp_WaitForDaemon(Directory);
 				DMibExpect(Started.m_MaxShutdownTime, ==, 40.0);
+
+#ifndef DPlatformFamily_Windows
+				// Some service managers start a crashed daemon again, the others when they are told to
+				DMibExpect(kill(pid_t(Started.m_ProcessID), SIGKILL), ==, 0);
+				bool bKilled = co_await fsp_WaitForExit(Started.m_ProcessID);
+				DMibExpectTrue(bKilled);
+
+				co_await fsp_LaunchSuccessfully(Directory, {"--daemon-start"});
+
+				auto StartedAfterCrash = co_await fsp_WaitForDaemon(Directory);
+				DMibExpect(StartedAfterCrash.m_ProcessID, !=, Started.m_ProcessID);
+				Started = StartedAfterCrash;
+#endif
 
 				co_await fRemove(Started.m_ProcessID);
 			}
@@ -179,7 +223,7 @@ namespace
 				CStr User = NSys::fg_UserManagement_GetProcessRealUserName();
 				CStr Group = NSys::fg_UserManagement_GetProcessRealGroupName();
 
-				co_await fsp_LaunchSuccessfully(Directory, {"--daemon-add", "--mode", "global", "--run-as-user", User, "--run-as-group", Group, DaemonName});
+				co_await fsp_LaunchSuccessfully(Directory, {"--daemon-add", "--mode", "global", "--run-as-user", User, "--run-as-group", Group, RunAsDaemonName});
 
 				auto Added = co_await fsp_WaitForDaemon(Directory);
 				DMibExpect(Added.m_MaxShutdownTime, ==, 40.0);
