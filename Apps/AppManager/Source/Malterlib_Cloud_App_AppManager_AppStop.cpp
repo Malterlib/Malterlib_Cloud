@@ -224,6 +224,8 @@ namespace NMib::NCloud::NAppManager
 	{
 		CLogError LogError("Malterlib/Cloud/AppManager");
 
+		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "Shutting down within {} seconds", mp_Settings.m_KillHostsTimeoutOnShutdown);
+
 		mp_Shutdown.f_BeginShutdown(mp_Settings.m_KillHostsTimeoutOnShutdown);
 
 		fp_StopApp_EndWork();

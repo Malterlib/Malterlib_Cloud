@@ -3,6 +3,7 @@
 
 #include <Mib/Encoding/JsonShortcuts>
 #include <Mib/Concurrency/LogError>
+#include <Mib/Daemon/Daemon>
 
 #include "Malterlib_Cloud_App_AppManager.h"
 #include "EnvironmentAgent/Malterlib_Cloud_App_AppManager_EnvironmentAgentDeployment.h"
@@ -462,10 +463,13 @@ namespace NMib::NCloud::NAppManager
 				co_return pException;
 			}
 
-			if (ShutdownTimeout != mp_Settings.m_KillHostsTimeoutOnShutdown)
-				mp_ShutdownTimeoutOverride = ShutdownTimeout;
-
+			mp_ShutdownTimeoutOverride = ShutdownTimeout;
 			mp_Settings.m_KillHostsTimeoutOnShutdown = ShutdownTimeout;
+		}
+		else if (auto pValue = _Params.f_GetMember("Daemon_MaxShutdownTime"); pValue && pValue->f_Float() > 0.0)
+		{
+			// Only a daemon started by the service manager has the parameter
+			mp_Settings.m_KillHostsTimeoutOnShutdown = fg_AppManager_ShutdownBudget(NDaemon::CDaemon::fs_EffectiveMaxShutdownTime(pValue->f_Float()));
 		}
 
 		mp_KnownPlatforms[DMalterlibCloudPlatform];

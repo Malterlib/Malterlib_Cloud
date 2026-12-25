@@ -146,9 +146,15 @@ files after the host stops waiting. A lost reply can leave the host recording an
 have changed. Automatic launch remains blocked in that case. Update again to replace the files or explicitly start
 the application to use what remains.
 
-`--shutdown-timeout` sets the shutdown budget, which defaults to 90 seconds. Environment stops proceed alongside
-application and update handling. Shutdown can interrupt scripts, package maintenance and file updates. AppManager
-can directly force-stop VMs it owns. For a client-owned VM, graceful shutdown can ask its agent to power off.
+The shutdown budget of an installed AppManager is 60 seconds less than the max shutdown time after which the service
+manager kills the daemon, or a third less when that time is shorter than 180 seconds. The default max shutdown time of
+180 seconds gives 120 seconds. macOS kills a daemon after at most 60 seconds, which gives 40 seconds. `--daemon-update
+--max-shutdown-time=<Seconds>` changes the max shutdown time of an installed AppManager while it runs. Use
+`--daemon-restart` or a reboot to apply it. Upstart needs `--daemon-stop` and `--daemon-start` instead of
+`--daemon-restart`. An AppManager that the service manager does not start, such as the agent in a container, has 90
+seconds. `--shutdown-timeout` sets the budget directly. Environment stops proceed alongside application and update
+handling. Shutdown can interrupt scripts, package maintenance and file updates. AppManager can directly force-stop VMs
+it owns. For a client-owned VM, graceful shutdown can ask its agent to power off.
 
 ## OS dependencies and patching
 

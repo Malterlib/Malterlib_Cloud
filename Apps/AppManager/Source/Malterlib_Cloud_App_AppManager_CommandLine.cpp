@@ -61,8 +61,11 @@ namespace NMib::NCloud::NAppManager
 					"ShutdownTimeout?"_o=
 					{
 						"Names"_o= _o["--shutdown-timeout"]
-						, "Default"_o= fp64(mp_Settings.m_KillHostsTimeoutOnShutdown)
-						, "Description"_o= "Shutdown budget in seconds. AppManager reserves part of the budget for forced stops and teardown. Minimum 1 second."
+						, "Type"_o= 0.0
+						, "Description"_o= "Shutdown budget in seconds. AppManager reserves part of the budget for forced stops and teardown. Minimum 1 second.\n"
+						"The default for an installed daemon is 60 seconds less than its max shutdown time, or a third less when that is shorter than 180 seconds.\n"
+						"macOS allows a daemon at most 60 seconds, which gives 40 seconds. For an AppManager that isn't an installed daemon,\n"
+						"and for a user daemon on Windows, the default is 90 seconds."
 					}
 				}
 			)

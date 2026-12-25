@@ -5,6 +5,17 @@
 #include <Mib/Concurrency/LogError>
 
 #include "Malterlib_Cloud_App_AppManager_Shutdown.h"
+#include "Malterlib_Cloud_App_AppManagerApp.h"
+
+namespace NMib::NCloud
+{
+	// The remote hosts are killed when the budget ends. The rest of the time is for the teardown that follows, before the service manager
+	// kills the daemon.
+	fp64 fg_AppManager_ShutdownBudget(fp64 _MaxShutdownTime)
+	{
+		return _MaxShutdownTime - fg_Min(fp64(60.0), _MaxShutdownTime / 3.0);
+	}
+}
 
 namespace NMib::NCloud::NAppManager
 {

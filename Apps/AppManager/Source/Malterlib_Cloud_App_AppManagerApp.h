@@ -30,6 +30,7 @@ namespace NMib::NCloud
 	;
 
 	bool fg_AppManager_IsValidVMProvisionUsername(NStr::CStr const &_Username);
+	fp64 fg_AppManager_ShutdownBudget(fp64 _MaxShutdownTime);
 
 	struct CAppManagerContainerLaunch
 	{

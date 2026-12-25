@@ -1331,7 +1331,7 @@ namespace NMib::NCloud::NAppManager
 		bool mp_bEnableEncryptionStatusSensors = true;
 
 		fp64 mp_AutoUpdateDelay = mc_DefaultAutoUpdateDelay;
-		TCOptional<fp64> mp_ShutdownTimeoutOverride; /// Nondefault --shutdown-timeout to pass through a standalone or debug self-update.
+		TCOptional<fp64> mp_ShutdownTimeoutOverride; /// Given --shutdown-timeout to pass through a standalone or debug self-update.
 
 		TCActor<CDatabaseActor> mp_DatabaseActor;
 

@@ -4408,6 +4408,40 @@ void CAppManager_Environment_Tests::f_DoTests()
 		co_return {};
 	};
 
+#ifndef DPlatformFamily_Windows
+	DMibTestSuite("Extra Mount Paths")
+	{
+		auto fAccepts = [](CStr const &_GuestPath) -> bool
+			{
+				NAppManager::CEnvironmentSettings Settings;
+				Settings.m_Type = CAppManagerInterface::EEnvironmentType_Container;
+				Settings.m_ContainerImage = "ubuntu:24.04";
+				Settings.m_AgentApplication = "Agent";
+				Settings.m_ContainerExtraMounts["/opt/Host"] = _GuestPath;
+
+				CStr Error;
+				return Settings.f_Validate(Error);
+			}
+		;
+
+		DMibExpectTrue(fAccepts("/opt/Host"));
+		DMibExpectTrue(fAccepts("/opt/Malterlib/DataOther"));
+		DMibExpectFalse(fAccepts("/opt/Malterlib/Data"));
+		DMibExpectFalse(fAccepts("/opt/Malterlib/Data/App/TestApp:ro"));
+		DMibExpectFalse(fAccepts("/opt/Other/../Malterlib/Agent/"));
+		DMibExpectFalse(fAccepts("//opt//Malterlib/./Data"));
+		DMibExpectFalse(fAccepts("opt/Host"));
+	};
+#endif
+
+	DMibTestSuite("Shutdown Budget")
+	{
+		DMibExpect(fg_AppManager_ShutdownBudget(180.0), ==, 120.0);
+		DMibExpect(fg_AppManager_ShutdownBudget(600.0), ==, 540.0);
+		DMibExpect(fg_AppManager_ShutdownBudget(120.0), ==, 80.0);
+		DMibExpect(fg_AppManager_ShutdownBudget(60.0), ==, 40.0);
+	};
+
 	DMibTestSuite("VM Launch") -> TCFuture<void>
 	{
 		DMibTestCategory("Provision Username")
