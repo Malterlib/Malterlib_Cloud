@@ -4,6 +4,7 @@
 #include <Mib/Concurrency/AsyncDestroy>
 #include <Mib/Concurrency/DistributedDaemon>
 #include <Mib/Encoding/JsonShortcuts>
+#include <Mib/Process/Platform>
 #include <Mib/Process/ProcessLaunchActor>
 
 #include "Malterlib_Cloud_App_TestApp.h"
@@ -308,6 +309,25 @@ namespace NMib::NCloud::NTest
 		o_CommandLine.f_GetDefaultSection().f_RegisterCommand
 			(
 				{
+					"Names"_o= _o["--get-daemon-info"]
+					, "Description"_o= "Gets the process ID and the max shutdown time of the running daemon."
+				}
+				, [this](CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine) -> TCFuture<uint32>
+				{
+					CEJsonSorted Info;
+					Info["ProcessID"] = int64(NProcess::NPlatform::fg_Process_GetCurrentUID());
+					Info["MaxShutdownTime"] = mp_MaxShutdownTime;
+
+					co_await _pCommandLine->f_StdOut(Info.f_ToString(nullptr) + "\n");
+
+					co_return 0;
+				}
+			)
+		;
+
+		o_CommandLine.f_GetDefaultSection().f_RegisterCommand
+			(
+				{
 					"Names"_o= _o["--generate-huge-log-entries"]
 					, "Description"_o= "Generates a log entries."
 					, "Options"_o=
@@ -470,6 +490,9 @@ namespace NMib::NCloud::NTest
 
 	TCFuture<void> CTestAppActor::fp_StartApp(NEncoding::CEJsonSorted const _Params)
 	{
+		if (auto pValue = _Params.f_GetMember("Daemon_MaxShutdownTime"))
+			mp_MaxShutdownTime = pValue->f_Float();
+
 		co_return {};
 	}
 

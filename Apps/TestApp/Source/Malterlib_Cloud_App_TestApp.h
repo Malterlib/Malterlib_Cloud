@@ -26,6 +26,9 @@ namespace NMib::NCloud::NTest
 		;
 		TCFuture<void> fp_StartApp(NEncoding::CEJsonSorted const _Params) override;
 		TCFuture<void> fp_StopApp() override;
+
+	private:
+		fp64 mp_MaxShutdownTime = 0.0; // Zero unless the service manager started the daemon
 	};
 }
 
