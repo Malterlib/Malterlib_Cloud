@@ -13,6 +13,7 @@ using namespace NMib::NConcurrency;
 using namespace NMib::NFile;
 using namespace NMib::NStr;
 using namespace NMib::NCloud;
+using namespace NMib::NStorage;
 using namespace NMib::NTest;
 
 namespace
@@ -89,6 +90,86 @@ namespace
 				auto SendResult = co_await fg_Move(SendFiles.m_Result).f_Timeout(g_Timeout, "Timed out waiting for the send result").f_Wrap();
 				DMibExpectFalse(bool(SendResult));
 				DMibExpect(SendResult.f_GetExceptionStr().f_Find("Source.txt"), >=, 0);
+			}
+
+			co_return {};
+		};
+
+		DMibTestSuite("Sender Result") -> TCFuture<void>
+		{
+			CStr RootDirectory = CFile::fs_GetProgramDirectory() / "FileTransferResultTests";
+			fg_TestAddCleanupPath(RootDirectory);
+
+			CStr SourceDirectory = RootDirectory / "Source";
+			{
+				auto BlockingActorCheckout = fg_BlockingActor();
+				co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [RootDirectory, SourceDirectory]
+						{
+							if (CFile::fs_FileExists(RootDirectory))
+								CFile::fs_DeleteDirectoryRecursive(RootDirectory);
+
+							CFile::fs_CreateDirectory(SourceDirectory / "First");
+							CFile::fs_CreateDirectory(SourceDirectory / "Second");
+						}
+					)
+				;
+			}
+
+			{
+				DMibTestPath("Released Entries Do Not End The Transfer");
+
+				TCActor<CFileTransferSend> Send = fg_ConstructActor<CFileTransferSend>(SourceDirectory);
+				auto DestroySend = co_await fg_AsyncDestroy(Send);
+
+				auto SendFiles = co_await Send(&CFileTransferSend::f_SendFiles, CFileTransferSend::CSendFilesOptions{}).f_Timeout(g_Timeout, "Timed out sending files");
+
+				umint nEntries = 0;
+				for (auto iFile = co_await fg_Move(SendFiles.m_FilesGenerator).f_GetSimpleIterator(); iFile; co_await ++iFile)
+				{
+					++nEntries;
+					co_await fg_Move((*iFile).m_fGetDataGenerator).f_Destroy();
+					DMibExpectFalse(SendFiles.m_Result.f_IsSet())(ETestFlag_Aggregated);
+				}
+
+				DMibExpect(nEntries, ==, 3);
+
+				auto Result = co_await fg_Move(SendFiles.m_Result).f_Timeout(g_Timeout, "Timed out waiting for the send result").f_Wrap();
+				DMibExpectTrue(bool(Result));
+			}
+
+			{
+				DMibTestPath("A Dropped List Aborts The Transfer");
+
+				TCActor<CFileTransferSend> Send = fg_ConstructActor<CFileTransferSend>(SourceDirectory);
+				auto DestroySend = co_await fg_AsyncDestroy(Send);
+
+				auto SendFiles = co_await Send(&CFileTransferSend::f_SendFiles, CFileTransferSend::CSendFilesOptions{}).f_Timeout(g_Timeout, "Timed out sending files");
+
+				{
+					auto iFile = co_await fg_Move(SendFiles.m_FilesGenerator).f_GetSimpleIterator();
+					DMibAssertTrue(bool(iFile));
+					co_await fg_Move((*iFile).m_fGetDataGenerator).f_Destroy();
+				}
+
+				auto Result = co_await fg_Move(SendFiles.m_Result).f_Timeout(g_Timeout, "Timed out waiting for the send result").f_Wrap();
+				DMibExpect(Result.f_GetExceptionStr(), ==, "File transfer aborted");
+			}
+
+			{
+				DMibTestPath("A List Dropped Before The First Entry Aborts The Transfer");
+
+				TCActor<CFileTransferSend> Send = fg_ConstructActor<CFileTransferSend>(SourceDirectory);
+				auto DestroySend = co_await fg_AsyncDestroy(Send);
+
+				auto SendFiles = co_await Send(&CFileTransferSend::f_SendFiles, CFileTransferSend::CSendFilesOptions{}).f_Timeout(g_Timeout, "Timed out sending files");
+				{
+					auto DroppedGenerator = fg_Move(SendFiles.m_FilesGenerator);
+				}
+
+				auto Result = co_await fg_Move(SendFiles.m_Result).f_Timeout(g_Timeout, "Timed out waiting for the send result").f_Wrap();
+				DMibExpect(Result.f_GetExceptionStr(), ==, "File transfer aborted");
 			}
 
 			co_return {};

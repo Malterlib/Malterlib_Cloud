@@ -648,16 +648,34 @@ namespace NMib::NCloud
 
 		Internal.m_Options = fg_Move(_Options);
 
+		auto FilesToSend = co_await Internal.f_DetermineWhatToSend();
+
+		// The receiver can release every entry it has before the next one is ready, so the list counts as a transfer until its end. The scope ends
+		// it when the list fails or the receiver drops it, also before the first entry.
+		++Internal.m_nTransfers;
+		TCSharedPointer<bool> pListedAll = fg_Construct(false);
+		auto EndUnfinishedList = g_OnScopeExitActor / [this, pListedAll]
+			{
+				if (*pListedAll)
+					return;
+
+				auto &Internal = *mp_pInternal;
+
+				--Internal.m_nTransfers;
+				Internal.f_ReportError("File transfer aborted");
+			}
+		;
+
 		co_return CSendFilesResult
 			{
 				.m_FilesGenerator = fg_CallSafe
 				(
-					[this, FilesToSend = co_await Internal.f_DetermineWhatToSend()]() -> TCAsyncGenerator<CFileTransferSendDownloadFile>
+					[this, FilesToSend = fg_Move(FilesToSend), pListedAll, EndUnfinishedList = fg_Move(EndUnfinishedList)]() -> TCAsyncGenerator<CFileTransferSendDownloadFile>
 					{
+						auto &Internal = *mp_pInternal;
+
 						for (auto &File : FilesToSend)
 						{
-							auto &Internal = *mp_pInternal;
-
 							auto SendFile = co_await Internal.f_SendFile(File).f_Wrap();
 
 							// A normal end of the generator would tell the receiver that the incomplete transfer succeeded.
@@ -671,6 +689,10 @@ namespace NMib::NCloud
 
 							co_yield fg_Move(*SendFile);
 						}
+
+						*pListedAll = true;
+						--Internal.m_nTransfers;
+						Internal.f_CheckTransferDone();
 
 						co_return {};
 					}
