@@ -39,7 +39,7 @@ namespace NMib::NCloud::NBackupManager
 		struct CBackupInstanceManager;
 		struct CBackupInstanceManager
 		{
-			CBackupKey const &f_GetKey() const;
+			DMibReturnsPart() CBackupKey const &f_GetKey() const;
 
 			TCDistributedActor<CBackupInstance> m_BackupInstance;
 			TCLinkedList<TCPromise<void>> m_OnDestroyed;
@@ -55,7 +55,7 @@ namespace NMib::NCloud::NBackupManager
 			CBackupDownload();
 			~CBackupDownload();
 
-			CStr const &f_GetDownloadID() const;
+			DMibReturnsPart() CStr const &f_GetDownloadID() const;
 
 			TCUnsafeFuture<void> f_Destroy();
 

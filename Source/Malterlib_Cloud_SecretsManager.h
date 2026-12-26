@@ -117,7 +117,7 @@ namespace NMib::NCloud
 			void f_Format(tf_CStr &o_Str) const;
 
 			CSuper &operator * ();
-			CSuper const &operator * () const;
+			DMibReturnsPart() CSuper const &operator * () const;
 			bool operator == (CSecret const &_Right) const noexcept;
 		};
 

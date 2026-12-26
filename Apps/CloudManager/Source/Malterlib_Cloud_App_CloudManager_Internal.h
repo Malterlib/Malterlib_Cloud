@@ -120,7 +120,7 @@ namespace NMib::NCloud::NCloudManager
 
 		struct CAppManagerState
 		{
-			CStr const &f_AppManagerID() const;
+			DMibReturnsPart() CStr const &f_AppManagerID() const;
 			NCloudManagerDatabase::CAppManagerKey f_DatabaseKey() const;
 
 			TCUnsafeFuture<void> f_Destroy(CCloudManagerServer &_This);

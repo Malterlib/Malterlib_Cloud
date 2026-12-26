@@ -77,7 +77,7 @@ namespace NMib::NCloud
 		{
 			void f_Feed(NConcurrency::CDistributedActorWriteStream &_Stream) const;
 			void f_Consume(NConcurrency::CDistributedActorReadStream &_Stream);
-			NStr::CStr const &f_GetPath() const;
+			DMibReturnsPart() NStr::CStr const &f_GetPath() const;
 
 			uint64 m_FileSize = 0;
 		};

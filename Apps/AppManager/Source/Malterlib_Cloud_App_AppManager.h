@@ -50,7 +50,7 @@ namespace NMib::NCloud::NAppManager
 
 		struct CUpdateScripts
 		{
-			CStr const &f_GetScript(EUpdateScript _Script) const;
+			DMibReturnsPart() CStr const &f_GetScript(EUpdateScript _Script) const;
 			CStr f_GetName(EUpdateScript _Script) const;
 
 			CStr m_PreUpdate;
@@ -512,7 +512,7 @@ namespace NMib::NCloud::NAppManager
 			CVersionManagerVersion(CVersionManagerState *_pVersionManager);
 			~CVersionManagerVersion();
 			void f_SetApplication(CVersionManagerApplication *_pApplication);
-			CVersionManager::CVersionIDAndPlatform const &f_GetVersionID() const;
+			DMibReturnsPart() CVersionManager::CVersionIDAndPlatform const &f_GetVersionID() const;
 
 			CVersionManagerState *m_pVersionManager;
 			CVersionManagerApplication *m_pApplication = nullptr;
@@ -524,7 +524,7 @@ namespace NMib::NCloud::NAppManager
 		struct CVersionManagerApplication
 		{
 			CVersionManagerApplication(CAppManagerActor &_This);
-			CStr const &f_GetApplicationName() const;
+			DMibReturnsPart() CStr const &f_GetApplicationName() const;
 
 			TCAVLTree<&CVersionManagerVersion::m_ApplicationTimeLink, CVersionManagerVersion::CCompareApplicationByTime> m_VersionsByTime;
 			TCAVLTree<&CVersionManagerVersion::m_ApplicationLink, CVersionManagerVersion::CCompareApplication> m_Versions;
@@ -533,7 +533,7 @@ namespace NMib::NCloud::NAppManager
 
 		struct CVersionManagerState
 		{
-			TCDistributedActor<CVersionManager> const &f_GetManager() const;
+			DMibReturnsPart() TCDistributedActor<CVersionManager> const &f_GetManager() const;
 
 			TCMap<CStr, TCMap<CVersionManager::CVersionIDAndPlatform, CVersionManagerVersion>> m_Versions;
 
@@ -551,7 +551,7 @@ namespace NMib::NCloud::NAppManager
 
 		struct CCloudManagerState
 		{
-			TCDistributedActor<CCloudManager> const &f_GetManager() const;
+			DMibReturnsPart() TCDistributedActor<CCloudManager> const &f_GetManager() const;
 
 			CTrustedActorInfo m_HostInfo;
 			TCDistributedActorInterface<CAppManagerCloudManagerInterface> m_AppManagerCloudManagerInterface;
@@ -681,7 +681,7 @@ namespace NMib::NCloud::NAppManager
 			CRemoteApplicationWithTypeKey(CAppManagerCoordinationInterface::CAppInfo const &_AppInfo, bool _bBypassCoordination);
 			CRemoteApplicationWithTypeKey(CApplication const &_Application, bool _bBypassCoordination);
 
-			CRemoteApplicationKey const &f_WithoutType() const;
+			DMibReturnsPart() CRemoteApplicationKey const &f_WithoutType() const;
 
 			auto operator <=> (CRemoteApplicationWithTypeKey const &_Right) const noexcept = default;
 
@@ -698,7 +698,7 @@ namespace NMib::NCloud::NAppManager
 				auto &operator () (DMibReturnsPart() CRemoteAppManager const &_Node) const;
 			};
 
-			CStr const &f_GetHostID() const;
+			DMibReturnsPart() CStr const &f_GetHostID() const;
 
 			void f_Clear();
 

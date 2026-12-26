@@ -56,7 +56,7 @@ namespace NMib::NCloud
 
 		struct CAppManagerInfo
 		{
-			CStr const &f_GetHostID() const;
+			DMibReturnsPart() CStr const &f_GetHostID() const;
 
 			TCSharedPointer<TCDistributedActorInterfaceWithID<CDistributedActorTrustManagerInterface>> m_pTrustInterface;
 			TCDistributedActor<CAppManagerInterface> m_Interface;

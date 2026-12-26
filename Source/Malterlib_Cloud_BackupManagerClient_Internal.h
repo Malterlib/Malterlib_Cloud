@@ -35,7 +35,7 @@ namespace NMib::NCloud
 	{
 		struct CWatchedPath
 		{
-			CStr const &f_GetPath() const;
+			DMibReturnsPart() CStr const &f_GetPath() const;
 
 			CActorSubscription m_Subscription;
 			bool m_bRecursive = false;

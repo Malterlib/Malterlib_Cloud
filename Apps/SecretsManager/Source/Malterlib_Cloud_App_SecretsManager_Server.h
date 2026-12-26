@@ -68,7 +68,7 @@ namespace NMib::NCloud::NSecretsManager
 
 		struct CChangeSubscription
 		{
-			CStr const &f_GetSubscriptionID() const;
+			DMibReturnsPart() CStr const &f_GetSubscriptionID() const;
 
 			NConcurrency::TCFuture<void> f_SendChanges(CSecretsManager::CSecretChanges &&_Changes) const;
 

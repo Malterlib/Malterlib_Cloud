@@ -26,7 +26,7 @@ namespace NMib::NCloud
 
 			struct CClientKey
 			{
-				NStr::CStr const &f_GetID() const;
+				DMibReturnsPart() NStr::CStr const &f_GetID() const;
 
 				template <typename tf_CStream>
 				void f_Stream(tf_CStream &_Stream);
@@ -41,7 +41,7 @@ namespace NMib::NCloud
 
 			struct CClientStore
 			{
-				NStr::CStr const &f_GetID() const;
+				DMibReturnsPart() NStr::CStr const &f_GetID() const;
 
 				template <typename tf_CStream>
 				void f_Stream(tf_CStream &_Stream);

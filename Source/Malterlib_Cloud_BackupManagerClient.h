@@ -26,7 +26,7 @@ namespace NMib::NCloud
 
 		struct CConfig /// \brief Config for backup manager client. \headerfile Mib/Cloud/BackupManagerClient
 		{
-			CConfig const &f_Validate() const; ///< Throws exception if settings are invalid
+			DMibReturnsPart() CConfig const &f_Validate() const; ///< Throws exception if settings are invalid
 
 			NStr::CStr m_BackupIdentifier;
 

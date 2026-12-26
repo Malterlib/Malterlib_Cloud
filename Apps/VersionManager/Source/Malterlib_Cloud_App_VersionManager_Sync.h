@@ -36,7 +36,7 @@ namespace NMib::NCloud::NVersionManager
 	/// Runtime state for a single sync source
 	struct CSyncSourceState
 	{
-		NStr::CStr const &f_GetName() const;
+		DMibReturnsPart() NStr::CStr const &f_GetName() const;
 
 		CSyncSourceConfig m_Config;
 
@@ -49,7 +49,7 @@ namespace NMib::NCloud::NVersionManager
 	/// Subscription state for a single host ID (shared across all sync configs that reference it)
 	struct CSyncHostSubscription
 	{
-		NStr::CStr const &f_GetHostID() const;
+		DMibReturnsPart() NStr::CStr const &f_GetHostID() const;
 
 		NConcurrency::TCWeakDistributedActor<CVersionManager> m_Manager;
 		NConcurrency::CActorSubscription m_Subscription;

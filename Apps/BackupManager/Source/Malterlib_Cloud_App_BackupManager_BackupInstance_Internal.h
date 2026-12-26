@@ -13,7 +13,7 @@ namespace NMib::NCloud::NBackupManager
 	{
 		struct CRSyncContext
 		{
-			CStr const &f_GetSyncID() const;
+			DMibReturnsPart() CStr const &f_GetSyncID() const;
 
 			CStr m_RelativeFileName;
 			CStr m_AbsoluteFileName;

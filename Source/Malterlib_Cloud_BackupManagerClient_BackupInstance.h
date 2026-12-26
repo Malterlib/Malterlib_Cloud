@@ -77,7 +77,7 @@ namespace NMib::NCloud::NPrivate
 
 			DMibListLinkDS_Link(CPendingBackupFile, m_Link);
 
-			CStr const &f_GetFileName() const;
+			DMibReturnsPart() CStr const &f_GetFileName() const;
 
 			TCWeakPointer<CRunningSyncState> m_pRunningState;
 

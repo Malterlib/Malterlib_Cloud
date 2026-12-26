@@ -25,7 +25,7 @@ namespace NMib::NCloud::NVersionManager
 			CVersionDownload();
 			~CVersionDownload();
 
-			CStr const &f_GetDownloadID() const;
+			DMibReturnsPart() CStr const &f_GetDownloadID() const;
 
 			TCActor<NCloud::CFileTransferSend> m_FileTransferSend;
 			CStr m_Desc;
@@ -36,7 +36,7 @@ namespace NMib::NCloud::NVersionManager
 			CVersionUpload();
 			~CVersionUpload();
 
-			CStr const &f_GetUploadID() const;
+			DMibReturnsPart() CStr const &f_GetUploadID() const;
 
 			TCActor<NCloud::CFileTransferReceive> m_FileTransferReceive;
 			CActorSubscription m_DownloadSubscription;
@@ -51,7 +51,7 @@ namespace NMib::NCloud::NVersionManager
 				COrdering_Partial operator () (CVersion const &_Left, CVersion const &_Right) const;
 			};
 
-			CVersionManager::CVersionIDAndPlatform const &f_GetIdentifier() const;
+			DMibReturnsPart() CVersionManager::CVersionIDAndPlatform const &f_GetIdentifier() const;
 
 			CVersionManager::CVersionInformation m_VersionInfo;
 			TCAVLLink<> m_TimeLink;
@@ -59,7 +59,7 @@ namespace NMib::NCloud::NVersionManager
 
 		struct CApplication
 		{
-			CStr const &f_GetName() const;
+			DMibReturnsPart() CStr const &f_GetName() const;
 
 			TCMap<CVersionManager::CVersionIDAndPlatform, CVersion> m_Versions;
 			TCAVLTree<&CVersion::m_TimeLink, CVersion::CCompareTime> m_VersionsByTime;
@@ -79,7 +79,7 @@ namespace NMib::NCloud::NVersionManager
 
 		struct CSubscription
 		{
-			CStr const &f_GetSubscriptionID() const;
+			DMibReturnsPart() CStr const &f_GetSubscriptionID() const;
 
 			uint32 m_nInitial = 0;
 			CCallingHostInfo m_CallingHostInfo;
@@ -144,7 +144,7 @@ namespace NMib::NCloud::NVersionManager
 		TCFuture<void> fp_NewVersion(CStr _ApplicationName, CVersionManager::CVersionIDAndPlatform _VersionID, CVersionManager::CVersionInformation _VersionInfo, CStr _OriginID);
 		TCFuture<CSizeInfo> fp_SaveVersionInfo(CStr _VersionPath, CVersionManager::CVersionInformation _VersionInfo);
 		bool fp_VersionMatchesSubscription(CSubscription const &_Subscription, CVersion const &_Version);
-		CSubscription const *fp_GetSubscription(CStr const &_ApplicationName, CStr const &_SubscriptionID) const;
+		DMibReturnsPart() CSubscription const *fp_GetSubscription(CStr const &_ApplicationName, CStr const &_SubscriptionID) const;
 
 		// Sync lifecycle
 		TCFuture<void> fp_SyncInit();

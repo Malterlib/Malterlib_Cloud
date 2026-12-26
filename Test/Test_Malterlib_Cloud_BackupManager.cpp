@@ -688,7 +688,7 @@ void CBackupManager_Tests::fp_DoGeneralTests()
 
 	struct CBackupManagerInfo
 	{
-		CStr const &f_GetHostID() const
+		DMibReturnsPart() CStr const &f_GetHostID() const
 		{
 			return TCMap<CStr, CBackupManagerInfo>::fs_GetKey(*this);
 		}

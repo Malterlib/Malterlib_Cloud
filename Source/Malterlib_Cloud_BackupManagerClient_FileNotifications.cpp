@@ -302,7 +302,7 @@ namespace NMib::NCloud
 
 		struct CWatchedPathSettings
 		{
-			CStr const &f_GetPath() const
+			DMibReturnsPart() CStr const &f_GetPath() const
 			{
 				return TCMap<CStr, CWatchedPathSettings>::fs_GetKey(*this);
 			}
