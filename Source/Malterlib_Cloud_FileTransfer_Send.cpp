@@ -566,17 +566,23 @@ namespace NMib::NCloud
 	{
 		uint64 FileSize = TCLimitsInt<uint64>::mc_Max;
 		NTime::CTime WriteTime;
+		CStr SymlinkContents;
 		if (_UploadEntry.m_FileAttributes & EFileAttrib_Link)
 		{
 			auto BlockingActorCheckout = fg_BlockingActor();
-			WriteTime = co_await
+			auto [WriteTimeResult, SymlinkContentsResult] = co_await
 				(
 					g_Dispatch(BlockingActorCheckout) / [FileName = _UploadEntry.m_FileName]() mutable
 					{
-						return CFile::fs_GetWriteTimeOnLink(FileName);
+						// Read the link last, so a file that replaced it fails the transfer
+						auto LinkWriteTime = CFile::fs_GetWriteTimeOnLink(FileName);
+
+						return fg_Tuple(LinkWriteTime, CFile::fs_ResolveSymbolicLink(FileName));
 					}
 				)
 			;
+			WriteTime = WriteTimeResult;
+			SymlinkContents = fg_Move(SymlinkContentsResult);
 		}
 		else
 		{
@@ -594,11 +600,6 @@ namespace NMib::NCloud
 		}
 
 		++m_nTransfers;
-
-		CStr SymlinkContents;
-
-		if (_UploadEntry.m_FileAttributes & EFileAttrib_Link)
-			SymlinkContents = CFile::fs_ResolveSymbolicLink(_UploadEntry.m_FileName);
 
 		co_return CFileTransferSendDownloadFile
 			{
