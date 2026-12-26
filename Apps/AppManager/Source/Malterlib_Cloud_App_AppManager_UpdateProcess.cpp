@@ -833,14 +833,20 @@ namespace NMib::NCloud::NAppManager
 
 		if (!AppLaunchResult.m_StartupError.f_IsEmpty())
 		{
-			if (State.m_pApplication->f_IsRemoving())
+			CStr ErrorScriptParameter = "Error starting updated application: {}"_f << AppLaunchResult.m_StartupError;
+
+			// The failed update runs the error script
+			if (!AppLaunchResult.m_bQuitManager || State.m_pApplication->f_IsRemoving())
+			{
+				State.m_ErrorScriptParameter = ErrorScriptParameter;
 				co_return DMibErrorInstance(AppLaunchResult.m_StartupError);
+			}
 
 			fp_RunUpdateScript
 				(
 					State.m_pApplication
 					, EUpdateScript_OnError
-					, "Error starting updated application: {}"_f << AppLaunchResult.m_StartupError
+					, ErrorScriptParameter
 					, State.m_VersionID
 					, State.m_pVersionInfo.f_Get()
 					, State.m_LastInstalledVersion
@@ -850,8 +856,6 @@ namespace NMib::NCloud::NAppManager
 				)
 				> fg_LogError("Malterlib/Cloud/AppManager", "Error script failed")
 			;
-			if (!AppLaunchResult.m_bQuitManager)
-				co_return DMibErrorInstance(AppLaunchResult.m_StartupError);
 		}
 
 		State.m_fOnInfo(fg_Format("Application was successfully updated to version {}", State.m_VersionID));

@@ -265,7 +265,7 @@ namespace NMib::NCloud::NAppManager
 				(
 					State.m_pApplication
 					, EUpdateScript_OnError
-					, _Error
+					, State.m_ErrorScriptParameter.f_IsEmpty() ? _Error : State.m_ErrorScriptParameter
 					, State.m_VersionID
 					, State.m_pVersionInfo.f_Get()
 					, State.m_LastInstalledVersion

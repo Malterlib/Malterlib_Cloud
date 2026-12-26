@@ -664,6 +664,7 @@ namespace NMib::NCloud::NAppManager
 			CTime m_StartUpdateTime;
 			CStr m_UniqueUpdateID;
 			CStr m_FailureHoldError;
+			CStr m_ErrorScriptParameter;                               /// What the error script gets instead of the error of the update.
 			TCVector<CStr> m_Files;
 			CDistributedAppAuditor m_Auditor;
 			bool m_bDryRun = false;

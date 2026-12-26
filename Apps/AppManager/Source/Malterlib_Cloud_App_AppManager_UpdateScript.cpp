@@ -34,6 +34,47 @@ namespace NMib::NCloud::NAppManager
 		return "Unknown";
 	}
 
+	namespace
+	{
+		// A longer argument would keep bash from being launched. Returns the end of the parameter, which usually has the reason of an error.
+		CStr fg_LimitScriptParameter(CStr const &_Parameter, umint _nOtherBytes, bool _bRunAsUser)
+		{
+#ifdef DPlatformFamily_Windows
+			// The limits for the whole command line of CreateProcess, and of the functions that launch as another user
+			umint nMaxBytes = _bRunAsUser ? 1024 : 32767;
+			nMaxBytes -= fg_Min(nMaxBytes, _nOtherBytes);
+			constexpr umint c_nQuotedBytes = 2;
+#else
+			// Linux limits each argument to 128 KiB with its terminator. The limit of macOS is higher, but shared with the environment.
+			umint nMaxBytes = 128 * 1024 - 1;
+			constexpr umint c_nQuotedBytes = 1;
+#endif
+			umint nLength = _Parameter.f_GetLen();
+			umint nKept = 0;
+			umint nQuotedBytes = 0;
+			while (nKept < nLength)
+			{
+				ch8 Character = _Parameter[nLength - nKept - 1];
+				nQuotedBytes += Character == '"' || Character == '\\' ? c_nQuotedBytes : 1;
+				if (nQuotedBytes > nMaxBytes)
+					break;
+
+				++nKept;
+			}
+
+			if (nKept == nLength)
+				return _Parameter;
+
+			// Leave room for the mark of the missing text, and don't start in the middle of a character
+			nKept -= fg_Min(nKept, umint(4));
+			while (nKept && (uint8(_Parameter[nLength - nKept]) & 0xc0) == 0x80)
+				--nKept;
+
+			// The space makes the launch on Windows quote the parameter, which otherwise splits it at tabs and line breaks
+			return "... " + _Parameter.f_Right(nKept);
+		}
+	}
+
 	auto CAppManagerActor::fp_RunBashScript
 		(
 			CAppManagerEnvironmentInterface::CEnvironmentScript _Script
@@ -166,10 +207,13 @@ namespace NMib::NCloud::NAppManager
 
 		DMibLogWithCategory(Malterlib/Cloud/AppManager, Info, "[{}] Launch update script", Description);
 
+		CStr BashPath = CProcessLaunch::fs_GetBashPath();
+		umint nOtherBytes = fg_Max(BashPath.f_GetLen(), umint(260)) + FileName.f_GetLen() + 16; // With quotes, spaces and the full path of a bash found through PATH
+
 		CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable
 			(
-				CProcessLaunch::fs_GetBashPath()
-				, fg_CreateVector<CStr>(FileName, _Script.m_Parameter)
+				BashPath
+				, fg_CreateVector<CStr>(FileName, fg_LimitScriptParameter(_Script.m_Parameter, nOtherBytes, !_Script.m_RunAsUser.f_IsEmpty()))
 				, _Script.m_Directory
 				, [pState, Description, fReportError](CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
 				{
