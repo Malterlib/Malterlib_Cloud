@@ -3772,6 +3772,71 @@ void CAppManager_General_Tests::f_DoTests()
 		co_return {};
 	};
 
+	DMibTestSuite("Refused Commands") -> TCFuture<void>
+	{
+		CAppManagerTestHelper::EOption Options
+			= CAppManagerTestHelper::EOption_EnableVersionManager
+			| CAppManagerTestHelper::EOption_DisablePatchMonitoring
+			| CAppManagerTestHelper::EOption_DisableDiskMonitoring
+			| CAppManagerTestHelper::EOption_DisableApplicationStatusSensors
+			| CAppManagerTestHelper::EOption_DisableEncryptionStatusSensors
+		;
+
+		if (fg_TestReportFlags() & ETestReportFlag_EnableLogs)
+			Options |= CAppManagerTestHelper::EOption_EnableOtherOutput;
+
+		CAppManagerTestHelper AppManagerTestHelper("AppManagerRefusedCommandTests", Options, gs_Timeout);
+		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
+
+		co_await AppManagerTestHelper.f_Setup(1);
+
+		auto &AppManagerInfo = *AppManagerTestHelper.m_pState->m_AppManagerInfos.f_FindAny();
+		CStr StateFile = AppManagerInfo.m_RootDirectory / "AppManagerState.json";
+
+		auto fRun = [&](TCVector<CStr> _Params) -> TCUnsafeFuture<CProcessLaunchActor::CSimpleLaunchResult>
+			{
+				co_return co_await AppManagerTestHelper.f_LaunchSimple(AppManagerInfo.m_RootDirectory / "AppManager", _Params, AppManagerInfo.m_RootDirectory)
+					.f_Timeout(gs_Timeout, "Timed out running a command")
+				;
+			}
+		;
+
+		{
+			DMibTestPath("Commands Without Permission");
+
+			auto AllowedResult = co_await fRun({"--cancel-all-updates"});
+			DMibExpect(AllowedResult.m_ExitCode, ==, 0u);
+
+			CStr CommandLineHostID = co_await
+				(
+					g_Dispatch / [StateFile]() -> TCFuture<CStr>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						co_return CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(StateFile))["CommandLineHostID"].f_String();
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out reading state")
+			;
+
+			auto RemoveResult = co_await fRun({"--trust-permission-remove", "--host", CommandLineHostID, "AppManager/AppAll"});
+			DMibAssert(RemoveResult.m_ExitCode, ==, 0u);
+
+			auto DeniedResult = co_await fRun({"--cancel-all-updates"});
+			DMibExpect(DeniedResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(DeniedResult.f_GetCombinedOut().f_Find("Access denied") >= 0);
+
+			auto RemoveEnvironmentsResult = co_await fRun({"--trust-permission-remove", "--host", CommandLineHostID, "AppManager/EnvironmentAll"});
+			DMibAssert(RemoveEnvironmentsResult.m_ExitCode, ==, 0u);
+
+			auto DeniedShellResult = co_await fRun({"--environment-bash", "--name", "MountEnv"});
+			DMibExpect(DeniedShellResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(DeniedShellResult.f_GetCombinedOut().f_Find("Access denied") >= 0);
+		}
+
+		co_return {};
+	};
+
 	DMibTestSuite("Child Update Waits For Its Parent") -> TCFuture<void>
 	{
 		CAppManagerTestHelper::EOption Options

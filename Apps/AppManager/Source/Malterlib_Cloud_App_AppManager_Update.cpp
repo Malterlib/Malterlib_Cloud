@@ -42,6 +42,26 @@ namespace NMib::NCloud::NAppManager
 
 	TCFuture<uint32> CAppManagerActor::fp_CommandLine_CancelAllUpdates(CEJsonSorted const _Params, NStorage::TCSharedPointer<CCommandLineControl> _pCommandLine)
 	{
+		auto CallingHostInfo = fg_GetCallingHostInfo();
+		auto Auditor = f_Auditor({}, CallingHostInfo);
+
+		// The command affects every application, so access to a single one is not enough
+		TCMap<CStr, TCVector<CPermissionQuery>> Permissions;
+		Permissions["Command"] = {{"AppManager/CommandAll", "AppManager/Command/ApplicationUpdate"}};
+		Permissions["App"] = {{"AppManager/AppAll"}};
+
+		auto HasPermissions = co_await
+			(
+				mp_Permissions.f_HasPermissions("Cancel all updates in AppManager", Permissions, CallingHostInfo) % "Permission denied cancelling all updates" % Auditor
+			)
+		;
+
+		if (!HasPermissions["Command"])
+			co_return Auditor.f_AccessDenied("(Cancel all updates, command)", Permissions["Command"]);
+
+		if (!HasPermissions["App"])
+			co_return Auditor.f_AccessDenied("(Cancel all updates, all applications)", Permissions["App"]);
+
 		for (auto &pUpdateWeak : mp_RunningUpdates)
 		{
 			auto pUpdate = pUpdateWeak.f_Lock();
@@ -54,6 +74,8 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		fp_OnAppUpdateInfoChange();
+
+		Auditor.f_Info("Requested cancellation of all updates");
 
 		co_return {};
 	}
