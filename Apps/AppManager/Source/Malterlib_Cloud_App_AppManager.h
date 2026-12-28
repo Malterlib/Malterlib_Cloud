@@ -1210,6 +1210,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> fp_RemoveKnownHost(CKnownHostRemoval _Removal);
 		bool fp_HasKnownHost(CKnownHostRemoval const &_Removal) const;
 		void fp_SendInitialInfoToRemoteAppManager(CRemoteAppManager &_AppManager);
+		bool fp_IsCoordinatingAppManager(CRemoteAppManager const &_AppManager) const;
 		void fp_OnAppUpdateInfoChange(TCSharedPointer<CApplication> const &_pApplication);
 		void fp_OnAppUpdateInfoChange();
 		void fp_SendAppToRemoteAppManagers(TCSharedPointer<CApplication> const &_pApplication);
@@ -1367,6 +1368,7 @@ namespace NMib::NCloud::NAppManager
 
 		TCMap<CStr, CRemoteAppManager> mp_RemoteAppManagerState;
 		TCAVLTree<&CRemoteAppManager::m_ByActorLink, CRemoteAppManager::CCompareActor> mp_RemoteAppManagerStateByActor;
+		umint mp_iLastCoordinationSubscription = 0; /// Unique across hosts, since the state of a host can be removed and created again
 		TCMap<CRemoteApplicationKey, TCSet<CStr>> mp_KnownRemoteApplications;
 		TCSet<TCSharedPointerSupportWeak<COnAppUpdateInfoChange>> mp_OnAppUpdateInfoChange;
 

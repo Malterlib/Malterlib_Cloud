@@ -42,6 +42,10 @@ namespace NMib::NCloud::NAppManager
 					mp_RemoteAppManagerStateByActor.f_Insert(RemoteActor);
 					RemoteActor.m_bInitialStateReceived = false;
 
+					// It can have subscribed before it was trusted
+					if (RemoteActor.m_fOnChange && fp_IsCoordinatingAppManager(RemoteActor))
+						fp_SendInitialInfoToRemoteAppManager(RemoteActor);
+
 					co_await fp_NewRemoteAppManager(RemoteActor.f_GetHostID(), RemoteActor.m_Actor);
 
 					co_return {};
@@ -52,7 +56,18 @@ namespace NMib::NCloud::NAppManager
 					if (!pActor)
 						co_return {};
 					mp_RemoteAppManagerStateByActor.f_Remove(pActor);
-					mp_RemoteAppManagerState.f_Remove(pActor);
+
+					if (!pActor->m_fOnChange)
+					{
+						mp_RemoteAppManagerState.f_Remove(pActor);
+						co_return {};
+					}
+
+					// After a reconnect, the subscription can already belong to the actor that replaces this one
+					pActor->f_Clear();
+					pActor->m_bInitialStateReceived = false;
+					pActor->m_OnChangeSubscription.f_Clear();
+					pActor->m_Actor.f_Clear();
 
 					co_return {};
 				}
@@ -182,9 +197,12 @@ namespace NMib::NCloud::NAppManager
 
 		auto &RemoteAppManager = pThis->mp_RemoteAppManagerState[CallingHostID];
 		RemoteAppManager.m_fOnChange = fg_Move(_fOnChange);
-		umint SubscriptionSequence = ++RemoteAppManager.m_iOnChangeSubscriptionSequence;
+		umint SubscriptionSequence = ++pThis->mp_iLastCoordinationSubscription;
+		RemoteAppManager.m_iOnChangeSubscriptionSequence = SubscriptionSequence;
 
-		pThis->fp_SendInitialInfoToRemoteAppManager(RemoteAppManager);
+		// Applications and guests can call this too. A subscriber gets the applications when it is trusted as an AppManager that coordinates updates with this one.
+		if (pThis->fp_IsCoordinatingAppManager(RemoteAppManager))
+			pThis->fp_SendInitialInfoToRemoteAppManager(RemoteAppManager);
 
 		co_return g_ActorSubscription / [pThis, CallingHostID, SubscriptionSequence]() -> TCFuture<void>
 			{
@@ -192,7 +210,11 @@ namespace NMib::NCloud::NAppManager
 				if (!pRemoteAppManager || pRemoteAppManager->m_iOnChangeSubscriptionSequence != SubscriptionSequence)
 					co_return {};
 
-				co_await fg_Move(pRemoteAppManager->m_fOnChange).f_Destroy();
+				auto fOnChange = fg_Move(pRemoteAppManager->m_fOnChange);
+				if (!pRemoteAppManager->m_Actor)
+					pThis->mp_RemoteAppManagerState.f_Remove(pRemoteAppManager);
+
+				co_await fg_Move(fOnChange).f_Destroy();
 
 				co_return {};
 			}
@@ -204,7 +226,7 @@ namespace NMib::NCloud::NAppManager
 		auto pThis = m_pThis;
 
 		auto *pRemoteAppManager = pThis->mp_RemoteAppManagerState.f_FindEqual(fg_GetCallingHostID());
-		if (!pRemoteAppManager || !pRemoteAppManager->m_Actor)
+		if (!pRemoteAppManager || !pThis->fp_IsCoordinatingAppManager(*pRemoteAppManager))
 			co_return DMibErrorInstance("Only AppManagers that coordinate updates with this one can remove its known hosts");
 
 		co_await pThis->fp_RemoveKnownHost(CKnownHostRemoval{.m_Group = fg_Move(_Group), .m_Application = fg_Move(_Application), .m_HostID = fg_Move(_HostID)});
@@ -214,6 +236,10 @@ namespace NMib::NCloud::NAppManager
 
 	TCFuture<bool> CAppManagerActor::CAppManagerCoordinationInterfaceImplementation::f_HasKnownHost(CStr _Group, CStr _Application, CStr _HostID)
 	{
+		auto *pRemoteAppManager = m_pThis->mp_RemoteAppManagerState.f_FindEqual(fg_GetCallingHostID());
+		if (!pRemoteAppManager || !m_pThis->fp_IsCoordinatingAppManager(*pRemoteAppManager))
+			co_return DMibErrorInstance("Only AppManagers that coordinate updates with this one can ask for its known hosts");
+
 		co_return m_pThis->fp_HasKnownHost(CKnownHostRemoval{.m_Group = fg_Move(_Group), .m_Application = fg_Move(_Application), .m_HostID = fg_Move(_HostID)});
 	}
 
@@ -529,6 +555,12 @@ namespace NMib::NCloud::NAppManager
 		fp_SaveStateDatabase() > fg_LogError("Malterlib/Cloud/AppManager", "Failed to save known hosts");
 	}
 
+	// The state of a remote AppManager can keep its actor for a while after the trust was removed, so ask the subscription
+	bool CAppManagerActor::fp_IsCoordinatingAppManager(CRemoteAppManager const &_AppManager) const
+	{
+		return _AppManager.m_Actor && mp_RemoteAppManagers.m_Actors.f_FindEqual(_AppManager.m_Actor);
+	}
+
 	void CAppManagerActor::fp_BroadcastRemoteAppChange(CAppManagerCoordinationInterface::CAppChange &&_Change)
 	{
 		TCVector<CAppManagerCoordinationInterface::CAppChange> Changes;
@@ -541,7 +573,7 @@ namespace NMib::NCloud::NAppManager
 	{
 		for (auto &RemoteAppManager : mp_RemoteAppManagerState)
 		{
-			if (!RemoteAppManager.m_fOnChange)
+			if (!RemoteAppManager.m_fOnChange || !fp_IsCoordinatingAppManager(RemoteAppManager))
 				continue;
 			RemoteAppManager.m_fOnChange(_Changes, false).f_DiscardResult();
 		}
