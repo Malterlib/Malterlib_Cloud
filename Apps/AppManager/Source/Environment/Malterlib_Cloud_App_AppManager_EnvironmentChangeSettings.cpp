@@ -139,6 +139,10 @@ namespace NMib::NCloud::NAppManager
 		if (_ChangedSettings & EEnvironmentSetting_Type)
 			return "Remove and add the environment to change its type";
 
+		// The start can already have taken the earlier mounts, which the checks that protect encrypted storage would no longer see
+		if ((_ChangedSettings & EEnvironmentSetting_ContainerExtraMounts) && _Environment.m_bStarting)
+			return "Wait until the environment has started, or stop it, before changing its mounts";
+
 		// A stopped container can still exist in its original runtime. Keep that runtime until the container has been removed.
 		if ((_ChangedSettings & EEnvironmentSetting_ContainerRuntime) && !_Environment.m_InstanceState.m_ContainerFingerprint.f_IsEmpty())
 			return "The container of the environment exists. Remove and add the environment to change its container runtime.";

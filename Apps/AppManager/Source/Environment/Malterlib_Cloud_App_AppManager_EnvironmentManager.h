@@ -51,6 +51,7 @@ namespace NMib::NCloud::NAppManager
 		TCFuture<void> f_CheckApplicationDirectoryOwners(CStr _Application);
 		CStr f_CheckEnvironmentApplicationAccount(CStr const &_Application, CApplicationSettings const &_NewSettings);
 		CStr f_FindEnvironmentStoringDataInApplication(CStr const &_Application);
+		CStr f_FindEnvironmentMountingEncryptedStorage(CApplication const &_Application);
 		TCFuture<void> f_ReleaseNewEncryptedStorage(TCSharedPointer<CApplication> _pApplication);
 		TCFuture<CStr> f_GetContainerID(TCSharedPointer<CEnvironment> _pEnvironment);
 		bool f_EnvironmentStorageReady(CEnvironment const &_Environment, CStr &o_Error, CAppManagerInterface::EStatusSeverity &o_Severity);

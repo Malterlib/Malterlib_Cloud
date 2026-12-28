@@ -3834,6 +3834,45 @@ void CAppManager_General_Tests::f_DoTests()
 			DMibExpectTrue(DeniedShellResult.f_GetCombinedOut().f_Find("Access denied") >= 0);
 		}
 
+		{
+			DMibTestPath("Remove Encrypted Storage That A Container Mounts");
+
+			co_await AppManagerTestHelper.f_StopAppManager(AppManagerInfo.f_GetHostID());
+
+			// Neither encryption nor a container runtime is available everywhere, and the refusal needs only the settings
+			co_await
+				(
+					g_Dispatch / [StateFile, MountPath = AppManagerInfo.m_RootDirectory + "/./App/"]() -> TCFuture<void>
+					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
+						CEJsonSorted State = CEJsonSorted::fs_FromString(CFile::fs_ReadStringFromFile(StateFile));
+						State["Applications"]["TestApp"]["EncryptionStorage"] = "/dev/null";
+
+						auto &Environment = State["Environments"]["MountEnv"];
+						Environment["Type"] = "Container";
+						Environment["ContainerImage"] = "ubuntu:24.04";
+						Environment["AutoStart"] = false;
+						Environment["ContainerExtraMounts"][MountPath] = "/Data";
+
+						CFile::fs_WriteStringToFile(StateFile, State.f_ToString());
+						co_return {};
+					}
+				)
+				.f_Timeout(gs_Timeout, "Timed out changing state")
+			;
+
+			co_await AppManagerTestHelper.f_StartAppManager(AppManagerInfo.f_GetHostID());
+
+			auto RemoveResult = co_await fRun({"--application-remove", "TestApp"});
+			DMibExpect(RemoveResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(RemoveResult.f_GetCombinedOut().f_Find("because environment 'MountEnv' mounts its encrypted storage") >= 0);
+
+			auto ForcedResult = co_await fRun({"--application-remove", "--force", "TestApp"});
+			DMibExpect(ForcedResult.m_ExitCode, !=, 0u);
+			DMibExpectTrue(ForcedResult.f_GetCombinedOut().f_Find("because environment 'MountEnv' mounts its encrypted storage") >= 0);
+		}
+
 		co_return {};
 	};
 

@@ -33,6 +33,29 @@ namespace NMib::NCloud::NAppManager
 		return {};
 	}
 
+	// After the removal of an application with encrypted storage, nothing keeps a container from starting with the empty mount point and writing there
+	CStr CAppManagerActor::CEnvironmentManager::f_FindEnvironmentMountingEncryptedStorage(CApplication const &_Application)
+	{
+		if (_Application.m_Settings.m_EncryptionStorage.f_IsEmpty())
+			return {};
+
+		CStr Directory = _Application.f_GetDirectory();
+		for (auto &pEnvironment : m_Environments)
+		{
+			auto &Settings = pEnvironment->m_Settings;
+			if (!Settings.f_Traits().m_bReportsMounts)
+				continue;
+
+			for (auto &Mount : Settings.m_ContainerExtraMounts)
+			{
+				if (fg_AppManager_PathsOverlap(Settings.m_ContainerExtraMounts.fs_GetKey(Mount), Directory))
+					return pEnvironment->m_Name;
+			}
+		}
+
+		return {};
+	}
+
 	// AppManager works in the storage of an environment with its own privileges. Refuse an application account that could rename that storage or
 	// replace the files of the agent, including through a parent directory.
 	CStr CAppManagerActor::CEnvironmentManager::f_CheckEnvironmentApplicationAccount(CStr const &_Application, CApplicationSettings const &_NewSettings)
@@ -367,9 +390,9 @@ namespace NMib::NCloud::NAppManager
 
 	bool fg_AppManager_PathsOverlap(CStr const &_Left, CStr const &_Right)
 	{
-		// Compare path strings after trimming trailing slashes, without resolving filesystem aliases.
-		CStr Left = _Left.f_TrimRight("/");
-		CStr Right = _Right.f_TrimRight("/");
+		// Compare normalized path strings, without resolving filesystem aliases
+		CStr Left = fg_NormalizePath(_Left);
+		CStr Right = fg_NormalizePath(_Right);
 
 		return Left == Right || Left.f_StartsWith(Right + "/") || Right.f_StartsWith(Left + "/");
 	}

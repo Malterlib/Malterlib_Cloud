@@ -39,6 +39,20 @@ namespace NMib::NCloud::NAppManager
 		if (CStr Environment = pThis->mp_pEnvironmentManager->f_FindEnvironmentStoringDataInApplication(_Name); !Environment.f_IsEmpty())
 			co_return Auditor.f_Exception(fg_Format("Cannot remove application '{}' because environment '{}' stores its data inside it", _Name, Environment));
 
+		if (CStr Environment = pThis->mp_pEnvironmentManager->f_FindEnvironmentMountingEncryptedStorage(**pApplication); !Environment.f_IsEmpty())
+		{
+			co_return Auditor.f_Exception
+				(
+					fg_Format
+					(
+						"Cannot remove application '{}' because environment '{}' mounts its encrypted storage. Change --container-extra-mounts of the environment first."
+						, _Name
+						, Environment
+					)
+				)
+			;
+		}
+
 		auto pApplicationPtr = *pApplication;
 
 		TCSharedPointer<CEnvironment> pStopEnvironmentAfterRemoval;
@@ -228,6 +242,20 @@ namespace NMib::NCloud::NAppManager
 		// Recheck that the application does not hold environment storage because a new environment can select it during the stop.
 		if (CStr Environment = pThis->mp_pEnvironmentManager->f_FindEnvironmentStoringDataInApplication(_Name); !Environment.f_IsEmpty())
 			co_return Auditor.f_Exception(fg_Format("Cannot remove application '{}' because environment '{}' stores its data inside it", _Name, Environment));
+
+		if (CStr Environment = pThis->mp_pEnvironmentManager->f_FindEnvironmentMountingEncryptedStorage(*pApplicationPtr); !Environment.f_IsEmpty())
+		{
+			co_return Auditor.f_Exception
+				(
+					fg_Format
+					(
+						"Cannot remove application '{}' because environment '{}' mounts its encrypted storage. Change --container-extra-mounts of the environment first."
+						, _Name
+						, Environment
+					)
+				)
+			;
+		}
 
 		auto pRemoteStorageEnvironment = pThis->mp_pEnvironmentManager->f_ApplicationRemoteStorageEnvironment(*pApplicationPtr);
 
