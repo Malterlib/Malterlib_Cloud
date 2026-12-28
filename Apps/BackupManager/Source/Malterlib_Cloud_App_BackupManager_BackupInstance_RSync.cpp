@@ -354,12 +354,38 @@ namespace NMib::NCloud::NBackupManager
 			{
 				bUseOld = !bNewExists;
 				RSyncContext.m_SourceFile.f_Open(bNewExists ? _FileName : _OldFileName, EFileOpen_Read | EFileOpen_ShareAll);
-				RSyncContext.m_pClient = fg_Construct(RSyncContext.m_SourceFile, RSyncContext.m_File, 256, 4 * 1024 * 1024, 8 * 1024 * 1024, mcp_QueueSize, nullptr, RSyncFlags);
+				RSyncContext.m_pClient = fg_Construct
+					(
+						RSyncContext.m_SourceFile
+						, RSyncContext.m_File
+						, 256
+						, 4 * 1024 * 1024
+						, 8 * 1024 * 1024
+						, mcp_QueueSize
+						, nullptr
+						, RSyncFlags
+						, _FileLength
+						, CActorDistributionManager::mc_MaxMessageSize - CActorDistributionManager::mc_RemoteCallOverhead
+					)
+				;
 			}
 			else
 			{
 				RSyncContext.m_TempFile.f_Open(_TempFileName, EFileOpen_Read | EFileOpen_Write | EFileOpen_DontTruncate | EFileOpen_ShareAll);
-				RSyncContext.m_pClient = fg_Construct(RSyncContext.m_File, RSyncContext.m_File, 256, 4 * 1024 * 1024, 8 * 1024 * 1024, mcp_QueueSize, &RSyncContext.m_TempFile, RSyncFlags);
+				RSyncContext.m_pClient = fg_Construct
+					(
+						RSyncContext.m_File
+						, RSyncContext.m_File
+						, 256
+						, 4 * 1024 * 1024
+						, 8 * 1024 * 1024
+						, mcp_QueueSize
+						, &RSyncContext.m_TempFile
+						, RSyncFlags
+						, _FileLength
+						, CActorDistributionManager::mc_MaxMessageSize - CActorDistributionManager::mc_RemoteCallOverhead
+					)
+				;
 			}
 
 			DMibLogWithCategory
