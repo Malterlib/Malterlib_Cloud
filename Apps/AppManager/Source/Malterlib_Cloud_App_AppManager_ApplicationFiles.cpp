@@ -160,6 +160,81 @@ namespace NMib::NCloud
 	}
 #endif
 
+	namespace
+	{
+		// The application directory itself can be a link that the administrator made.
+		NStr::CStr fg_ResolveApplicationDirectory(NStr::CStr const &_Directory)
+		{
+			using namespace NMib::NStr;
+
+#ifdef DPlatformFamily_Windows
+			if (!NMib::NFile::CFile::fs_FileExists(_Directory, NMib::NFile::EFileAttrib_Link))
+				return _Directory;
+
+			HANDLE pDirectory = CreateFileW
+				(
+					NMib::NFile::NPlatform::fg_ConvertToWindowsPathLocal(_Directory)
+					, FILE_READ_ATTRIBUTES
+					, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+					, nullptr
+					, OPEN_EXISTING
+					, FILE_FLAG_BACKUP_SEMANTICS
+					, nullptr
+				)
+			;
+			DWORD Error = pDirectory == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+			auto Cleanup = g_OnScopeExit / [&]
+				{
+					if (pDirectory != INVALID_HANDLE_VALUE)
+						CloseHandle(pDirectory);
+				}
+			;
+
+			auto fGetPath = [&](DWORD _VolumeName) -> CStr
+				{
+					constexpr DWORD c_MaxPath = NMib::NFile::NPlatform::gc_MaxWindowsPath;
+					CWStr Path;
+					DWORD nCharacters = GetFinalPathNameByHandleW(pDirectory, Path.f_GetStr(c_MaxPath), c_MaxPath, _VolumeName);
+					if (!nCharacters || nCharacters >= c_MaxPath)
+					{
+						Error = GetLastError();
+						return {};
+					}
+
+					Path.f_SetStrLen(nCharacters);
+
+					return Path;
+				}
+			;
+
+			CStr Resolved;
+			if (!Error)
+			{
+				Resolved = NMib::NFile::NPlatform::fg_ConvertFromWindowsPath(fGetPath(VOLUME_NAME_DOS));
+
+				// A volume that is mounted in the directory and has no drive letter can only be named by itself.
+				if (Resolved.f_IsEmpty() || NMib::NFile::CFile::fs_FileExists(Resolved, NMib::NFile::EFileAttrib_Link))
+					Resolved = fGetPath(VOLUME_NAME_GUID).f_ReplaceChar('\\', '/').f_Replace("//?/", "//./").f_TrimRight("/");
+			}
+
+			if (Resolved.f_IsEmpty())
+				DMibError("Could not resolve the application directory '{}': {}"_f << _Directory << NMib::NPlatform::fg_Win32_GetLastErrorStr(Error));
+
+			return Resolved;
+#else
+			// Keep realpath resolution because a linked component can affect how a later .. resolves.
+			ch8 *pResolved = realpath(_Directory.f_GetStr(), nullptr);
+			if (!pResolved)
+				DMibError(NMib::NPlatform::fg_FormatErrno(CStr::CFormat("realpath('{}') when resolving the application directory") << _Directory, errno));
+
+			CStr Resolved = pResolved;
+			free(pResolved);
+
+			return Resolved;
+#endif
+		}
+	}
+
 	// Empty ownership names preserve the corresponding owner or group. If a child application's directory is a link, change the link itself.
 	void fg_AppManager_SetApplicationDirectoryOwners
 		(
@@ -186,20 +261,7 @@ namespace NMib::NCloud
 			Prefix = _Directory.f_Extract(_LinkDirectory.f_GetLen() + 1);
 		}
 
-#ifdef DPlatformFamily_Windows
-		CStr const &Directory = _LinkDirectory;
-#else
-		// Keep realpath resolution because a linked component can affect how a later .. resolves.
-		CStr Directory;
-		{
-			ch8 *pResolved = realpath(_LinkDirectory.f_GetStr(), nullptr);
-			if (!pResolved)
-				DMibError(NMib::NPlatform::fg_FormatErrno(CStr::CFormat("realpath('{}') when resolving the application directory") << _LinkDirectory, errno));
-
-			Directory = pResolved;
-			free(pResolved);
-		}
-#endif
+		CStr Directory = fg_ResolveApplicationDirectory(_LinkDirectory);
 
 		auto fCheckAbort = [&]
 			{
@@ -235,25 +297,11 @@ namespace NMib::NCloud
 			fCheckAbort();
 
 #ifdef DPlatformFamily_Windows
-			// CFileBeneath has no implementation for Windows. The application directory itself can be a link that the administrator made. The owner
-			// of another link could replace it, so links below keep their owner.
-			if (Path.f_IsEmpty())
-			{
-				if (!_User.f_IsEmpty())
-					CFile::fs_SetOwner(Directory, _User);
-				if (!_Group.f_IsEmpty())
-					CFile::fs_SetGroup(Directory, _Group);
-			}
-			else if (CStr FullPath = Directory / Path; !CFile::fs_FileExists(FullPath, EFileAttrib_Link))
-			{
-				if (!_User.f_IsEmpty())
-					CFile::fs_SetOwnerOnLink(FullPath, _User);
-				if (!_Group.f_IsEmpty())
-					CFile::fs_SetGroupOnLink(FullPath, _Group);
-			}
-#else
-			CFileBeneath::fs_SetOwnerAndGroup(Directory, Path, _User, _Group);
+			// The owner of a link can change where it points, so links below the application directory keep their owner.
+			if (CFileBeneath::fs_GetType(Directory, Path) == EFileBeneathType::mc_Other)
+				continue;
 #endif
+			CFileBeneath::fs_SetOwnerAndGroup(Directory, Path, _User, _Group);
 		}
 	}
 

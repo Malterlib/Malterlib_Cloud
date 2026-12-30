@@ -306,9 +306,8 @@ namespace NMib::NCloud::NAppManager
 		co_return fg_Move(Files);
 	}
 
-	// Delete an archive's staging directory. This call blocks on file I/O. On POSIX, make extracted directories writable for cleanup and
-	// stop at the next entry on cancellation. On Windows, recursive deletion runs in one
-	// call.
+	// Delete an archive's staging directory. This call blocks on file I/O and stops at the next entry on cancellation. On POSIX, make
+	// extracted directories writable for cleanup.
 	void CAppManagerActor::fsp_CleanUpArchiveUnpack(CStr const &_UnpackRoot, CStr const &_UnpackName, NAtomic::TCAtomic<bool> const *_pAbort)
 	{
 		CStr UnpackDirectory = _UnpackRoot / _UnpackName;
@@ -320,9 +319,6 @@ namespace NMib::NCloud::NAppManager
 
 			if (CFile::fs_FileExists(UnpackDirectory, EFileAttrib_Directory | EFileAttrib_File | EFileAttrib_Link))
 			{
-#ifdef DPlatformFamily_Windows
-				CFile::fs_DeleteDirectoryRecursive(UnpackDirectory);
-#else
 				auto fCheckAbort = [&]
 					{
 						if (_pAbort->f_Load(NAtomic::gc_MemoryOrder_Relaxed))
@@ -331,7 +327,6 @@ namespace NMib::NCloud::NAppManager
 				;
 
 				CFileBeneath::fs_DeleteRecursive(_UnpackRoot, _UnpackName, fCheckAbort);
-#endif
 			}
 
 			if (CFile::fs_FileExists(_UnpackRoot) && CFile::fs_FindFiles(_UnpackRoot / "*", EFileAttrib_File | EFileAttrib_Directory).f_IsEmpty())
