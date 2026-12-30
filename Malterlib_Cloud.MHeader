@@ -777,6 +777,11 @@ Property
 			!MalterlibCloud_VersionUploadToolName undefined
 		}
 	}
+
+	MalterlibCodeSigning_Executable MalterlibCloud_CloudClientExecutable
+	{
+		!!MalterlibCodeSigning_Executable undefined
+	}
 }
 
 // Copy temp
