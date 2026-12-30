@@ -45,6 +45,8 @@ namespace
 		umint m_nPackets = 0;
 		bool m_bHoldAfterFirstData = false;
 		bool m_bDataSent = false;
+
+		umint m_nSwapPackets = 0; // The replies to this many packets after the first are delivered in pairs, the later one first.
 	};
 
 	struct CBackupManagerServerRSync_Tests : public NMib::NTest::CTest
@@ -170,6 +172,28 @@ namespace
 									)
 								;
 
+								if (_pSender->m_nPackets > 1 && _pSender->m_nPackets <= _pSender->m_nSwapPackets + 1)
+								{
+									if (_pSender->m_HeldPackets.f_IsEmpty())
+									{
+										TCPromiseFuturePair<CIOByteVector> Held;
+										_pSender->m_HeldPackets.f_Insert(fg_Move(Held.m_Promise));
+										co_await fg_Move(Held.m_Future);
+										co_return fg_Move(ToSend);
+									}
+
+									// The call runs after this reply has been sent.
+									(
+										g_Dispatch(fg_CurrentActor()) / [Held = _pSender->m_HeldPackets.f_PopBack()]
+										{
+											Held.f_SetResult(CIOByteVector{});
+										}
+									)
+									.f_DiscardResult();
+
+									co_return fg_Move(ToSend);
+								}
+
 								// Use the first reply of at least 1 MiB as the cutoff. When the destination exists, the reply carries source
 								// checksums that let the receiver reuse matching data from the destination. The test can release the next reply to let some data reach the staging file.
 								if (_pSender->m_bHoldAfterFirstData)
@@ -220,6 +244,20 @@ namespace
 
 				CStr Committed = RootDirectory / "Backups/Test/Sync_TestID/Files/Completed.bin";
 				DMibExpectTrue(CFile::fs_ReadFile(Committed) == CFile::fs_ReadFile(SourcePath));
+			}
+
+			{
+				DMibTestPath("Replies In Another Order");
+
+				TCSharedPointer<CRSyncSender> pSender = fg_Construct();
+				pSender->m_nSwapPackets = 10; // The source needs 20 packets of 1 MiB.
+				auto Subscription = co_await fStartRSync("Swapped.bin", pSender).f_Timeout(g_Timeout, "Timed out starting rsync");
+				co_await pSender->m_TransferEnded.f_Future().f_Timeout(g_Timeout, "Timed out waiting for the rsync to complete");
+
+				auto DestroyResult = co_await Subscription->f_Destroy().f_Wrap();
+				DMibExpectTrue(DestroyResult);
+				DMibExpect(pSender->m_nPackets, >, 11);
+				DMibExpectTrue(CFile::fs_ReadFile(RootDirectory / "Backups/Test/Sync_TestID/Files/Swapped.bin") == CFile::fs_ReadFile(SourcePath));
 			}
 
 			{

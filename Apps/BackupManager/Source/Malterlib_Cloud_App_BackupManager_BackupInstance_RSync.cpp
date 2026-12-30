@@ -87,7 +87,8 @@ namespace NMib::NCloud::NBackupManager
 			{
 				_Context.m_BytesTransferredOut += ToSendToServer.f_GetLen();
 
-				_Context.m_fRunProtocol(fg_Move(ToSendToServer)) > [this, SyncID = _Context.f_GetSyncID()](TCAsyncResult<CIOByteVector> &&_ServerPacket)
+				_Context.m_fRunProtocol(fg_Move(ToSendToServer)) > [this, SyncID = _Context.f_GetSyncID(), iRequest = _Context.m_ReplyQueue.f_AddRequest()]
+					(TCAsyncResult<CIOByteVector> &&_ServerPacket)
 					{
 						auto pContext = m_RSyncContexts.f_FindEqual(SyncID);
 						if (!pContext)
@@ -104,7 +105,17 @@ namespace NMib::NCloud::NBackupManager
 							return;
 						}
 
-						f_RunRSyncProtocol(*pContext, fg_Move(*_ServerPacket));
+						pContext->m_ReplyQueue.f_AddReply(iRequest, fg_Move(*_ServerPacket));
+						while (pContext)
+						{
+							auto Reply = pContext->m_ReplyQueue.f_TakeReply();
+							if (!Reply)
+								break;
+
+							f_RunRSyncProtocol(*pContext, fg_Move(*Reply));
+
+							pContext = m_RSyncContexts.f_FindEqual(SyncID); // A failed transfer discards its context.
+						}
 					}
 				;
 			}

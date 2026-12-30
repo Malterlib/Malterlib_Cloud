@@ -25,6 +25,7 @@ namespace NMib::NCloud::NBackupManager
 			TCBinaryStreamFile<> m_TempFile;
 
 			TCUniquePointer<CRSyncClient> m_pClient;
+			CRSyncReplyQueue m_ReplyQueue;
 
 			FRunRSyncProtocol m_fRunProtocol;
 
