@@ -456,8 +456,11 @@ namespace NMib::NCloud::NSecretsManager
 					This.mp_Uploads.f_Remove(NewFileName);
 				}
 			)
-			/ [CheckResultFuture = fg_Move(CheckResultPromise.m_Future), AllowDestroy = g_AllowWrongThreadDestroy]() mutable -> TCFuture<void>
+			/ [CheckResultFuture = fg_Move(CheckResultPromise.m_Future), Auditor, AllowDestroy = g_AllowWrongThreadDestroy]() mutable -> TCFuture<void>
 			{
+				if (!CheckResultFuture.f_IsValid())
+					co_return Auditor.f_Exception("Each upload can return its result only once");
+
 				co_return co_await fg_Move(CheckResultFuture);
 			}
 		;

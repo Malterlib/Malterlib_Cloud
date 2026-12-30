@@ -2072,6 +2072,30 @@ void CSecretsManager_Tests::fp_DoGeneralTests()
 			}
 
 			{
+				DMibTestPath("Upload result requested twice");
+
+				auto DirectorySyncSend = Dependencies.m_DistributionManager->f_ConstructActor<CDirectorySyncSend>(CDirectorySyncSend::CConfig(CFile::fs_AppendPath(RootDirectory, File2)));
+				TCDistributedActorInterfaceWithID<CDirectorySyncClient> SyncInterface
+					{
+						DirectorySyncSend->f_ShareInterface<CDirectorySyncClient>()
+						, g_ActorSubscription / []
+						{
+						}
+					}
+				;
+
+				auto fGetResult = SecretsManager.f_CallActor(&CSecretsManager::f_UploadFile)(fg_TempCopy(ID), File2, fg_Move(SyncInterface)).f_CallSync(RunLoopHelper.m_pRunLoop, gs_Timeout);
+				DMibExpectNoException(fGetResult().f_CallSync(RunLoopHelper.m_pRunLoop, gs_Timeout));
+				DMibExpectException(fGetResult().f_CallSync(RunLoopHelper.m_pRunLoop, gs_Timeout), DMibErrorInstance("Each upload can return its result only once"));
+
+				fg_Move(fGetResult).f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, gs_Timeout);
+				fg_Move(DirectorySyncSend).f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, gs_Timeout);
+
+				fSetProperties(ID.m_Folder, ID.m_Name, CSecretsManager::CSecretProperties{}.f_SetSecret(fg_TempCopy(StringSecret)));
+				fSyncFileOperations("SyncFileOperations").f_CallSync(RunLoopHelper.m_pRunLoop, gs_Timeout);
+			}
+
+			{
 				CActorSubscription Subscription;
 				fUpload(ID, File2, RootDirectory, Subscription).f_CallSync(RunLoopHelper.m_pRunLoop, gs_Timeout);
 				DMibTestPath("Secret removed during download");
