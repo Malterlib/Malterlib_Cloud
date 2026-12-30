@@ -532,6 +532,9 @@ namespace NMib::NCloud
 			if (!NFile::CFile::fs_IsSafeRelativePath(RemoteFile.m_FilePath, Error))
 				co_return DMibErrorInstance("File path cannot {}"_f << Error);
 
+			if (RemoteFile.m_FilePath.f_IsEmpty() && (RemoteFile.m_FileAttributes & EFileAttrib_Link))
+				co_return DMibErrorInstance("An incoming link cannot replace the transfer root");
+
 			CStr FilePath = Internal.m_RootDirectory / RemoteFile.m_FilePath;
 
 			auto Attributes = RemoteFile.m_FileAttributes;
@@ -555,6 +558,8 @@ namespace NMib::NCloud
 								pResumeFileInfo
 								, pBlockingJobs = Internal.m_pBlockingJobs
 								, FilePath
+								, RootDirectory = Internal.m_RootDirectory
+								, RelativePath = RemoteFile.m_FilePath
 								, _Flags
 								, ExpectedLen = RemoteFile.m_FileSize
 								, Attributes
@@ -567,6 +572,14 @@ namespace NMib::NCloud
 								auto CaptureScope = co_await g_CaptureExceptions;
 
 								fg_CheckCancelled(*pBlockingJobs);
+
+								// A file or link can replace a link at its own path. A directory would follow it.
+								bool bReplacesLink = (FileAttributes & EFileAttrib_Link) || (FileAttributes & (EFileAttrib_File | EFileAttrib_Directory)) == EFileAttrib_File;
+								for (CStr Path = bReplacesLink ? CFile::fs_GetPath(RelativePath) : RelativePath; !Path.f_IsEmpty(); Path = CFile::fs_GetPath(Path))
+								{
+									if (CFile::fs_FileExists(RootDirectory / Path, EFileAttrib_Link))
+										co_return DMibErrorInstance("Cannot receive '{}' through link '{}'"_f << RelativePath << Path);
+								}
 
 								CFile::fs_CreateDirectory(CFile::fs_GetPath(FilePath));
 
