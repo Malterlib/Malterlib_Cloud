@@ -151,6 +151,7 @@ namespace NMib::NCloud
 			, NAtomic::TCAtomic<bool> const *_pAbort = nullptr
 		)
 	;
+	NStr::CStr fg_AppManager_UntrustedDirectoryOwner(NStr::CStr const &_Directory);
 	bool fg_AppManager_ApplicationFileNeedsOwners(NStr::CStr const &_Path, NStr::CStr const &_User, NStr::CStr const &_Group);
 	NStr::CStr fg_AppManager_LowPortExecutablePath(NStr::CStr const &_Directory, NStr::CStr const &_Executable);
 #ifdef DPlatformFamily_Linux

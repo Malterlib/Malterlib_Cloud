@@ -216,7 +216,6 @@ namespace NMib::NCloud::NAppManager
 	// An application without an account can still have a directory that belongs to the account it had before
 	TCFuture<void> CAppManagerActor::CEnvironmentManager::f_CheckApplicationDirectoryOwners(CStr _Application)
 	{
-#ifndef DPlatformFamily_Windows
 		TCVector<CStr> Directories;
 		if (auto *pApplication = mp_pThis->mp_Applications.f_FindEqual(_Application))
 		{
@@ -233,29 +232,33 @@ namespace NMib::NCloud::NAppManager
 			(
 				g_Dispatch(BlockingActorCheckout) / [Directories = fg_Move(Directories)]
 				{
-					CStr User = NSys::fg_UserManagement_GetProcessEffectiveUserName();
 					for (auto &Directory : Directories)
 					{
 						if (!CFile::fs_FileExists(Directory, EFileAttrib_Directory))
 							continue;
 
-						CStr Owner = CFile::fs_GetOwner(Directory); // An application account gets the target of a linked directory
-						if (Owner != User && Owner != "root")
-						{
-							DMibError
-								(
-									"Environments cannot use the directory '{}', which belongs to '{}', since that account could redirect files AppManager uses. Change its owner to '{}'."_f
-									<< Directory
-									<< Owner
-									<< User
-								)
-							;
-						}
+						CStr Owner = fg_AppManager_UntrustedDirectoryOwner(Directory);
+						if (Owner.f_IsEmpty())
+							continue;
+
+#ifdef DPlatformFamily_Windows
+						// The name of Administrators depends on the language of Windows. A former owner can keep access that was granted to it.
+						CStr Correction = "Change its owner to 'S-1-5-32-544' and remove all access of '{}' to it."_f << Owner;
+#else
+						CStr Correction = "Change its owner to '{}'."_f << NSys::fg_UserManagement_GetProcessEffectiveUserName();
+#endif
+						DMibError
+							(
+								"Environments cannot use the directory '{}', which belongs to '{}', since that account could redirect files AppManager uses. {}"_f
+								<< Directory
+								<< Owner
+								<< Correction
+							)
+						;
 					}
 				}
 			)
 		;
-#endif
 
 		co_return {};
 	}

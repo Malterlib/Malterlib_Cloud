@@ -7,6 +7,7 @@
 
 #ifdef DPlatformFamily_Windows
 #	include <Windows.h>
+#	include <AclAPI.h>
 #	include <Mib/Core/PlatformSpecific/WindowsError>
 #	include <Mib/Core/PlatformSpecific/WindowsFilePath>
 #else
@@ -303,6 +304,71 @@ namespace NMib::NCloud
 #endif
 			CFileBeneath::fs_SetOwnerAndGroup(Directory, Path, _User, _Group);
 		}
+	}
+
+	// Returns the owner of a directory if that account could redirect files the AppManager uses there, and an empty string if it is the account of
+	// the AppManager or one that controls the system anyway. Follows links, as an application account gets the target of a linked directory.
+	NStr::CStr fg_AppManager_UntrustedDirectoryOwner(NStr::CStr const &_Directory)
+	{
+		using namespace NMib::NStr;
+
+#ifdef DPlatformFamily_Windows
+		HANDLE pDirectory = CreateFileW
+			(
+				NMib::NFile::NPlatform::fg_ConvertToWindowsPathLocal(_Directory)
+				, READ_CONTROL
+				, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+				, nullptr
+				, OPEN_EXISTING
+				, FILE_FLAG_BACKUP_SEMANTICS
+				, nullptr
+			)
+		;
+		HANDLE pToken = nullptr;
+		PSECURITY_DESCRIPTOR pDescriptor = nullptr;
+		DWORD Error = pDirectory == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+		auto Cleanup = g_OnScopeExit / [&]
+			{
+				if (pDescriptor)
+					LocalFree(pDescriptor);
+				if (pToken)
+					CloseHandle(pToken);
+				if (pDirectory != INVALID_HANDLE_VALUE)
+					CloseHandle(pDirectory);
+			}
+		;
+
+		PSID pOwner = nullptr;
+		if (!Error)
+			Error = GetSecurityInfo(pDirectory, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &pOwner, nullptr, nullptr, nullptr, &pDescriptor);
+
+		alignas(TOKEN_USER) uint8 User[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+		DWORD nUserBytes = 0;
+		if (!Error && (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &pToken) || !GetTokenInformation(pToken, TokenUser, User, sizeof(User), &nUserBytes)))
+			Error = GetLastError();
+
+		if (Error)
+			DMibError("Could not check the owner of the directory '{}': {}"_f << _Directory << NMib::NPlatform::fg_Win32_GetLastErrorStr(Error));
+
+		if
+		(
+			pOwner
+			&& (EqualSid(pOwner, reinterpret_cast<TOKEN_USER const *>(User)->User.Sid) || IsWellKnownSid(pOwner, WinLocalSystemSid) || IsWellKnownSid(pOwner, WinBuiltinAdministratorsSid))
+		)
+		{
+			return {};
+		}
+
+		CStr Owner = NMib::NFile::CFile::fs_GetOwner(_Directory);
+
+		return Owner.f_IsEmpty() ? CStr("unknown account") : Owner;
+#else
+		CStr Owner = NMib::NFile::CFile::fs_GetOwner(_Directory);
+		if (Owner == NSys::fg_UserManagement_GetProcessEffectiveUserName() || Owner == "root")
+			return {};
+
+		return Owner;
+#endif
 	}
 
 	namespace

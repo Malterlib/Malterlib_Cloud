@@ -3119,6 +3119,46 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 #endif
 
+	DMibTestSuite("Directory Owners")
+	{
+		CStr RootDirectory = CFile::fs_GetProgramDirectory() / "AppManagerDirectoryOwners";
+		fg_TestAddCleanupPath(RootDirectory);
+		CFile::fs_CreateDirectory(RootDirectory);
+
+		DMibExpect(fg_AppManager_UntrustedDirectoryOwner(RootDirectory), ==, "");
+
+#ifdef DPlatformFamily_Windows
+		if (!(CFile::fs_GetValidAttributes() & EFileAttrib_UnixAttributesValid))
+			return;
+
+		CStr Owner = CFile::fs_GetOwner(RootDirectory);
+		try
+		{
+			CFile::fs_SetOwner(RootDirectory, "S-1-5-32-545"); // Users
+		}
+		catch (NException::CException const &)
+		{
+			DMibConOut("Skipped: the user cannot give a directory to another account\n");
+			return;
+		}
+
+		CStr Untrusted = fg_AppManager_UntrustedDirectoryOwner(RootDirectory);
+		DMibExpect(Untrusted, !=, "");
+		DMibExpect(Untrusted, ==, CFile::fs_GetOwner(RootDirectory));
+
+		for (auto pTrusted : {"S-1-5-18", "S-1-5-32-544"}) // SYSTEM and Administrators
+		{
+			DMibTestPath(pTrusted);
+			CFile::fs_SetOwner(RootDirectory, pTrusted);
+			DMibExpect(fg_AppManager_UntrustedDirectoryOwner(RootDirectory), ==, "");
+		}
+
+		CFile::fs_SetOwner(RootDirectory, Owner);
+#else
+		DMibExpect(fg_AppManager_UntrustedDirectoryOwner("/usr"), ==, "");
+#endif
+	};
+
 	DMibTestSuite("Application Owners Below Links")
 	{
 		if (!CFile::fs_CanCreateSymbolicLink(EFileAttrib_File, ESymbolicLinkFlag_None))
