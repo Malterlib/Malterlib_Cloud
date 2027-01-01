@@ -35,6 +35,7 @@ namespace NMib::NCloud::NAppManager
 					, AutoUpdateDelay = mp_AutoUpdateDelay
 					, UpdateNotificationTimeout = mp_pUpdateNotifier->m_Timeout
 					, ShutdownTimeoutOverride = mp_ShutdownTimeoutOverride
+					, RelaunchDelay = mp_RelaunchDelay
 				]
 				() -> bool
 				{
@@ -131,6 +132,9 @@ namespace NMib::NCloud::NAppManager
 
 					if (ShutdownTimeoutOverride && (bDaemonDebug || bDaemonStandalone))
 						ExtraLaunchParams.f_Insert("--shutdown-timeout={}"_f << *ShutdownTimeoutOverride);
+
+					if (RelaunchDelay != mc_DefaultRelaunchDelay && (bDaemonDebug || bDaemonStandalone))
+						ExtraLaunchParams.f_Insert("--relaunch-delay={}"_f << RelaunchDelay);
 
 					if (!ExtraLaunchParams.f_IsEmpty())
 						Params.m_Environment["ExtraLaunchParams"] = CProcessLaunchParams::fs_GetParamsBash(ExtraLaunchParams);

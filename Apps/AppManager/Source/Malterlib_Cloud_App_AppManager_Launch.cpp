@@ -13,7 +13,7 @@ namespace NMib::NCloud::NAppManager
 		_pApplication->m_bPreventLaunch_DelayAfterFailure = true;
 		fg_OneshotTimer
 			(
-				10.0
+				mp_RelaunchDelay
 				, [this, _pApplication]() -> TCFuture<void>
 				{
 					_pApplication->m_bPreventLaunch_DelayAfterFailure = false;

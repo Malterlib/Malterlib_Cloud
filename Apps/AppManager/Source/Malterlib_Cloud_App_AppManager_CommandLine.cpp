@@ -74,6 +74,20 @@ namespace NMib::NCloud::NAppManager
 		o_CommandLine.f_RegisterGlobalOptions
 			(
 				{
+					"RelaunchDelay?"_o=
+					{
+						"Names"_o= _o["--relaunch-delay"]
+						, "Type"_o= 0.0
+						, "Description"_o= "Seconds before an application or environment that failed to start, or ended by itself, is started again.\n"
+						"Minimum 0.001 seconds. The default is 10 seconds."
+					}
+				}
+			)
+		;
+
+		o_CommandLine.f_RegisterGlobalOptions
+			(
+				{
 					"HostMonitorInterval?"_o=
 					{
 						"Names"_o= _o["--host-monitor-interval"]

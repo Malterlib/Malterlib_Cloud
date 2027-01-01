@@ -453,6 +453,19 @@ namespace NMib::NCloud::NAppManager
 			co_return pException;
 		}
 
+		if (auto pValue = _Params.f_GetMember("RelaunchDelay"))
+		{
+			fp64 RelaunchDelay = pValue->f_Float();
+			if (RelaunchDelay.f_IsInvalid() || RelaunchDelay < 0.001)
+			{
+				CExceptionPointer pException = DMibErrorInstance("--relaunch-delay must be at least 0.001 seconds");
+				fp_InitialStartupFailed(pException);
+				co_return pException;
+			}
+
+			mp_RelaunchDelay = RelaunchDelay;
+		}
+
 		if (auto pValue = _Params.f_GetMember("ShutdownTimeout"))
 		{
 			fp64 ShutdownTimeout = pValue->f_Float();

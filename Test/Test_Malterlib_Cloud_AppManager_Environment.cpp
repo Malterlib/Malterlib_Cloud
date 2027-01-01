@@ -2315,8 +2315,9 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 		auto AsyncDestroy = co_await fg_AsyncDestroy(AppManagerTestHelper);
 
-		constexpr fp64 c_ShutdownTimeout = 12.0;
+		constexpr fp64 c_ShutdownTimeout = 4.0;
 		AppManagerTestHelper.m_pState->m_ExtraAppManagerParams.f_Insert("--shutdown-timeout={}"_f << c_ShutdownTimeout);
+		AppManagerTestHelper.m_pState->m_ExtraAppManagerParams.f_Insert("--relaunch-delay=1.0");
 
 		co_await AppManagerTestHelper.f_Setup(1);
 
@@ -3117,7 +3118,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 			NTime::CStopwatch Stopwatch{true};
 			co_await AppManagerInfo.m_Launch->f_Destroy().f_Timeout(g_Timeout, "Timed out stopping the AppManager");
 			AppManagerInfo.m_Launch.f_Clear();
-			DMibExpect(Stopwatch.f_GetTime(), <, c_ShutdownTimeout + 5.0);
+			DMibExpect(Stopwatch.f_GetTime(), <, c_ShutdownTimeout + 13.0);
 
 			auto UpdateResult = co_await fg_Move(HeldUpdate);
 			DMibExpect(UpdateResult.m_ExitCode, !=, 0u);

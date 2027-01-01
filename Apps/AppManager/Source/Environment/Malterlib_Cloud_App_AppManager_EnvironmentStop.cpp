@@ -7,12 +7,12 @@
 
 namespace NMib::NCloud::NAppManager
 {
-	// Ends one count of m_nAutoStartDelays after ten seconds and lets automatic starts try again
+	// Ends one count of m_nAutoStartDelays after the relaunch delay and lets automatic starts try again
 	void CAppManagerActor::CEnvironmentManager::fp_EndAutoStartDelayLater(TCSharedPointer<CEnvironment> const &_pEnvironment)
 	{
 		fg_OneshotTimer
 			(
-				10.0
+				mp_pThis->mp_RelaunchDelay
 				, [this, pEnvironment = _pEnvironment]() -> TCFuture<void>
 				{
 					--pEnvironment->m_nAutoStartDelays;

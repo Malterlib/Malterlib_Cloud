@@ -40,6 +40,7 @@ namespace NMib::NCloud::NAppManager
 		~CAppManagerActor();
 
 		static constexpr double mc_DefaultAutoUpdateDelay = 15.0;
+		static constexpr fp64 mc_DefaultRelaunchDelay = 10.0;
 		static constexpr double mc_DefaultUpdateNotificationTimeout = 60.0;
 
 	private:
@@ -1333,7 +1334,8 @@ namespace NMib::NCloud::NAppManager
 		bool mp_bEnableEncryptionStatusSensors = true;
 
 		fp64 mp_AutoUpdateDelay = mc_DefaultAutoUpdateDelay;
-		TCOptional<fp64> mp_ShutdownTimeoutOverride; /// Given --shutdown-timeout to pass through a standalone or debug self-update.
+		fp64 mp_RelaunchDelay = mc_DefaultRelaunchDelay; /// Seconds before an application or environment that failed to start, or ended by itself, is started again.
+		TCOptional<fp64> mp_ShutdownTimeoutOverride;     /// Given --shutdown-timeout to pass through a standalone or debug self-update.
 
 		TCActor<CDatabaseActor> mp_DatabaseActor;
 
