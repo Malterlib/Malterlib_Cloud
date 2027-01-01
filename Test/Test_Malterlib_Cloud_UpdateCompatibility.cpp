@@ -177,6 +177,8 @@ void CUpdateCompatibility_Tests::f_DoTests()
 
 				auto fInitPackage = [&](CStr &o_PackagePath) -> TCUnsafeFuture<void>
 					{
+						co_await ECoroutineFlag_CaptureExceptions;
+
 						if (!o_PackagePath)
 							co_return {};
 
@@ -215,13 +217,12 @@ void CUpdateCompatibility_Tests::f_DoTests()
 
 				CActorRunLoopTestHelper RunLoopHelper;
 
-				auto AppManagerFuture = fInitPackage(_AppManager);
-				auto VersionManagerFuture = fInitPackage(_VersionManager);
-				auto KeyManagerFuture = fInitPackage(_KeyManager);
-
-				fg_Move(AppManagerFuture).f_CallSync(RunLoopHelper.m_pRunLoop, gs_Timeout);
-				fg_Move(VersionManagerFuture).f_CallSync(RunLoopHelper.m_pRunLoop, gs_Timeout);
-				fg_Move(KeyManagerFuture).f_CallSync(RunLoopHelper.m_pRunLoop, gs_Timeout);
+				// All of them have to end before one that failed ends the test.
+				TCFutureVector<void> PackageResults;
+				fInitPackage(_AppManager) > PackageResults;
+				fInitPackage(_VersionManager) > PackageResults;
+				fInitPackage(_KeyManager) > PackageResults;
+				fg_AllDone(PackageResults).f_CallSync(RunLoopHelper.m_pRunLoop, gs_Timeout * 3.0); // For three packages
 			}
 		;
 
