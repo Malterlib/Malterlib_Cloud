@@ -449,6 +449,13 @@ namespace NMib::NCloud
 
 					for (auto &BasePath : BasePaths)
 					{
+						if (BasePath.m_bSendLink && CFile::fs_FileExists(BasePath.m_Path, EFileAttrib_Link))
+						{
+							fAddEntry(BasePath.m_Name ? BasePath.m_Name : CFile::fs_GetFile(BasePath.m_Path), BasePath.m_Path, CFile::fs_GetAttributesOnLink(BasePath.m_Path));
+
+							continue;
+						}
+
 						if (CFile::fs_FileExists(BasePath.m_Path, EFileAttrib_File))
 						{
 							CStr RelativePath = BasePath.m_Name;

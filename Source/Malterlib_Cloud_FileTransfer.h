@@ -92,6 +92,7 @@ namespace NMib::NCloud
 		{
 			NStr::CStr m_Path;
 			NStr::CStr m_Name;
+			bool m_bSendLink = false; // Sends a symbolic link itself instead of what it points to.
 		};
 
 		CFileTransferSend(NStr::CStr const &_BasePath, uint64 _MaxQueueSize = NFile::gc_IdealNetworkQueueSize);
