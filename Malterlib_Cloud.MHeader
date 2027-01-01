@@ -900,11 +900,12 @@ Property
 			"Target.GenerateScheme": false
 		}
 
-		// Name each bsdtar target from its post-copy project and subdirectory so matching dependencies share a target.
-		BsdTarUniqueName: string = `@(MalterlibPostCopyProject)_@(MalterlibPostCopyDestination)@(MalterlibCloudTarBinDirectory)`->Replace("/", "_")
+		// Name each bsdtar target from its post-copy project and subdirectory so matching dependencies share a target. Dots separate the names in the
+		// path that finds its files below.
+		BsdTarUniqueName: string = `@(MalterlibPostCopyProject)_@(MalterlibPostCopyDestination)@(MalterlibCloudTarBinDirectory)`->Replace("/", "_")->Replace(".", "_")
 
 		BsdTarUniqueName2: string = ""
-		BsdTarUniqueName2 `@(MalterlibPostCopyProject2)_@(MalterlibPostCopyDestination2)@(MalterlibCloudTarBinDirectory)`->Replace("/", "_")
+		BsdTarUniqueName2 `@(MalterlibPostCopyProject2)_@(MalterlibPostCopyDestination2)@(MalterlibCloudTarBinDirectory)`->Replace("/", "_")->Replace(".", "_")
 		{
 			!MalterlibPostCopyProject2 undefined
 		}
