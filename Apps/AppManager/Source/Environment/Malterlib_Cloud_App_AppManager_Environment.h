@@ -112,6 +112,7 @@ namespace NMib::NCloud::NAppManager
 		TCSet<CFileApplyClosure *> m_FileApplyClosures;
 		bool m_bStarting = false;
 		bool m_bStartAbortRequested = false;
+		bool m_bInstanceStartAborted = false;        /// The current start was told to end by f_AbortInstanceStart. For its work outside the instance actor.
 		bool m_bStarted = false;
 		bool m_bStopping = false;
 		umint m_nStopsWaitingForStart = 0;           /// Stops waiting for startup. Once startup ends, the count keeps new starts waiting for the stop.

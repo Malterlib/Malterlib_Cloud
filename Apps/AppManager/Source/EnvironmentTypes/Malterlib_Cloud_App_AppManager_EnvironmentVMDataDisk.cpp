@@ -9,6 +9,7 @@
 #include <Mib/Core/PlatformSpecific/PosixErrNo>
 #include <Mib/Cryptography/RandomData>
 #include <Mib/File/File>
+#include <Mib/Time/Stopwatch>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -216,22 +217,54 @@ namespace NMib::NCloud::NAppManager
 			return true;
 		}
 
+		struct CImageCopy
+		{
+			~CImageCopy();
+
+			void f_Close();
+
+			CPartition m_Partition;
+			uint64 m_Position = 0; // In the volume
+			int m_Volume = -1;
+			int m_Image = -1;
+		};
+
+		CImageCopy::~CImageCopy()
+		{
+			f_Close();
+		}
+
+		// On network storage this can wait for the data that was written.
+		void CImageCopy::f_Close()
+		{
+			for (int *pFile : {&m_Volume, &m_Image})
+			{
+				if (*pFile >= 0)
+					close(*pFile);
+				*pFile = -1;
+			}
+		}
+
 		// Copies what is not zero, since the rest of the new file is. HFS+ and network shares can't tell where the holes are, so there the whole file is read.
-		void fg_CopyVolume(int _From, int _To, CPartition const &_Partition)
+		// Returns false when there is more to copy, so that the caller can stop in between: after each range of data, and after _MaxStepSeconds within one.
+		bool fg_CopyVolume(CImageCopy &_Copy, fp64 _MaxStepSeconds)
 		{
 			CByteVector Data;
 			Data.f_SetLen(1024 * 1024);
 
-			off_t Size = off_t(_Partition.m_Size);
-			off_t Position = 0;
+			bool bCopied = false; // Each step makes progress, also when the storage needs long to find the data.
+			NTime::CStopwatch Time;
+			Time.f_Start();
+			off_t Size = off_t(_Copy.m_Partition.m_Size);
+			off_t Position = off_t(_Copy.m_Position);
 			while (Position < Size)
 			{
 				off_t End = Size;
-				off_t Start = lseek(_From, Position, SEEK_DATA);
+				off_t Start = lseek(_Copy.m_Volume, Position, SEEK_DATA);
 				if (Start >= 0)
 				{
 					Position = Start;
-					End = lseek(_From, Position, SEEK_HOLE);
+					End = lseek(_Copy.m_Volume, Position, SEEK_HOLE);
 				}
 				else if (errno == ENXIO)
 					break;
@@ -243,7 +276,13 @@ namespace NMib::NCloud::NAppManager
 
 				while (Position < End)
 				{
-					auto nRead = pread(_From, Data.f_GetArray(), umint(fg_Min(uint64(End - Position), uint64(Data.f_GetLen()))), Position);
+					if (bCopied && Time.f_GetTime() > _MaxStepSeconds)
+					{
+						_Copy.m_Position = uint64(Position);
+						return false;
+					}
+
+					auto nRead = pread(_Copy.m_Volume, Data.f_GetArray(), umint(fg_Min(uint64(End - Position), uint64(Data.f_GetLen()))), Position);
 					if (nRead < 0 && errno == EINTR)
 						continue;
 					if (nRead <= 0)
@@ -252,37 +291,37 @@ namespace NMib::NCloud::NAppManager
 					uint8 const *pData = Data.f_GetArray();
 					bool bZero = !pData[0] && NMemory::fg_MemCmp(pData, pData + 1, umint(nRead) - 1) == 0;
 					if (!bZero)
-						fg_WriteDisk(_To, _Partition.m_Offset + uint64(Position), pData, umint(nRead));
+						fg_WriteDisk(_Copy.m_Image, _Copy.m_Partition.m_Offset + uint64(Position), pData, umint(nRead));
 					Position += nRead;
+					bCopied = true;
 				}
+
+				_Copy.m_Position = uint64(Position);
+				return Position >= Size;
 			}
+
+			return true;
 		}
 
-		void fg_CreateImage(CStr const &_ImagePath, CStr const &_NewPath, CStr const &_VolumePath, uint64 _Size)
+		void fg_StartImage(CImageCopy &o_Copy, CStr const &_NewPath, CStr const &_VolumePath, uint64 _Size)
 		{
-			int Volume = open(_VolumePath.f_GetStr(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-			if (Volume < 0)
+			o_Copy.m_Partition = fg_GetPartition(_Size);
+			o_Copy.m_Volume = open(_VolumePath.f_GetStr(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+			if (o_Copy.m_Volume < 0)
 				DMibError(NMib::NPlatform::fg_FormatErrno(CStr::CFormat("open('{}') when creating the data disk") << _VolumePath, errno));
 
-			auto CloseVolume = g_OnScopeExit / [&]
-				{
-					close(Volume);
-				}
-			;
+			o_Copy.m_Image = fg_CreateSparseFile(_NewPath, _Size);
+			fg_WritePartitionTable(o_Copy.m_Image, _Size);
+		}
 
-			int Image = fg_CreateSparseFile(_NewPath, _Size);
-			auto CloseImage = g_OnScopeExit / [&]
-				{
-					close(Image);
-				}
-			;
-
-			fg_WritePartitionTable(Image, _Size);
-			fg_CopyVolume(Volume, Image, fg_GetPartition(_Size));
-
-			if (fsync(Image))
+		void fg_FlushImage(CImageCopy const &_Copy, CStr const &_NewPath)
+		{
+			if (fsync(_Copy.m_Image))
 				DMibError(NMib::NPlatform::fg_FormatErrno(CStr::CFormat("fsync('{}') when creating the data disk") << _NewPath, errno));
+		}
 
+		void fg_PublishImage(CStr const &_ImagePath, CStr const &_NewPath, CStr const &_VolumePath)
+		{
 			CFile::fs_DeleteFile(_VolumePath); // Nothing would delete it after a crash when the image is there
 			CFile::fs_RenameFile(_NewPath, _ImagePath);
 		}
@@ -292,18 +331,22 @@ namespace NMib::NCloud::NAppManager
 	// system image could read them. The volume is formatted in a file of its own and then copied into the partition of the image. Don't attach the image
 	// for this: services of macOS start to use a disk that appears, and can then keep it from being formatted or detached for minutes.
 	// On HFS+ and network shares, which have no sparse files, this reads the whole volume and needs twice the space until it is done. That is accepted,
-	// since the hosts of VMs run from APFS.
-	TCFuture<void> fg_CreateEnvironmentVMDataDisk(TCActor<CProcessLauncherActor> _Launcher, CStr _ImagePath, uint64 _SizeGB)
+	// since the hosts of VMs run from APFS. _fCheckAborted fails when the disk is not needed any more, and the creation then stops with that error.
+	auto fg_CreateEnvironmentVMDataDisk(TCActor<CProcessLauncherActor> _Launcher, CStr _ImagePath, uint64 _SizeGB, TCActorFunctor<TCFuture<void> ()> _fCheckAborted, fp64 _MaxStepSeconds)
+		-> TCFuture<void>
 	{
 		CStr NewPath = _ImagePath + ".new";
 		CStr VolumePath = _ImagePath + ".volume";
 		uint64 Size = _SizeGB * 1024 * 1024 * 1024;
 
-		auto BlockingActorCheckout = fg_BlockingActor();
+		co_await _fCheckAborted();
+
+		// The cleanup uses the same actor, so that it runs after work on the files that an abort left behind.
+		TCSharedPointer<CBlockingActorCheckout> pBlockingActor = fg_Construct(fg_BlockingActor());
 		bool bNeeded = co_await
 			(
 				(
-					g_Dispatch(BlockingActorCheckout) / [_ImagePath, VolumePath, Size]()
+					g_Dispatch(*pBlockingActor) / [_ImagePath, VolumePath, Size]()
 					{
 						if (!fg_IsDataDiskNeeded(_ImagePath))
 							return false;
@@ -320,17 +363,20 @@ namespace NMib::NCloud::NAppManager
 		if (!bNeeded)
 			co_return {};
 
+		TCSharedPointer<CImageCopy> pCopy = fg_Construct();
 		auto Cleanup = co_await fg_AsyncDestroy
 			(
-				[NewPath, VolumePath]() -> TCFuture<void>
+				[NewPath, VolumePath, pCopy, pBlockingActor]() -> TCFuture<void>
 				{
 					TCVector<CStr> Paths = {VolumePath, NewPath};
+					auto pOpenCopy = pCopy;
+					auto pCleanupActor = pBlockingActor;
 
-					auto BlockingActorCheckout = fg_BlockingActor();
 					co_await
 						(
-							g_Dispatch(BlockingActorCheckout) / [Paths]()
+							g_Dispatch(*pCleanupActor) / [Paths, pOpenCopy]()
 							{
+								pOpenCopy->f_Close();
 								for (auto const &Path : Paths)
 								{
 									if (CFile::fs_FileExists(Path))
@@ -345,13 +391,60 @@ namespace NMib::NCloud::NAppManager
 			)
 		;
 
+		co_await _fCheckAborted();
 		co_await fg_RunDiskTool(_Launcher, "/sbin/newfs_apfs", fg_CreateVector<CStr>("-U", "0", "-G", "0", "-v", gc_pEnvironmentVMDataVolumeName, VolumePath));
+		co_await _fCheckAborted(); // Storage without sparse files reserves the whole image next.
+
 		co_await
 			(
 				(
-					g_Dispatch(BlockingActorCheckout) / [_ImagePath, NewPath, VolumePath, Size]()
+					g_Dispatch(*pBlockingActor) / [pCopy, NewPath, VolumePath, Size]()
 					{
-						fg_CreateImage(_ImagePath, NewPath, VolumePath, Size);
+						fg_StartImage(*pCopy, NewPath, VolumePath, Size);
+					}
+				)
+				% "Failed to create the data disk of the VM"
+			)
+		;
+
+		bool bCopied = false;
+		while (!bCopied)
+		{
+			co_await _fCheckAborted();
+			bCopied = co_await
+				(
+					(
+						g_Dispatch(*pBlockingActor) / [pCopy, _MaxStepSeconds]()
+						{
+							return fg_CopyVolume(*pCopy, _MaxStepSeconds);
+						}
+					)
+					% "Failed to create the data disk of the VM"
+				)
+			;
+		}
+
+		co_await _fCheckAborted();
+		co_await
+			(
+				(
+					g_Dispatch(*pBlockingActor) / [pCopy, NewPath]()
+					{
+						fg_FlushImage(*pCopy, NewPath);
+					}
+				)
+				% "Failed to create the data disk of the VM"
+			)
+		;
+
+		// A disk that is published stays, also when the configured size changes before the next start.
+		co_await _fCheckAborted();
+		co_await
+			(
+				(
+					g_Dispatch(*pBlockingActor) / [_ImagePath, NewPath, VolumePath]()
+					{
+						fg_PublishImage(_ImagePath, NewPath, VolumePath);
 					}
 				)
 				% "Failed to create the data disk of the VM"

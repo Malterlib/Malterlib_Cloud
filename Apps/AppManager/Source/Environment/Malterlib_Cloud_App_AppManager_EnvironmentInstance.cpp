@@ -51,9 +51,12 @@ namespace NMib::NCloud::NAppManager
 		auto PrepareResult = co_await fp_PrepareEnvironmentInstance(_pEnvironment, _pContainerSystemUse).f_Wrap();
 		if (!PrepareResult)
 		{
-			bool bAborted = !!fp_CheckEnvironmentStartAborted(*_pEnvironment);
+			// Another error at the moment of the abort counts as the abort. The callers get the error in either case.
+			bool bAborted = fp_CheckEnvironmentStartAborted(*_pEnvironment) || _pEnvironment->m_bInstanceStartAborted;
 			if (!bAborted)
 				_pEnvironment->f_SetStatus(PrepareResult.f_GetExceptionStr(), CAppManagerInterface::EStatusSeverity_Error);
+			else if (!fp_CheckEnvironmentStartAborted(*_pEnvironment))
+				_pEnvironment->f_SetStatus("Stopped", CAppManagerInterface::EStatusSeverity_Warning); // The stop that aborted this start can have been superseded
 
 			co_await fp_DestroyEnvironmentActor(_pEnvironment);
 
@@ -129,7 +132,24 @@ namespace NMib::NCloud::NAppManager
 		}
 
 		for (auto &DataDisk : fg_BuildEnvironmentVMConfig(f_GetEnvironmentInstanceConfig(*_pEnvironment)).m_DataDisks)
-			co_await fg_CreateEnvironmentVMDataDisk(mp_pThis->mp_Shutdown.f_Launcher(), DataDisk.m_ImagePath, DataDisk.m_SizeGB);
+		{
+			co_await fg_CreateEnvironmentVMDataDisk
+				(
+					mp_pThis->mp_Shutdown.f_Launcher()
+					, DataDisk.m_ImagePath
+					, DataDisk.m_SizeGB
+					, g_ActorFunctor / [this, _pEnvironment]() -> TCFuture<void>
+					{
+						if (auto pException = fp_CheckEnvironmentStartAborted(*_pEnvironment))
+							co_return pException;
+						if (_pEnvironment->m_bInstanceStartAborted)
+							co_return DMibErrorInstance("The start of environment '{}' was aborted"_f << _pEnvironment->m_Name);
+
+						co_return {};
+					}
+				)
+			;
+		}
 #endif
 
 		co_return {};

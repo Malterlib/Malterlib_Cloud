@@ -195,6 +195,7 @@ namespace NMib::NCloud::NAppManager
 			{
 				_pEnvironment->m_bStarting = false;
 				_pEnvironment->m_bStartAbortRequested = false;
+				_pEnvironment->m_bInstanceStartAborted = false;
 				auto OnAgentConnected = fg_Move(_pEnvironment->m_OnAgentConnected);
 				for (auto &Promise : _pEnvironment->m_OnStartFinished)
 					OnAgentConnected.f_Insert(fg_Move(Promise));

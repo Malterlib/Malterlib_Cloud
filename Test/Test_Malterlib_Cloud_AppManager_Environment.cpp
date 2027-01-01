@@ -61,6 +61,69 @@ namespace
 		return Size;
 	}
 
+	// Instead of formatting the volume of the disk image, writes one range of data to it that the copy needs several blocks for
+	struct CFixedVolumeLauncher : public NMib::NCloud::NAppManager::CProcessLauncherActor
+	{
+		CFixedVolumeLauncher(CStr const &_ImagePath);
+
+		TCFuture<CLaunchResult> f_LaunchShortCommand(CLaunch _Launch, fp64 _Timeout) override;
+
+	private:
+		CStr mp_VolumePath;
+	};
+
+	CFixedVolumeLauncher::CFixedVolumeLauncher(CStr const &_ImagePath)
+		: mp_VolumePath(_ImagePath + ".volume")
+	{
+	}
+
+	auto CFixedVolumeLauncher::f_LaunchShortCommand(CLaunch _Launch, fp64 _Timeout) -> TCFuture<CLaunchResult>
+	{
+		co_await
+			(
+				g_Dispatch / [VolumePath = mp_VolumePath]
+				{
+					CByteVector Data;
+					Data.f_SetLen(4 * 1024 * 1024);
+					NMemory::fg_ObjectSet(Data.f_GetArray(), 0x55, Data.f_GetLen());
+
+					CFile Volume;
+					Volume.f_Open(VolumePath, EFileOpen_Write | EFileOpen_DontTruncate | EFileOpen_ShareAll);
+					Volume.f_Write(Data.f_GetArray(), Data.f_GetLen());
+				}
+			)
+		;
+
+		CLaunchResult Result;
+		Result.m_ExitCode = 0;
+
+		co_return fg_Move(Result);
+	}
+
+	// Returns how often the creation checked whether it was aborted
+	TCFuture<umint> fg_CountDataDiskChecks(CStr _ImagePath, fp64 _MaxStepSeconds)
+	{
+		TCActor<CFixedVolumeLauncher> Launcher = fg_Construct<CFixedVolumeLauncher>(_ImagePath);
+		auto DestroyLauncher = co_await fg_AsyncDestroy(Launcher);
+
+		TCSharedPointer<umint> pChecks = fg_Construct(umint(0));
+		co_await NMib::NCloud::NAppManager::fg_CreateEnvironmentVMDataDisk
+			(
+				Launcher
+				, _ImagePath
+				, 1
+				, g_ActorFunctor / [pChecks]() -> TCFuture<void>
+				{
+					++*pChecks;
+					co_return {};
+				}
+				, _MaxStepSeconds
+			)
+		;
+
+		co_return *pChecks;
+	}
+
 	// Copies the partition out of a disk image, so that fsck_apfs can check it.
 	void fg_ExtractPartition(CStr const &_ImagePath, CStr const &_VolumePath)
 	{
@@ -4685,6 +4748,15 @@ void CAppManager_Environment_Tests::f_DoTests()
 		auto DestroyLauncher = co_await fg_AsyncDestroy(Launcher);
 
 		CStr ImagePath = Directory / "DataDisk.img";
+		auto fNotAborted = []
+			{
+				return g_ActorFunctor / []() -> TCFuture<void>
+					{
+						co_return {};
+					}
+				;
+			}
+		;
 		auto fReadStart = [ImagePath]() -> TCUnsafeFuture<CByteVector>
 			{
 				co_return co_await
@@ -4716,7 +4788,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 			.f_Timeout(g_Timeout, "Timed out deleting an earlier data disk")
 		;
 
-		co_await NAppManager::fg_CreateEnvironmentVMDataDisk(Launcher, ImagePath, 8).f_Timeout(g_Timeout, "Timed out creating the data disk");
+		co_await NAppManager::fg_CreateEnvironmentVMDataDisk(Launcher, ImagePath, 8, fNotAborted()).f_Timeout(g_Timeout, "Timed out creating the data disk");
 		CByteVector Created = co_await fReadStart();
 
 		// A GUID partition table follows the first block
@@ -4745,7 +4817,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 		DMibExpect(VolumeSize, >, uint64(7) * 1024 * 1024 * 1024);
 
 		// An existing disk stays as it is. Formatting it again would give its partition table other random identifiers.
-		co_await NAppManager::fg_CreateEnvironmentVMDataDisk(Launcher, ImagePath, 8).f_Timeout(g_Timeout, "Timed out checking the data disk");
+		co_await NAppManager::fg_CreateEnvironmentVMDataDisk(Launcher, ImagePath, 8, fNotAborted()).f_Timeout(g_Timeout, "Timed out checking the data disk");
 		CByteVector Kept = co_await fReadStart();
 		DMibExpectTrue(Kept == Created);
 
@@ -4754,7 +4826,7 @@ void CAppManager_Environment_Tests::f_DoTests()
 
 			CStr CheckedPath = Directory / "Checked.img";
 			CStr VolumePath = Directory / "Checked.volume";
-			co_await NAppManager::fg_CreateEnvironmentVMDataDisk(Launcher, CheckedPath, 1).f_Timeout(g_Timeout, "Timed out creating the data disk");
+			co_await NAppManager::fg_CreateEnvironmentVMDataDisk(Launcher, CheckedPath, 1, fNotAborted()).f_Timeout(g_Timeout, "Timed out creating the data disk");
 			co_await
 				(
 					g_Dispatch / [CheckedPath, VolumePath]
@@ -4783,6 +4855,55 @@ void CAppManager_Environment_Tests::f_DoTests()
 				.f_Timeout(g_Timeout, "Timed out listing the data disks")
 			;
 			DMibExpect(Files.f_GetLen(), ==, 3u); // No file of the creation is left
+		}
+
+		{
+			// Without time for a step, each copies one block. The checks are before the volume is created, before and after it is formatted, before each step,
+			// and before the disk is flushed and published. So the fifth check comes within the range of data, and the last one before the disk is published.
+			umint nChecks = co_await fg_CountDataDiskChecks(Directory / "Counted.img", 0.0).f_Timeout(g_Timeout, "Timed out creating the data disk");
+			DMibAssertTrue(nChecks >= 9);
+
+			umint nRangeChecks = co_await fg_CountDataDiskChecks(Directory / "CountedRanges.img", 1000.0).f_Timeout(g_Timeout, "Timed out creating the data disk");
+			DMibExpect(nChecks, >, nRangeChecks);
+
+			for (umint iFailing : {umint(1), umint(2), umint(3), umint(4), umint(5), nChecks - 1, nChecks})
+			{
+				DMibTestPath("Aborted In Check {}"_f << iFailing);
+
+				TCSharedPointer<umint> pChecks = fg_Construct(umint(0));
+
+				CStr AbortedDirectory = Directory / "Aborted";
+				TCActor<CFixedVolumeLauncher> FixedLauncher = fg_Construct<CFixedVolumeLauncher>(AbortedDirectory / "DataDisk.img");
+				auto DestroyFixedLauncher = co_await fg_AsyncDestroy(FixedLauncher);
+				auto Aborted = co_await NAppManager::fg_CreateEnvironmentVMDataDisk
+					(
+						FixedLauncher
+						, AbortedDirectory / "DataDisk.img"
+						, 1
+						, g_ActorFunctor / [pChecks, iFailing]() -> TCFuture<void>
+						{
+							if (++*pChecks == iFailing)
+								co_return DMibErrorInstance("Not needed any more");
+
+							co_return {};
+						}
+						, 0.0
+					)
+					.f_Timeout(g_Timeout, "Timed out aborting the creation of the data disk").f_Wrap()
+				;
+				DMibExpect(Aborted.f_GetExceptionStr(), ==, "Not needed any more");
+
+				TCVector<CStr> Files = co_await
+					(
+						g_Dispatch / [AbortedDirectory]
+						{
+							return CFile::fs_FindFiles(AbortedDirectory / "*", EFileAttrib_File);
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out listing the files of the aborted creation")
+				;
+				DMibExpect(Files.f_GetLen(), ==, 0u);
+			}
 		}
 
 		co_return {};

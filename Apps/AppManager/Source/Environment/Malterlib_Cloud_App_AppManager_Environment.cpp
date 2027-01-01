@@ -104,6 +104,9 @@ namespace NMib::NCloud::NAppManager
 	// separately.
 	void CEnvironment::f_AbortInstanceStart()
 	{
+		// Before the actor exists, this ends nothing, and another request for a start can still join this one.
+		m_bInstanceStartAborted = m_bStarting && m_Actor;
+
 		if (m_Actor)
 			m_Actor(&CEnvironmentActor::f_AbortStart) > fg_LogWarning("Malterlib/Cloud/AppManager", "Failed to abort the start of an environment");
 	}
